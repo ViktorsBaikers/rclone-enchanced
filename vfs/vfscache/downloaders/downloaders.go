@@ -20,14 +20,10 @@ import (
 // FIXME implement max downloaders
 
 const (
-	// max time a downloader can be idle before closing itself
-	maxDownloaderIdleTime = 5 * time.Second
 	// max number of bytes a reader should skip over before closing it
 	maxSkipBytes = 1024 * 1024
 	// time between background kicks of waiters to pick up errors
 	backgroundKickerInterval = 5 * time.Second
-	// maximum number of errors before declaring dead
-	maxErrorCount = 10
 	// retryBaseDelay and retryMaxDelay bound retries after a source failure.
 	retryBaseDelay = 100 * time.Millisecond
 	retryMaxDelay  = 2 * time.Second
@@ -527,13 +523,13 @@ func (dls *Downloaders) _terminalErrorLocked() error {
 		return lastErr
 	}
 	if fserrors.IsErrNoSpace(lastErr) {
-		fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, maxErrorCount, lastErr)
+		fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, lastErr)
 		dls._closeWaiters(lastErr)
 		dls._resetErrorsLocked()
 		return lastErr
 	}
-	if dls.errorCount > maxErrorCount {
-		fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, maxErrorCount, lastErr)
+	if dls.errorCount > dls.opt.DownloaderMaxErrors {
+		fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, lastErr)
 		dls._closeWaiters(lastErr)
 		dls._resetErrorsLocked()
 		return lastErr
@@ -631,7 +627,7 @@ func (dl *downloader) Write(p []byte) (n int, err error) {
 	// - timeout happens
 loop:
 	for dl.offset >= dl.maxOffset {
-		var timeout = time.NewTimer(maxDownloaderIdleTime)
+		var timeout = time.NewTimer(time.Duration(dl.dls.opt.DownloaderIdleTime))
 		dl.mu.Unlock()
 		select {
 		case <-dl.quit:

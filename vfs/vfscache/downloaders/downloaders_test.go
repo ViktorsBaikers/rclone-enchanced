@@ -167,7 +167,7 @@ func TestDownloaders(t *testing.T) {
 		defer cancel(dls)
 
 		dls.mu.Lock()
-		dls.errorCount = maxErrorCount + 1
+		dls.errorCount = dls.opt.DownloaderMaxErrors + 1
 		dls.lastErr = fmt.Errorf("vfs reader: failed to write to cache file: %w", errors.New("no space left on device"))
 		// A waiter for a range that isn't downloaded yet, so kickWaiters
 		// doesn't dispatch it immediately and reaches the errorCount check.
@@ -199,7 +199,7 @@ func TestDownloaders(t *testing.T) {
 		defer cancel(dls)
 
 		dls.mu.Lock()
-		dls.errorCount = maxErrorCount + 1
+		dls.errorCount = dls.opt.DownloaderMaxErrors + 1
 		dls.lastErr = errors.New("transient source error")
 		dls.mu.Unlock()
 
@@ -322,6 +322,114 @@ func TestDownloaders(t *testing.T) {
 		assert.NoError(t, dls.lastErr)
 		assert.Zero(t, dls.errorCount)
 		dls.mu.Unlock()
+	})
+
+	t.Run("DownloaderIdleTime", func(t *testing.T) {
+		item := &testItem{
+			t:    t,
+			size: size,
+		}
+		opt := vfscommon.Opt
+		opt.DownloaderIdleTime = fs.Duration(50 * time.Millisecond)
+		dls := New(ctx, item, &opt, remote, src)
+		defer cancel(dls)
+
+		r := ranges.Range{Pos: 40 * 1024 * 1024, Size: 250}
+		require.NoError(t, dls.EnsureDownloader(r))
+		assert.Eventually(t, func() bool {
+			return item.HasRange(r)
+		}, 10*time.Second, 10*time.Millisecond)
+
+		dls.mu.Lock()
+		dl := dls.dls[0]
+		dls.mu.Unlock()
+		assert.Eventually(t, func() bool {
+			dl.mu.Lock()
+			defer dl.mu.Unlock()
+			return dl.stop
+		}, 2*time.Second, 10*time.Millisecond, "an idle downloader should stop after --vfs-cache-downloader-idle-time")
+	})
+
+	t.Run("DownloaderMaxErrors", func(t *testing.T) {
+		for _, test := range []struct {
+			name      string
+			maxErrors int
+			wantErr   bool
+		}{
+			{name: "Exceeded", maxErrors: 2, wantErr: true},
+			{name: "NotExceeded", maxErrors: 10, wantErr: false},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				item := &testItem{
+					t:    t,
+					size: size,
+				}
+				opt := vfscommon.Opt
+				opt.DownloaderMaxErrors = test.maxErrors
+				dls := New(ctx, item, &opt, remote, src)
+				defer cancel(dls)
+
+				boom := errors.New("boom")
+				dls.mu.Lock()
+				dls.errorCount = 3
+				dls.lastErr = boom
+				dls.waiters = append(dls.waiters, waiter{
+					r:       ranges.Range{Pos: 10 * 1024 * 1024, Size: 250},
+					errChan: make(chan error, 1),
+				})
+				dls.mu.Unlock()
+
+				err := dls.kickWaiters()
+				if test.wantErr {
+					assert.ErrorIs(t, err, boom)
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		}
+	})
+
+	t.Run("DownloaderMaxErrorsTerminalStopsFirst", func(t *testing.T) {
+		item := &testItem{t: t, size: size}
+		opt := vfscommon.Opt
+		opt.DownloaderMaxErrors = 1000
+		dls := New(ctx, item, &opt, remote, src)
+		defer cancel(dls)
+
+		errChan := make(chan error, 1)
+		dls.mu.Lock()
+		dls.errorCount = 1
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.waiters = append(dls.waiters, waiter{r: ranges.Range{Pos: 10 * 1024 * 1024, Size: 250}, errChan: errChan})
+		dls.mu.Unlock()
+
+		require.ErrorIs(t, dls.kickWaiters(), fs.ErrorObjectNotFound)
+		require.ErrorIs(t, <-errChan, fs.ErrorObjectNotFound)
+	})
+
+	t.Run("DownloaderIdleTimeLongerStaysAlive", func(t *testing.T) {
+		start := func(idle time.Duration) *downloader {
+			item := &testItem{t: t, size: size}
+			opt := vfscommon.Opt
+			opt.DownloaderIdleTime = fs.Duration(idle)
+			dls := New(ctx, item, &opt, remote, src)
+			t.Cleanup(func() { cancel(dls) })
+			r := ranges.Range{Pos: 0, Size: 250}
+			require.NoError(t, dls.EnsureDownloader(r))
+			require.Eventually(t, func() bool { return item.HasRange(r) }, 10*time.Second, 10*time.Millisecond)
+			dls.mu.Lock()
+			defer dls.mu.Unlock()
+			return dls.dls[0]
+		}
+		long := start(time.Hour)
+		short := start(50 * time.Millisecond)
+		stopped := func(dl *downloader) bool {
+			dl.mu.Lock()
+			defer dl.mu.Unlock()
+			return dl.stop || dl._closed
+		}
+		require.Eventually(t, func() bool { return stopped(short) }, 2*time.Second, 10*time.Millisecond)
+		assert.False(t, stopped(long), "a downloader must stay alive within --vfs-cache-downloader-idle-time")
 	})
 }
 
