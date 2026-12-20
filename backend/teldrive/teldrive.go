@@ -51,10 +51,9 @@ const (
 	// timeFormat is the format used for timestamps in API requests
 	timeFormat = time.RFC3339
 
-	// maxChunkSize is the maximum upload chunk size (2000 MiB).
-	// This is 125 × 16 MiB blocks, constrained by Telegram's per-message
-	// upload limit.
-	maxChunkSize = 2000 * fs.Mebi
+	// maxChunkSize leaves headroom under Telegram's default 4000-part
+	// document ceiling (1984 MiB = 3968 parts of 512 KiB).
+	maxChunkSize = 1984 * fs.Mebi
 
 	// defaultChunkSize is the default upload chunk size (512 MiB).
 	// This equals 32 × 16 MiB blocks, chosen for optimal BLAKE3 tree
@@ -103,7 +102,7 @@ hash block size) for optimal hashing performance.
 
 Larger chunk sizes reduce the number of API calls but use more memory
 during uploads (one chunk is buffered per concurrent upload stream).
-Minimum: 64 MiB, Maximum: 2000 MiB.
+Minimum: 64 MiB, Maximum: 1984 MiB.
 `,
 			Name:    "chunk_size",
 			Default: defaultChunkSize,
@@ -280,7 +279,7 @@ func (e *apiError) Unwrap() error {
 	switch e.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		statusErr = fs.ErrorPermissionDenied
-	case http.StatusNotFound:
+	case http.StatusNotFound, http.StatusGone:
 		statusErr = fs.ErrorObjectNotFound
 	case http.StatusPreconditionFailed:
 		statusErr = fs.ErrorImmutableModified
@@ -1330,7 +1329,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if err != nil {
 		return nil, err
 	}
-	return resp.Body, err
+	if err := rest.CheckContentRange(resp, options, o.size); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
+	}
+	return resp.Body, nil
 }
 
 // Copy src to this remote using server-side copy operations.

@@ -193,7 +193,7 @@ func sseRetryAfter(value string) time.Duration {
 	return 0
 }
 
-// runOrderedSSE returns true only for terminal authorization failure.
+// runOrderedSSE retries ordered SSE connections until ctx is canceled.
 func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error) bool {
 	var cursor sseCursor
 	var outage sseOutage
@@ -216,8 +216,7 @@ func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error
 		}
 		switch attempt.outcome {
 		case sseAuth:
-			fs.LogPrintfCtx(ctx, fs.LogLevelWarning, nil, "TelDrive SSE authorization denied (HTTP %d)", attempt.status)
-			return true
+			fs.LogPrintfCtx(ctx, fs.LogLevelWarning, nil, "TelDrive SSE authorization denied (HTTP %d); retrying", attempt.status)
 		case sseReset:
 			cursor = sseCursor{}
 			if hadCursor {

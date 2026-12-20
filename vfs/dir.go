@@ -94,6 +94,8 @@ type dirRead struct {
 
 var errDirReadInvalidated = errors.New("directory changed during read")
 
+const maxDirReadRetries = 3
+
 //go:generate stringer -type=vState
 
 // vState describes the state of the virtual directory entries
@@ -1206,7 +1208,12 @@ func (d *Dir) cachedNode(relativePath string) Node {
 // Stat need not to handle the names "." and "..".
 func (d *Dir) Stat(name string) (node Node, err error) {
 	// fs.Debugf(path, "Dir.Stat")
-	node, err = d.stat(name)
+	for attempt := range maxDirReadRetries {
+		node, err = d.stat(name)
+		if !errors.Is(err, errDirReadInvalidated) || attempt+1 == maxDirReadRetries {
+			break
+		}
+	}
 	if err != nil {
 		if err != ENOENT {
 			fs.Errorf(d, "Dir.Stat error: %v", err)

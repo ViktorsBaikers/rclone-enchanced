@@ -10,6 +10,7 @@ import (
 	"time"
 
 	_ "github.com/rclone/rclone/backend/local"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/ranges"
@@ -192,4 +193,197 @@ func TestDownloaders(t *testing.T) {
 		require.NoError(t, err, "a successful write must not fail due to unrelated stale state")
 		assert.Equal(t, len(p), n)
 	})
+
+	t.Run("NoWaitersClearsStaleError", func(t *testing.T) {
+		item, dls := newTest()
+		defer cancel(dls)
+
+		dls.mu.Lock()
+		dls.errorCount = maxErrorCount + 1
+		dls.lastErr = errors.New("transient source error")
+		dls.mu.Unlock()
+
+		require.NoError(t, dls.kickWaiters())
+
+		dls.mu.Lock()
+		assert.Zero(t, dls.errorCount)
+		assert.NoError(t, dls.lastErr)
+		dls.mu.Unlock()
+
+		r := ranges.Range{Pos: 0, Size: 1024}
+		require.NoError(t, dls.Download(r))
+		assert.True(t, item.HasRange(r))
+	})
+
+	t.Run("StalePermanentErrorDoesNotFailFreshDownload", func(t *testing.T) {
+		item, dls := newTest()
+		defer cancel(dls)
+
+		dls.mu.Lock()
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.errorCount = 1
+		dls.mu.Unlock()
+
+		r := ranges.Range{Pos: 0, Size: size - 1}
+		err := dls.Download(r)
+		require.NoError(t, err)
+		assert.True(t, item.HasRange(r))
+	})
+
+	t.Run("ClosedDownloadersRejectNewWork", func(t *testing.T) {
+		_, dls := newTest()
+		require.NoError(t, dls.Close(nil))
+
+		err := dls.Download(ranges.Range{Pos: 0, Size: 1024})
+		require.ErrorIs(t, err, errDownloadersClosed)
+		err = dls.EnsureDownloader(ranges.Range{Pos: 0, Size: 1024})
+		require.ErrorIs(t, err, errDownloadersClosed)
+	})
+
+	t.Run("TerminalErrorFailsWaitersWithActiveDownloader", func(t *testing.T) {
+		_, dls := newTest()
+		defer cancel(dls)
+
+		waiterCh := make(chan error, 1)
+		dls.mu.Lock()
+		dls.dls = append(dls.dls, &downloader{
+			quit: make(chan struct{}),
+			kick: make(chan struct{}, 1),
+			dls:  dls,
+		})
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.errorCount = 1
+		dls.waiters = append(dls.waiters, waiter{
+			r:       ranges.Range{Pos: 0, Size: 1024},
+			errChan: waiterCh,
+		})
+		dls.mu.Unlock()
+
+		err := dls.kickWaiters()
+		require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		select {
+		case got := <-waiterCh:
+			assert.ErrorIs(t, got, fs.ErrorObjectNotFound)
+		default:
+			t.Fatal("waiter was not failed with the terminal error")
+		}
+	})
+
+	t.Run("CanceledContextFailsPendingWaiter", func(t *testing.T) {
+		cancelCtx, cancelNow := context.WithCancel(context.Background())
+		item := &testItem{t: t, size: 1024}
+		opt := vfscommon.Opt
+		dls := New(cancelCtx, item, &opt, remote, src)
+		defer func() { assert.NoError(t, dls.Close(nil)) }()
+
+		waiterCh := make(chan error, 1)
+		dls.mu.Lock()
+		dls.waiters = append(dls.waiters, waiter{r: ranges.Range{Pos: 0, Size: 1024}, errChan: waiterCh})
+		dls.mu.Unlock()
+		cancelNow()
+
+		err := dls.kickWaiters()
+		require.ErrorIs(t, err, context.Canceled)
+		select {
+		case got := <-waiterCh:
+			assert.ErrorIs(t, got, context.Canceled)
+		default:
+			t.Fatal("waiter was not failed after context cancellation")
+		}
+	})
+
+	t.Run("FreshDownloadIgnoresClosedStaleError", func(t *testing.T) {
+		item, dls := newTest()
+		defer cancel(dls)
+
+		dls.mu.Lock()
+		dls.dls = append(dls.dls, &downloader{_closed: true})
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.errorCount = 1
+		dls.mu.Unlock()
+
+		r := ranges.Range{Pos: 0, Size: 1024}
+		require.NoError(t, dls.Download(r))
+		assert.True(t, item.HasRange(r))
+	})
+
+	t.Run("LateClosedDownloaderErrorDoesNotPoisonState", func(t *testing.T) {
+		_, dls := newTest()
+		defer cancel(dls)
+
+		old := &downloader{_closed: true}
+		dls.mu.Lock()
+		dls.lastErr = nil
+		dls.errorCount = 0
+		dls.mu.Unlock()
+		dls.countErrorsFor(old, 0, fs.ErrorObjectNotFound)
+
+		dls.mu.Lock()
+		assert.NoError(t, dls.lastErr)
+		assert.Zero(t, dls.errorCount)
+		dls.mu.Unlock()
+	})
+}
+
+type failingOpenObject struct {
+	fs.Object
+	mu       sync.Mutex
+	calls    int
+	failures int
+	err      error
+}
+
+func (o *failingOpenObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	o.mu.Lock()
+	o.calls++
+	call := o.calls
+	o.mu.Unlock()
+	if call <= o.failures {
+		return nil, o.err
+	}
+	return o.Object.Open(ctx, options...)
+}
+
+func (o *failingOpenObject) openCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.calls
+}
+
+func TestDownloadersFatalErrorDoesNotRetry(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx := context.Background()
+	size := int64(2 * 1024 * 1024)
+	base, err := operations.RcatSize(ctx, r.Fremote, "fatal.bin", io.NopCloser(readers.NewPatternReader(size)), size, time.Now(), nil)
+	require.NoError(t, err)
+	src := &failingOpenObject{Object: base, failures: 1, err: fs.ErrorObjectNotFound}
+	item := &testItem{t: t, size: size}
+	opt := vfscommon.Opt
+	dls := New(ctx, item, &opt, "fatal.bin", src)
+	t.Cleanup(func() { assert.NoError(t, dls.Close(nil)) })
+
+	err = dls.Download(ranges.Range{Pos: 0, Size: 1024})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	assert.Equal(t, 1, src.openCount())
+}
+
+func TestDownloadersRetriesTransientErrorWithBackoff(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx := context.Background()
+	size := int64(2 * 1024 * 1024)
+	base, err := operations.RcatSize(ctx, r.Fremote, "retry.bin", io.NopCloser(readers.NewPatternReader(size)), size, time.Now(), nil)
+	require.NoError(t, err)
+	src := &failingOpenObject{Object: base, failures: 1, err: errors.New("temporary upstream error")}
+	item := &testItem{t: t, size: size}
+	opt := vfscommon.Opt
+	dls := New(ctx, item, &opt, "retry.bin", src)
+	t.Cleanup(func() { assert.NoError(t, dls.Close(nil)) })
+
+	start := time.Now()
+	err = dls.Download(ranges.Range{Pos: 0, Size: 1024})
+	require.NoError(t, err)
+	assert.Equal(t, 2, src.openCount())
+	assert.True(t, item.HasRange(ranges.Range{Pos: 0, Size: 1024}))
+	assert.GreaterOrEqual(t, time.Since(start), retryBaseDelay/2)
 }

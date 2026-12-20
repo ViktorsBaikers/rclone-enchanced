@@ -28,10 +28,15 @@ const (
 	backgroundKickerInterval = 5 * time.Second
 	// maximum number of errors before declaring dead
 	maxErrorCount = 10
+	// retryBaseDelay and retryMaxDelay bound retries after a source failure.
+	retryBaseDelay = 100 * time.Millisecond
+	retryMaxDelay  = 2 * time.Second
 	// If a downloader is within this range or --buffer-size
 	// whichever is the larger, we will reuse the downloader
 	minWindow = 1024 * 1024
 )
+
+var errDownloadersClosed = errors.New("vfs cache: downloaders closed")
 
 // Item is the interface that an item to download must obey
 type Item interface {
@@ -72,6 +77,9 @@ type Downloaders struct {
 	waiters    []waiter
 	errorCount int   // number of consecutive errors
 	lastErr    error // last error received
+	retryTimer *time.Timer
+	retryReady bool
+	closing    bool
 }
 
 // waiter is a range we are waiting for and a channel to signal when
@@ -97,6 +105,7 @@ type downloader struct {
 	tr        *accounting.Transfer
 	in        *accounting.Account // input we are reading from
 	skipped   int64               // number of bytes we have skipped sequentially
+	writeErr  error               // cache write error from dl.Write, protected by mu
 	_closed   bool                // set to true if downloader is closed
 	stop      bool                // set to true if we have called _stop()
 }
@@ -166,6 +175,19 @@ func (dls *Downloaders) countErrors(n int64, err error) {
 	dls.mu.Unlock()
 }
 
+// countErrorsFor ignores a late failure from a downloader that was already
+// removed by Close or by a fresh Download, so it cannot poison that work.
+func (dls *Downloaders) countErrorsFor(dl *downloader, n int64, err error) {
+	dls.mu.Lock()
+	defer dls.mu.Unlock()
+	for _, active := range dls.dls {
+		if active == dl {
+			dls._countErrors(n, err)
+			return
+		}
+	}
+}
+
 // Make a new downloader, starting it to download r
 //
 // call with lock held
@@ -192,7 +214,7 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 	dl.wg.Go(func() {
 		n, err := dl.download()
 		_ = dl.close(err)
-		dl.dls.countErrors(n, err)
+		dl.dls.countErrorsFor(dl, n, err)
 		if err != nil {
 			fs.Errorf(dl.dls.src, "vfs cache: failed to download: %v", err)
 		}
@@ -223,12 +245,18 @@ func (dls *Downloaders) _removeClosed() {
 func (dls *Downloaders) Close(inErr error) (err error) {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
+	dls.closing = true
+	if dls.retryTimer != nil {
+		dls.retryTimer.Stop()
+		dls.retryTimer = nil
+	}
+	dls.retryReady = false
 	dls._removeClosed()
 	for _, dl := range dls.dls {
 		dls.mu.Unlock()
 		closeErr := dl.stopAndClose(inErr)
 		dls.mu.Lock()
-		if closeErr != nil && err != nil {
+		if closeErr != nil && err == nil {
 			err = closeErr
 		}
 	}
@@ -250,6 +278,19 @@ func (dls *Downloaders) Download(r ranges.Range) (err error) {
 	// defer log.Trace(dls.src, "r=%+v", r)("err=%v", &err)
 
 	dls.mu.Lock()
+	if dls.closing {
+		dls.mu.Unlock()
+		return errDownloadersClosed
+	}
+	if err := dls.ctx.Err(); err != nil {
+		dls._resetErrorsLocked()
+		dls.mu.Unlock()
+		return err
+	}
+	dls._removeClosed()
+	if len(dls.waiters) == 0 && len(dls.dls) == 0 {
+		dls._resetErrorsLocked()
+	}
 
 	errChan := make(chan error)
 	waiter := waiter{
@@ -377,6 +418,17 @@ func (dls *Downloaders) _ensureDownloader(r ranges.Range) (err error) {
 func (dls *Downloaders) EnsureDownloader(r ranges.Range) (err error) {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
+	if dls.closing {
+		return errDownloadersClosed
+	}
+	if err := dls.ctx.Err(); err != nil {
+		dls._resetErrorsLocked()
+		return err
+	}
+	dls._removeClosed()
+	if len(dls.waiters) == 0 && len(dls.dls) == 0 {
+		dls._resetErrorsLocked()
+	}
 	return dls._ensureDownloader(r)
 }
 
@@ -407,6 +459,88 @@ func (dls *Downloaders) _dispatchWaiters() {
 	dls.waiters = newWaiters
 }
 
+func isPermanentDownloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, fs.ErrorObjectNotFound) ||
+		errors.Is(err, fs.ErrorPermissionDenied) ||
+		errors.Is(err, fs.ErrorDirNotFound) ||
+		errors.Is(err, fs.ErrorIsFile) ||
+		errors.Is(err, fs.ErrorNotAFile) ||
+		fserrors.IsFatalError(err)
+}
+
+func (dls *Downloaders) _scheduleRetryLocked() {
+	if dls.retryTimer != nil || dls.closing || dls.ctx.Err() != nil {
+		return
+	}
+	delay := retryBaseDelay
+	for i := 1; i < dls.errorCount && delay < retryMaxDelay; i++ {
+		delay *= 2
+	}
+	if delay > retryMaxDelay {
+		delay = retryMaxDelay
+	}
+	dls.retryTimer = time.AfterFunc(delay, func() {
+		dls.mu.Lock()
+		if dls.closing || dls.ctx.Err() != nil {
+			dls.retryTimer = nil
+			dls.mu.Unlock()
+			return
+		}
+		dls.retryTimer = nil
+		dls.retryReady = true
+		dls.mu.Unlock()
+		if err := dls.kickWaiters(); err != nil {
+			fs.Errorf(dls.src, "vfs cache: retry kick waiters failed: %v", err)
+		}
+	})
+}
+
+// Stop retry state and clear the accumulated error after waiters have been
+// failed. Otherwise a stale permanent error would fail fresh downloads.
+//
+// Call with the mutex held
+func (dls *Downloaders) _resetErrorsLocked() {
+	if dls.retryTimer != nil {
+		dls.retryTimer.Stop()
+		dls.retryTimer = nil
+	}
+	dls.retryReady = false
+	dls.errorCount = 0
+	dls.lastErr = nil
+}
+
+// _terminalErrorLocked returns the error which must terminate waiters, if any.
+//
+// Call with the mutex held.
+func (dls *Downloaders) _terminalErrorLocked() error {
+	lastErr := dls.lastErr
+	if lastErr == nil {
+		return nil
+	}
+	if isPermanentDownloadError(lastErr) {
+		fs.Errorf(dls.src, "vfs cache: permanent download error: %v", lastErr)
+		dls._closeWaiters(lastErr)
+		dls._resetErrorsLocked()
+		return lastErr
+	}
+	if fserrors.IsErrNoSpace(lastErr) {
+		fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, maxErrorCount, lastErr)
+		dls._closeWaiters(lastErr)
+		dls._resetErrorsLocked()
+		return lastErr
+	}
+	if dls.errorCount > maxErrorCount {
+		fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, maxErrorCount, lastErr)
+		dls._closeWaiters(lastErr)
+		dls._resetErrorsLocked()
+		return lastErr
+	}
+	return nil
+}
+
 // Send any waiters which have completed back to their callers and make sure
 // there is a downloader appropriate for each waiter
 func (dls *Downloaders) kickWaiters() (err error) {
@@ -414,33 +548,49 @@ func (dls *Downloaders) kickWaiters() (err error) {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
 
-	dls._dispatchWaiters()
-
-	if len(dls.waiters) == 0 {
+	if dls.closing {
 		return nil
 	}
+
+	dls._dispatchWaiters()
+	dls._removeClosed()
+
+	if len(dls.waiters) == 0 {
+		dls._resetErrorsLocked()
+		return nil
+	}
+	if ctxErr := dls.ctx.Err(); ctxErr != nil {
+		dls._closeWaiters(ctxErr)
+		dls._resetErrorsLocked()
+		return ctxErr
+	}
+	if terminal := dls._terminalErrorLocked(); terminal != nil {
+		return terminal
+	}
+	if dls.errorCount > 0 && !dls.retryReady {
+		dls._scheduleRetryLocked()
+		return nil
+	}
+	dls.retryReady = false
 
 	// Make sure each waiter has a downloader
 	// This is an O(waiters*Downloaders) algorithm
 	// However the number of waiters and the number of downloaders
 	// are both expected to be small.
+	ensureFailed := false
 	for _, waiter := range dls.waiters {
 		err = dls._ensureDownloader(waiter.r)
 		if err != nil {
+			ensureFailed = true
 			// Failures here will be retried by background kicker
 			fs.Errorf(dls.src, "vfs cache: restart download failed: %v", err)
 		}
 	}
-	if fserrors.IsErrNoSpace(dls.lastErr) {
-		fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, maxErrorCount, dls.lastErr)
-		dls._closeWaiters(dls.lastErr)
-		return dls.lastErr
+	if terminal := dls._terminalErrorLocked(); terminal != nil {
+		return terminal
 	}
-
-	if dls.errorCount > maxErrorCount {
-		fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, maxErrorCount, dls.lastErr)
-		dls._closeWaiters(dls.lastErr)
-		return dls.lastErr
+	if ensureFailed {
+		dls._scheduleRetryLocked()
 	}
 
 	return nil
@@ -503,6 +653,9 @@ loop:
 	}
 
 	n, skipped, err := dl.dls.item.WriteAtNoOverwrite(p, dl.offset)
+	if err != nil {
+		dl.writeErr = err
+	}
 	if skipped == n {
 		dl.skipped += int64(skipped)
 	} else {
@@ -638,7 +791,13 @@ func (dl *downloader) download() (n int64, err error) {
 	// defer log.Trace(dl.dls.src, "")("err=%v", &err)
 	n, err = dl.in.WriteTo(dl)
 	if err != nil && !errors.Is(err, asyncreader.ErrorStreamAbandoned) {
-		return n, fmt.Errorf("vfs reader: failed to write to cache file: %w", err)
+		dl.mu.Lock()
+		writeErr := dl.writeErr
+		dl.mu.Unlock()
+		if writeErr != nil {
+			return n, fmt.Errorf("vfs reader: failed to write to cache file: %w", err)
+		}
+		return n, fmt.Errorf("vfs reader: failed to read source: %w", err)
 	}
 
 	return n, nil

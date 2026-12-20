@@ -1337,6 +1337,8 @@ func newB2DiscoveryOracle(t *testing.T, ctx context.Context) *b2DiscoveryOracle 
 			info := file(request.Name, x.data[id], "copy-"+key, source.ModTime, request.ParentId)
 			x.publications++
 			_ = json.NewEncoder(w).Encode(info)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/uploads/"):
+			w.WriteHeader(204)
 		case r.Method == "DELETE":
 			x.deletes++
 			w.WriteHeader(204)

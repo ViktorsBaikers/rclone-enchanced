@@ -161,6 +161,35 @@ func TestPutUploadPartChannelID(t *testing.T) {
 	assert.Equal(t, []string{"", "channelId=9002", "channelId=9002"}, queries)
 }
 
+type seekableReadCloser struct {
+	*bytes.Reader
+}
+
+func (seekableReadCloser) Close() error { return nil }
+
+func TestNewSeekableLimitReaderUnwrapsUnbufferedAccount(t *testing.T) {
+	ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+	transfer := accounting.Stats(ctx).NewTransferRemoteSize("account.bin", 8, nil, nil)
+	account := transfer.Account(ctx, seekableReadCloser{bytes.NewReader([]byte("abcdefgh"))})
+	defer func() {
+		transfer.Done(ctx, nil)
+		_ = account.Close()
+	}()
+
+	reader := newSeekableLimitReader(account, 4)
+	seeker, ok := reader.(io.Seeker)
+	require.True(t, ok, "unbuffered accounting.Account should expose a seekable limit reader")
+	buf := make([]byte, 4)
+	_, err := io.ReadFull(reader, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "abcd", string(buf))
+	_, err = seeker.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	_, err = io.ReadFull(reader, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "abcd", string(buf))
+}
+
 func TestB1EmptyCompletion(t *testing.T) {
 	for _, expected := range []int64{0, -1} {
 		o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
@@ -205,6 +234,43 @@ func TestUnknownSizeResumeChecksum(t *testing.T) {
 				assert.False(t, aborted)
 			})
 		}
+	}
+}
+
+func TestObjectChunkWriterAbortDeletesSession(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusNotFound, http.StatusConflict} {
+		called := false
+		o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			assert.Equal(t, http.MethodDelete, r.Method)
+			assert.Equal(t, "/api/v1/uploads/upload", r.URL.Path)
+			w.WriteHeader(status)
+		})
+		writer := &objectChunkWriter{o: o, uploadInfo: &uploadInfo{uploadID: "upload"}}
+		require.NoError(t, writer.Abort(context.Background()))
+		assert.True(t, called)
+	}
+	{
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		called := false
+		o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			assert.Equal(t, http.MethodDelete, r.Method)
+			w.WriteHeader(http.StatusNoContent)
+		})
+		writer := &objectChunkWriter{o: o, uploadInfo: &uploadInfo{uploadID: "upload"}}
+		require.NoError(t, writer.Abort(canceled))
+		assert.True(t, called)
+	}
+	for _, info := range []*uploadInfo{{uploadID: "upload", guarded: &guardedIntent{}}, {uploadID: "upload", completed: true}, {}} {
+		called := false
+		o := newUploadTestObject(t, func(http.ResponseWriter, *http.Request) {
+			called = true
+		})
+		writer := &objectChunkWriter{o: o, uploadInfo: info}
+		require.NoError(t, writer.Abort(context.Background()))
+		assert.False(t, called)
 	}
 }
 
@@ -286,7 +352,7 @@ func TestUploadPartRetryAndShortSource(t *testing.T) {
 			if short {
 				size++
 			}
-			blocks, err := o.putUploadPart(context.Background(), &uploadInfo{uploadID: "upload"}, 1, strings.NewReader(data), size)
+			blocks, err := o.putUploadPart(context.Background(), &uploadInfo{uploadID: "upload"}, 1, newSeekableLimitReader(strings.NewReader(data), size), size)
 			if short {
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 				assert.Empty(t, blocks)
@@ -297,6 +363,40 @@ func TestUploadPartRetryAndShortSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUploadMultipartRetriesSeekableSource(t *testing.T) {
+	const data = "data"
+	attempts := 0
+	var received []string
+	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/uploads":
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/uploads":
+			_, _ = io.WriteString(w, `{"id":"upload","name":"file.txt","partSize":16777216,"expectedSize":4,"modTime":"2026-01-01T00:00:00Z","encryption":false,"conflictPolicy":"replace","state":"open","expiresAt":"2036-01-01T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","requiresCompletionManifest":true}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/uploads/upload/parts/1":
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			received = append(received, string(body))
+			attempts++
+			if attempts == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, uploadAck(data))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	source := bytes.NewReader([]byte(data))
+	src := noHashSource{object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(data)), true, nil, nil)}
+	info, err := o.uploadMultipart(context.Background(), o.remote, source, src)
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts)
+	assert.Equal(t, []string{data, data}, received)
+	assert.Equal(t, "upload", info.uploadID)
 }
 
 func TestB1ResumeCurrentBytes(t *testing.T) {

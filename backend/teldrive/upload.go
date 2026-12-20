@@ -19,6 +19,7 @@ import (
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/pool"
@@ -137,7 +138,27 @@ func (w *objectChunkWriter) Close(ctx context.Context) error {
 }
 
 func (w *objectChunkWriter) Abort(ctx context.Context) error {
-	return nil
+	info := w.uploadInfo
+	if info == nil || info.uploadID == "" || info.guarded != nil || info.completed {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	opts := rest.Opts{
+		Method:     http.MethodDelete,
+		Path:       "/api/v1/uploads/" + url.PathEscape(info.uploadID),
+		NoResponse: true,
+	}
+	return w.o.fs.pacer.Call(func() (bool, error) {
+		resp, err := w.o.fs.srv.Call(cleanupCtx, &opts)
+		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict) {
+			return false, nil
+		}
+		return shouldRetry(cleanupCtx, resp, err)
+	})
 }
 
 func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.ObjectInfo) (*uploadInfo, error) {
@@ -523,7 +544,7 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 		if info.completed {
 			return nil, errAdmissionUnresolved
 		}
-		blocks, err := o.putUploadPart(ctx, info, int(partNo), io.LimitReader(in, partSize), partSize)
+		blocks, err := o.putUploadPart(ctx, info, int(partNo), newSeekableLimitReader(in, partSize), partSize)
 		if err != nil {
 			return nil, err
 		}
@@ -535,6 +556,65 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 		return nil, errors.New("source exceeds declared upload size")
 	}
 	return info, nil
+}
+
+type seekableLimitReader struct {
+	reader    io.Reader
+	seeker    io.Seeker
+	start     int64
+	size      int64
+	remaining int64
+}
+
+// newSeekableLimitReader bounds a part without hiding an underlying Seeker, so
+// putUploadPart can rewind the source after a retryable request failure.
+func newSeekableLimitReader(in io.Reader, size int64) io.Reader {
+	if size < 0 {
+		return io.LimitReader(in, size)
+	}
+	seeker, ok := in.(io.Seeker)
+	if !ok {
+		// Normal copy/RcatSize callers wrap the source in an unbuffered
+		// accounting.Account. Its WithSeeker keeps accounting active while
+		// exposing the underlying seekable reader for part retries.
+		if account, isAccount := in.(*accounting.Account); isAccount {
+			if accountSeeker, seekerErr := account.WithSeeker(); seekerErr == nil {
+				in = accountSeeker
+				seeker, ok = accountSeeker, true
+			}
+		}
+		if !ok {
+			return io.LimitReader(in, size)
+		}
+	}
+	start, err := seeker.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return io.LimitReader(in, size)
+	}
+	return &seekableLimitReader{reader: in, seeker: seeker, start: start, size: size, remaining: size}
+}
+
+func (r *seekableLimitReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.remaining -= int64(n)
+	return n, err
+}
+
+func (r *seekableLimitReader) Seek(offset int64, whence int) (int64, error) {
+	if whence != io.SeekStart || offset < 0 || offset > r.size {
+		return 0, fmt.Errorf("invalid upload part seek offset=%d whence=%d", offset, whence)
+	}
+	if _, err := r.seeker.Seek(r.start+offset, io.SeekStart); err != nil {
+		return 0, err
+	}
+	r.remaining = r.size - offset
+	return offset, nil
 }
 
 func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int, reader io.Reader, size int64) ([]byte, error) {

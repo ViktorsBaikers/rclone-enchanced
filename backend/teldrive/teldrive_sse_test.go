@@ -854,13 +854,13 @@ func TestB3SSETypedExit(t *testing.T) {
 						status = http.StatusForbidden
 					}
 					b3Receive(t, first.fixed(status, nil, "untyped private text"))
-					require.True(t, b3Receive(t, done), "real HTTP auth status is terminal")
-					require.Zero(t, clock.active.Load())
-					time.Sleep(2 * time.Minute)
-					b3NoObservation(t, attempts)
-					b3NoObservation(t, applied)
+					next := b3WireNext(t, attempts, "")
+					require.GreaterOrEqual(t, next.at.Sub(first.at), 500*time.Millisecond)
 					require.Equal(t, 1, strings.Count(logs.String(), "authorization denied"))
 					require.NotContains(t, logs.String(), "untyped private text")
+					next.fixed(http.StatusOK, b3StrictHeaders(), b3Ready("baseline", 10)+b3Event(11, "recovered"))
+					require.True(t, b3Receive(t, applied).All)
+					require.Equal(t, []string{"recovered"}, b3Receive(t, applied).Subtrees)
 				case "misleading_digits":
 					first.reply <- b3WireReply{err: &tls.RecordHeaderError{Msg: "fixture error 401 403 404 token"}}
 					next := b3WireNext(t, attempts, "")

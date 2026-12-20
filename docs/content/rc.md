@@ -115,12 +115,17 @@ so you can browse to `http://127.0.0.1:5572/` or `http://127.0.0.1:5572/*`
 to see a listing of the remotes.  Objects may be requested from
 remotes using this syntax `http://127.0.0.1:5572/[remote:path]/path/to/object`
 
-Unless the rc server has authentication configured (`--rc-user`/`--rc-pass`
-or `--rc-htpasswd`) or the `--rc-no-auth` flag is set, only remotes already
-present in the config file may be served this way. Inline remotes (e.g.
-`[:webdav,url=...:]`), connection string parameters and bare local paths are
-rejected, since instantiating them from an unauthenticated request could run
-commands or read arbitrary local files.
+Only remotes already present in the config file, and local paths (e.g.
+`[/path/to/dir]`), may be served this way. Inline remotes (e.g.
+`[:webdav,url=...:]`) and connection string parameters are always
+rejected, since instantiating them could run commands, and a web page
+can make a browser send requests like these to any rc server the
+browser can reach. The exception is `[:local:/path/to/dir]` without
+parameters, which is treated as a local path.
+
+Local paths are only served if the rc server has authentication
+configured (`--rc-user`/`--rc-pass` or `--rc-htpasswd`) or the
+`--rc-no-auth` flag is set.
 
 Default Off.
 
@@ -187,7 +192,47 @@ is served from if it is not set explicitly.
 Setting this to `*` allows any origin which is a security risk on an
 authenticated server.
 
+POST requests which a browser marks as coming from a different origin
+(with the `Sec-Fetch-Site` or `Origin` headers) are refused unless the
+origin is the one set here. This stops web pages driving the rc from
+the user's browser. Clients which aren't browsers, such as `rclone rc`
+and `curl`, don't send these headers and aren't affected. Nor are
+requests with `Content-Type: application/json` as browsers won't send
+those from a different origin unless it is the one set here, or
+requests with no `Sec-Fetch-Site` header whose `Origin` isn't `http` or
+`https` (for example `tauri://localhost`) as those come from desktop
+apps rather than web pages. Setting this to `*` disables the check.
+
+GET requests marked in the same way can only use
+[`--rc-serve`](#rc-serve) on remotes in the config file, as if the
+server had no authentication.
+
+A reverse proxy which changes the `Host` header can make requests from
+pages served through it look like they come from a different origin. If
+so set this flag to the origin the browser uses.
+
 Default is off (no CORS).
+
+### --rc-allow-host=NAME
+
+When the rc has no authentication (no `--rc-user`, `--rc-htpasswd`
+etc, including when `--rc-no-auth` is in use) plain HTTP requests
+arriving on a loopback address are refused unless the `Host` header is
+an IP address, `localhost` or a subdomain of `localhost`. This stops
+DNS rebinding attacks, where a web page points its own domain at
+127.0.0.1 so it can read the rc's responses.
+
+Use this flag (which may be repeated) to accept another name, for
+example one set in `/etc/hosts` or passed on by a reverse proxy on the
+same machine. Use `--rc-allow-host "*"` to accept any name.
+
+Alternatively a reverse proxy can be configured to send a `Host`
+header of `localhost`, or the address it connects to rclone on, in
+which case this flag isn't needed. If browsers use the rc through the
+proxy then see [`--rc-allow-origin`](#rc-allow-origin).
+
+Requests over TLS, unix sockets or to non-loopback addresses are not
+checked.
 
 ### --rc-web-fetch-url
 
@@ -233,7 +278,8 @@ use these methods.  The alternative is to use `--rc-user` and
 `--rc-pass` and use these credentials in the request.
 
 Without authorisation or this flag, POST request bodies are limited to
-64 KiB.
+64 KiB and [config](#setting-config-flags-with-_config) and
+[filter](#setting-filter-flags-with-_filter) options are ignored.
 
 Default Off.
 
