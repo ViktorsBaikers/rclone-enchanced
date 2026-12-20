@@ -118,3 +118,33 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenRejectsPartialResponseWithoutContentRange(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       int
+		contentRange string
+		body         string
+	}{
+		{name: "partial without content range", status: http.StatusPartialContent, body: "defg"},
+		{name: "foreign range", status: http.StatusPartialContent, contentRange: "bytes 0-3/10", body: "abcd"},
+		{name: "full body to range request", status: http.StatusOK, body: "0123456789"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+				if test.contentRange != "" {
+					w.Header().Set("Content-Range", test.contentRange)
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(test.body)))
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			})
+			o.id = "file-id"
+			o.size = 10
+			rc, err := o.Open(context.Background(), &fs.RangeOption{Start: 3, End: 6})
+			require.Error(t, err)
+			assert.Nil(t, rc)
+		})
+	}
+}
