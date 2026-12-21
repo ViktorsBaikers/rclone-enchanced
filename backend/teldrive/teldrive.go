@@ -983,6 +983,20 @@ func (f *Fs) newObject(ctx context.Context, remote string) (fs.Object, error) {
 	return f.newObjectWithInfo(ctx, remote, &res[0])
 }
 
+// lookupError hides the request URL and the server message, which carry the
+// looked up name, from logs; Unwrap keeps the cause for retry decisions.
+type lookupError struct {
+	cause error
+}
+
+func (e *lookupError) Error() string {
+	return "teldrive: lookup failed: " + logCause(e.cause)
+}
+
+func (e *lookupError) Unwrap() error {
+	return e.cause
+}
+
 func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInfo, error) {
 	encodedLeaf := f.opt.Enc.FromStandardName(leaf)
 	cursor := ""
@@ -993,9 +1007,12 @@ func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInf
 			Parameters: url.Values{"limit": []string{"200"}},
 		}
 		setParentParameter(opts.Parameters, pathID)
-		// K1: name needs parentId (else 422) and 1..255 bytes; servers without the filter ignore it, so keep the exact compare and cursor loop.
-		if opts.Parameters.Has("parentId") && encodedLeaf != "" && len(encodedLeaf) <= 255 {
+		// K1: name needs parentId or path (else 422) and 1..255 bytes; servers without the filter ignore it, so keep the exact compare and cursor loop.
+		if encodedLeaf != "" && len(encodedLeaf) <= 255 {
 			opts.Parameters.Set("name", encodedLeaf)
+			if !opts.Parameters.Has("parentId") {
+				opts.Parameters.Set("path", "/")
+			}
 		}
 		if cursor != "" {
 			opts.Parameters.Set("cursor", cursor)
@@ -1005,7 +1022,11 @@ func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInf
 		err := f.pacer.Call(func() (bool, error) {
 			var callErr error
 			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
-			return shouldRetry(ctx, resp, callErr)
+			retry, callErr := shouldRetry(ctx, resp, callErr)
+			if callErr != nil {
+				callErr = &lookupError{cause: callErr}
+			}
+			return retry, callErr
 		})
 		if err != nil {
 			return nil, err
