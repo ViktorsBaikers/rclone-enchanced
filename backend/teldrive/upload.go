@@ -677,6 +677,11 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		resp, callErr = o.fs.srv.Call(ctx, &opts)
 		if callErr != nil {
 			previousErr = callErr
+			// A busy lease is temporary; other conflicts must not be retried blindly.
+			var apiErr *apiError
+			if ctx.Err() == nil && errors.As(callErr, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "upload_part_busy" {
+				return true, callErr
+			}
 			return shouldRetry(ctx, resp, callErr)
 		}
 		// An existing part can be acknowledged without consuming the request body.

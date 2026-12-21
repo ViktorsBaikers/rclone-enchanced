@@ -794,7 +794,7 @@ func TestB3VFSOpenIdentity(t *testing.T) {
 				cutSeek: leaf == "seek_reopen",
 			}
 			f, streams := b3VFSBackend(t, "", func(w http.ResponseWriter, r *http.Request) {
-				rest, found := strings.CutPrefix(r.URL.Path, "/api/v1/files/")
+				rest, found := strings.CutPrefix(legacyContentPath(r.URL.Path), "/api/v1/files/")
 				if id, ok := strings.CutSuffix(rest, "/content"); found && ok {
 					content.serve(w, r, id)
 				} else {

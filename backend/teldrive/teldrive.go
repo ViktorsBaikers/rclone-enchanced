@@ -65,6 +65,9 @@ const (
 	// Telegram message capacity.
 	minChunkSize = 64 * fs.Mebi
 
+	// maxPageSize is the server's upper bound for a file listing page.
+	maxPageSize = 2000
+
 	// apiKeyHeaderName is the HTTP header used to pass the API key
 	apiKeyHeaderName = "X-Api-Key"
 )
@@ -119,6 +122,7 @@ this password to access. If not set, links will be publicly accessible.
 Controls the page size for directory listing API calls. Larger values
 reduce the number of API requests needed for directories with many files,
 but may increase response time and memory usage for each request.
+Must be between 1 and 2000.
 `,
 			Name:    "page_size",
 			Default: 200,
@@ -407,8 +411,9 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	opt.ChunkSize = alignChunkSize(opt.ChunkSize)
 	if opt.PageSize < 1 {
 		opt.PageSize = 100
-	} else if opt.PageSize > 200 {
-		opt.PageSize = 200
+	}
+	if err := checkPageSize(opt.PageSize); err != nil {
+		return nil, err
 	}
 
 	f := &Fs{
@@ -1320,6 +1325,9 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		Path:    fmt.Sprintf("/api/v1/files/%s/content", o.id),
 		Options: options,
 	}
+	if o.name != "" {
+		opts.Path += "/" + url.PathEscape(o.name)
+	}
 
 	err = o.fs.pacer.Call(func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)
@@ -1615,3 +1623,11 @@ var (
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.ListRer         = (*Fs)(nil)
 )
+
+// checkPageSize rejects listing page sizes outside the server's 1..2000 limit.
+func checkPageSize(pageSize int64) error {
+	if pageSize < 1 || pageSize > maxPageSize {
+		return fmt.Errorf("page_size must be between 1 and %d, got %d", maxPageSize, pageSize)
+	}
+	return nil
+}

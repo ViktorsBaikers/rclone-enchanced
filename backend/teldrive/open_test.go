@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -22,6 +24,7 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 	tests := []struct {
 		name             string
 		hasRange         bool
+		seek             int64
 		start            int64
 		end              int64
 		status           int
@@ -69,6 +72,10 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "open-ended seek", seek: 4,
+			status: http.StatusPartialContent, contentRange: "bytes 4-9/10", contentLength: "6", body: "456789",
+		},
+		{
 			name: "range not satisfiable", hasRange: true, start: 3, end: 6,
 			status:  http.StatusRequestedRangeNotSatisfiable,
 			body:    `{"error":{"code":"range_not_satisfiable","message":"range invalid"}}`,
@@ -96,9 +103,16 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 			if test.hasRange {
 				options = append(options, &fs.RangeOption{Start: test.start, End: test.end})
 			}
+			if test.seek > 0 {
+				options = append(options, &fs.SeekOption{Offset: test.seek})
+			}
 			rc, err := o.Open(context.Background(), options...)
 			if test.hasRange {
 				assert.Equal(t, fmt.Sprintf("bytes=%d-%d", test.start, test.end), gotRange)
+			}
+			if test.seek > 0 {
+				// FixRangeOption bounds a seek to the known object size.
+				assert.Equal(t, fmt.Sprintf("bytes=%d-%d", test.seek, size-1), gotRange)
 			}
 			if test.wantErr {
 				require.Error(t, err)
@@ -147,4 +161,41 @@ func TestOpenRejectsPartialResponseWithoutContentRange(t *testing.T) {
 			assert.Nil(t, rc)
 		})
 	}
+}
+
+func TestOpenUsesNamedContentPath(t *testing.T) {
+	var gotPath string
+	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		w.Header().Set("Content-Length", "4")
+		_, _ = io.WriteString(w, "data")
+	})
+	o.id = "file-id"
+	o.name = "my movie #1.mkv"
+	o.size = 4
+	rc, err := o.Open(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, "/api/v1/files/file-id/content/my%20movie%20%231.mkv", gotPath)
+}
+
+func TestPageSizeAcceptsUpTo2000(t *testing.T) {
+	for _, valid := range []int64{1, 200, 2000} {
+		assert.NoError(t, checkPageSize(valid), valid)
+	}
+	for _, invalid := range []int64{0, 2001} {
+		assert.Error(t, checkPageSize(invalid), invalid)
+	}
+	_, err := NewFs(context.Background(), "test", "", configmap.Simple{"api_host": "http://127.0.0.1:1", "page_size": "2001"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "page_size")
+}
+
+// legacyContentPath maps the named content route onto the legacy one the
+// fixtures route on; the server serves both.
+func legacyContentPath(p string) string {
+	if before, _, ok := strings.Cut(p, "/content/"); ok {
+		return before + "/content"
+	}
+	return p
 }

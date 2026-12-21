@@ -365,6 +365,36 @@ func TestUploadPartRetryAndShortSource(t *testing.T) {
 	}
 }
 
+func TestPutUploadPartRetriesOnlyBusyConflict(t *testing.T) {
+	for _, code := range []string{"upload_part_busy", "upload_part_conflict"} {
+		t.Run(code, func(t *testing.T) {
+			attempts := 0
+			o := newUploadTestObject(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTP request") })
+			o.fs.srv = rest.NewClient(&http.Client{Transport: uploadTestTransport(func(r *http.Request) (*http.Response, error) {
+				defer func() { _ = r.Body.Close() }()
+				_, err := io.Copy(io.Discard, r.Body)
+				require.NoError(t, err)
+				attempts++
+				if attempts == 1 {
+					body := `{"error":{"code":"` + code + `","message":"conflict"}}`
+					return &http.Response{StatusCode: http.StatusConflict, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(uploadAck("busy payload"))), Request: r}, nil
+			})}).SetRoot("http://fake").SetErrorHandler(errorHandler)
+			data := "busy payload"
+			blocks, err := o.putUploadPart(context.Background(), &uploadInfo{uploadID: "upload"}, 1, newSeekableLimitReader(strings.NewReader(data), int64(len(data))), int64(len(data)))
+			if code == "upload_part_conflict" {
+				require.Error(t, err)
+				assert.Equal(t, 1, attempts)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 2, attempts)
+			assert.Equal(t, tdhash.SumString([]byte(data)), hex.EncodeToString(tdhash.SumBlockHashes(blocks)))
+		})
+	}
+}
+
 func TestUploadMultipartRetriesSeekableSource(t *testing.T) {
 	const data = "data"
 	attempts := 0

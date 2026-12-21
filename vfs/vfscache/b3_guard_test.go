@@ -52,6 +52,7 @@ func (f *b3GuardFixture) setFile(size int64) {
 }
 
 func (f *b3GuardFixture) serve(w http.ResponseWriter, r *http.Request) {
+	r.URL.Path = legacyContentPath(r.URL.Path)
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.URL.Path == "/api/v1/me":
@@ -464,4 +465,13 @@ func mustReadFile(t *testing.T, path string) []byte {
 	body, err := os.ReadFile(path)
 	require.NoError(t, err)
 	return body
+}
+
+// legacyContentPath maps the named content route onto the legacy one the
+// fixtures route on; the server serves both.
+func legacyContentPath(p string) string {
+	if before, _, ok := strings.Cut(p, "/content/"); ok {
+		return before + "/content"
+	}
+	return p
 }

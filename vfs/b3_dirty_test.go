@@ -416,6 +416,7 @@ func (f *b3ReconcileFixture) uploadIDForParent(t *testing.T, parent string) stri
 }
 
 func (f *b3ReconcileFixture) serve(w http.ResponseWriter, r *http.Request) {
+	r.URL.Path = legacyContentPath(r.URL.Path)
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.URL.Path == "/api/v1/me":
@@ -1114,4 +1115,13 @@ func TestB3DirtyFolderFollow(t *testing.T) {
 		require.NotNil(t, v.cache.DirtyItem(name))
 		require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
 	})
+}
+
+// legacyContentPath maps the named content route onto the legacy one the
+// fixtures route on; the server serves both.
+func legacyContentPath(p string) string {
+	if before, _, ok := strings.Cut(p, "/content/"); ok {
+		return before + "/content"
+	}
+	return p
 }

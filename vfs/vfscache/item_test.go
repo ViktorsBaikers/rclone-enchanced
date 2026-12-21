@@ -962,6 +962,7 @@ type b2CacheOracle struct {
 }
 
 func (x *b2CacheOracle) serve(w http.ResponseWriter, r *http.Request) {
+	r.URL.Path = legacyContentPath(r.URL.Path)
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")

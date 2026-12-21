@@ -358,6 +358,7 @@ func TestB2CopyAdmissionPacer(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
+				r.URL.Path = legacyContentPath(r.URL.Path)
 				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/content") {
 					switch r.URL.Path {
 					case "/api/v1/files/source-v1/content":

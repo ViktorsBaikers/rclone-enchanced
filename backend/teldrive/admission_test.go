@@ -1151,6 +1151,7 @@ func newB2DiscoveryOracle(t *testing.T, ctx context.Context) *b2DiscoveryOracle 
 		copyRequests: make(map[string]api.FileCopy), copySources: make(map[string]string),
 		observedScopes: make(map[admissionScopeKey]*admissionScope)}
 	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = legacyContentPath(r.URL.Path)
 		x.mu.Lock()
 		defer x.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
