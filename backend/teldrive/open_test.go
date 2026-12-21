@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -234,4 +236,114 @@ func legacyContentPath(p string) string {
 		return before + "/content"
 	}
 	return p
+}
+
+type versionedReply struct {
+	etag   string
+	status int
+}
+
+func newVersionedObject(t *testing.T, replies []versionedReply, ifRanges *[]string) *Object {
+	t.Helper()
+	var calls int
+	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		*ifRanges = append(*ifRanges, r.Header.Get("If-Range"))
+		reply := replies[min(calls, len(replies)-1)]
+		calls++
+		if reply.etag != "" {
+			w.Header().Set("ETag", reply.etag)
+		}
+		if reply.status == http.StatusOK {
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "0123456789")
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 3-6/10")
+		w.Header().Set("Content-Length", "4")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, "3456")
+	})
+	o.id = "file-id"
+	o.size = 10
+	return o
+}
+
+func openRange(o *Object) (io.ReadCloser, error) {
+	return o.Open(context.Background(), &fs.RangeOption{Start: 3, End: 6})
+}
+
+func TestOpenSendsIfRangeAfterFirstResponse(t *testing.T) {
+	var ifRanges []string
+	o := newVersionedObject(t, []versionedReply{{etag: `"A"`}}, &ifRanges)
+	for range 2 {
+		rc, err := openRange(o)
+		require.NoError(t, err)
+		require.NoError(t, rc.Close())
+	}
+	assert.Equal(t, []string{"", `"A"`}, ifRanges)
+}
+
+func TestOpenRejectsChangedContentVersion(t *testing.T) {
+	for name, second := range map[string]versionedReply{
+		"partial with new etag":           {etag: `"B"`, status: http.StatusPartialContent},
+		"full body when if-range differs": {etag: `"B"`, status: http.StatusOK},
+		"etag dropped":                    {status: http.StatusPartialContent},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var ifRanges []string
+			o := newVersionedObject(t, []versionedReply{{etag: `"A"`}, second}, &ifRanges)
+			rc, err := openRange(o)
+			require.NoError(t, err)
+			require.NoError(t, rc.Close())
+			rc, err = openRange(o)
+			assert.ErrorIs(t, err, errContentChanged)
+			assert.False(t, fserrors.IsRetryError(err))
+			assert.Nil(t, rc)
+		})
+	}
+}
+
+func TestOpenRejectsFullBodyWhenIfRangeMismatched(t *testing.T) {
+	var ifRanges []string
+	o := newVersionedObject(t, []versionedReply{{etag: `"A"`}, {etag: `"A"`, status: http.StatusOK}}, &ifRanges)
+	rc, err := openRange(o)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	rc, err = openRange(o)
+	assert.ErrorIs(t, err, errContentChanged)
+	assert.Nil(t, rc)
+}
+
+func TestOpenAcceptsMissingETag(t *testing.T) {
+	var ifRanges []string
+	o := newVersionedObject(t, []versionedReply{{}}, &ifRanges)
+	for range 2 {
+		rc, err := openRange(o)
+		require.NoError(t, err)
+		require.NoError(t, rc.Close())
+	}
+	assert.Equal(t, []string{"", ""}, ifRanges)
+}
+
+func TestOpenNewObjectAfterChangeSucceeds(t *testing.T) {
+	var ifRanges []string
+	o := newVersionedObject(t, []versionedReply{{etag: `"A"`}, {etag: `"B"`}}, &ifRanges)
+	rc, err := openRange(o)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	fresh := &Object{fs: o.fs, remote: o.remote, id: o.id, size: o.size}
+	rc, err = openRange(fresh)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	o.applyFileInfo(&api.FileInfo{Id: o.id, Size: o.size})
+	rc, err = openRange(o)
+	require.NoError(t, err, "a re-published object starts a new content version")
+	require.NoError(t, rc.Close())
+}
+
+func TestNewObjectWithInfoKeepsGeneration(t *testing.T) {
+	obj, err := (&Fs{}).newObjectWithInfo(context.Background(), "f", &api.FileInfo{Id: "x", Generation: 7})
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), obj.(*Object).generation)
 }

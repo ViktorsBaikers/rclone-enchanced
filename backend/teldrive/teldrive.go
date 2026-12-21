@@ -25,6 +25,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -271,6 +272,11 @@ type Object struct {
 	generation    int64  // authoritative file generation
 	guardedResult *api.GuardedFileEntry
 	guardedEpoch  uint64 // namespace epoch captured before the completing request
+
+	// contentETag holds the first content ETag (string) served for this
+	// object; later reads must match it so range reads never mix content
+	// versions. atomic.Value, not atomic.Pointer: Update and Move copy Object.
+	contentETag atomic.Value
 }
 
 type apiError struct {
@@ -821,15 +827,16 @@ func (f *Fs) newObjectWithInfo(_ context.Context, remote string, info *api.FileI
 		return nil, fs.ErrorObjectNotFound
 	}
 	o := &Object{
-		fs:       f,
-		remote:   remote,
-		id:       info.Id,
-		size:     info.Size,
-		parentId: parentIDOrRoot(info.ParentId),
-		name:     info.Name,
-		modTime:  info.ModTime,
-		mimeType: info.MimeType,
-		hash:     fileHashValue(info.Hash),
+		fs:         f,
+		remote:     remote,
+		id:         info.Id,
+		size:       info.Size,
+		parentId:   parentIDOrRoot(info.ParentId),
+		name:       info.Name,
+		modTime:    info.ModTime,
+		mimeType:   info.MimeType,
+		hash:       fileHashValue(info.Hash),
+		generation: info.Generation,
 	}
 	if info.Kind == "folder" {
 		return o, fs.ErrorIsDir
@@ -1409,6 +1416,10 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 	return created.PublicURL, nil
 }
 
+// errContentChanged reports that a read of an object reached a different
+// content version than an earlier read of the same object.
+var errContentChanged = errors.New("teldrive: file content changed during read")
+
 // Open an object for read
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.ReadCloser, err error) {
 	var resp *http.Response
@@ -1424,6 +1435,16 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if o.name != "" && o.name != "." && o.name != ".." {
 		opts.Path += "/" + url.PathEscape(o.name)
 	}
+	var requestRange string
+	for _, option := range options {
+		if key, value := option.Header(); strings.EqualFold(key, "Range") {
+			requestRange = value
+		}
+	}
+	expected, _ := o.contentETag.Load().(string)
+	if requestRange != "" && expected != "" {
+		opts.ExtraHeaders = map[string]string{"If-Range": expected}
+	}
 
 	err = o.fs.pacer.Call(func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)
@@ -1433,17 +1454,37 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if err != nil {
 		return nil, err
 	}
-	var requestRange string
-	for _, option := range options {
-		if key, value := option.Header(); strings.EqualFold(key, "Range") {
-			requestRange = value
-		}
+	if err := o.checkContentVersion(resp, expected, requestRange); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
 	}
 	if err := validateRangeResponse(resp, requestRange, o.size); err != nil {
 		_ = resp.Body.Close()
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// checkContentVersion binds the object to the first ETag it is served and
+// rejects any later response from another content version. A 200 to a range
+// request that carried If-Range means the server saw a different version.
+func (o *Object) checkContentVersion(resp *http.Response, expected, requestRange string) error {
+	etag := resp.Header.Get("ETag")
+	if expected == "" && etag != "" && o.contentETag.CompareAndSwap(nil, etag) {
+		return nil
+	}
+	if expected == "" {
+		expected, _ = o.contentETag.Load().(string)
+		if expected == "" {
+			return nil
+		}
+	} else if requestRange != "" && resp.StatusCode == http.StatusOK {
+		return fserrors.NoRetryError(errContentChanged)
+	}
+	if etag != expected {
+		return fserrors.NoRetryError(errContentChanged)
+	}
+	return nil
 }
 
 // validateRangeResponse checks that resp carries exactly the requested bytes.
@@ -1674,6 +1715,7 @@ func (o *Object) applyFileInfo(info *api.FileInfo) {
 	o.mimeType = info.MimeType
 	o.hash = fileHashValue(info.Hash)
 	o.generation = info.Generation
+	o.contentETag = atomic.Value{}
 }
 
 func setParentParameter(values url.Values, parentID string) {
