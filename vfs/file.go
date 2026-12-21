@@ -224,7 +224,6 @@ func (f *File) applyPendingRename() {
 func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	f.mu.RLock()
 	d := f.d
-	oldDir, oldDPath, oldLeaf := f.d, f.dPath, f.leaf
 	oldPendingRenameFun := f.pendingRenameFun
 	oldPath := f._cachePath()
 	newCacheName := f._fixCachePath(newName)
@@ -238,6 +237,16 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 
 	// File.mu is unlocked here to call Dir.Path()
 	newPath := path.Join(destDir.Path(), newCacheName)
+
+	// A pending guarded file captures its new destination before any name changes.
+	var capture *vfscache.RenameCapture
+	if d.vfs.cache != nil {
+		var err error
+		if capture, err = d.vfs.cache.CaptureRename(oldPath, newPath); err != nil {
+			fs.Errorf(f.Path(), "File.Rename error: %v", err)
+			return err
+		}
+	}
 
 	renameCall := func(ctx context.Context) (err error) {
 		// chain rename calls if any
@@ -276,13 +285,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		}
 		// Rename in the cache
 		if d.vfs.cache != nil && d.vfs.cache.Exists(oldPath) {
-			if err := d.vfs.cache.Rename(oldPath, newPath, newObject); err != nil {
-				if errors.Is(err, vfscache.ErrRenameRolledBack) {
-					f.mu.Lock()
-					f.d, f.dPath, f.leaf = oldDir, oldDPath, oldLeaf
-					f.mu.Unlock()
-					return err
-				}
+			if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture); err != nil {
 				fs.Infof(f.Path(), "File.Rename failed in Cache: %v", err)
 			}
 		}

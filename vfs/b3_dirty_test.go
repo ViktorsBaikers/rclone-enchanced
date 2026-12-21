@@ -484,6 +484,21 @@ func (f *b3ReconcileFixture) serve(w http.ResponseWriter, r *http.Request) {
 		f.mkdirs++
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusBadRequest)
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v1/files/"):
+		// A rename bumps the generation, as the server does.
+		var update api.UpdateFileInformation
+		_ = json.NewDecoder(r.Body).Decode(&update)
+		f.mu.Lock()
+		entry := f.entries[strings.TrimPrefix(r.URL.Path, "/api/v1/files/")]
+		if entry == nil || update.Name == "" {
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		entry.Name = update.Name
+		entry.Generation++
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/files/") && strings.HasSuffix(r.URL.Path, "/content"):
 		f.serveContent(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/files/"):

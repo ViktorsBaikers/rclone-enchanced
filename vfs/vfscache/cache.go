@@ -700,8 +700,27 @@ func rename(osOldPath, osNewPath string) error {
 
 // Rename the item in cache
 func (c *Cache) Rename(name string, newName string, newObj fs.Object) (err error) {
+	return c.RenameCaptured(name, newName, newObj, nil)
+}
+
+// CaptureRename captures the guarded write destination at newName for a
+// pending new file, before a file rename changes any name. It returns nil,
+// nil when the rename does not re-capture.
+func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, error) {
+	c.mu.Lock()
+	item := c.item[clean(name)]
+	c.mu.Unlock()
+	if item == nil {
+		return nil, nil
+	}
+	return item.captureRename(clean(newName))
+}
+
+// RenameCaptured renames the item in cache with the destination from
+// CaptureRename. A directory rename never re-captures.
+func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture) (err error) {
 	item, _ := c.get(name)
-	err = item.rename(name, newName, newObj)
+	err = item.rename(name, newName, newObj, capture)
 	if err != nil {
 		return err
 	}

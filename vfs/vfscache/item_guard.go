@@ -529,34 +529,42 @@ func (item *Item) _neverAttemptedLocked() bool {
 	return ok && state.RequestKey == "" && state.IntentFingerprint == "" && len(state.Request) == 0 && state.UploadID == ""
 }
 
-// ErrRenameRolledBack reports a rename of a pending guarded file which was
-// undone completely because its new destination could not be captured.
+// ErrRenameRolledBack reports a file rename of a pending guarded file which
+// was refused before any name changed, because its new destination could not
+// be captured.
 var ErrRenameRolledBack = errors.New("vfs cache: rename rolled back")
 
-// _renameCaptureLocked captures the destination at newName for a dirty guarded
-// generation which never sent anything, so the renamed file stays runnable.
-// It returns nil, nil when the item keeps the attempted path, which holds the
-// renamed generation. A remote object was already moved, bumping its
-// generation, so a fresh capture could adopt another writer's version: such
-// an item is held instead. A capture failure undoes the whole rename.
-//
-// Call with item.mu held and admissionChanging set, which keeps writes, stores
-// and other renames out; item.mu is released during the capture.
-func (item *Item) _renameCaptureLocked(newName string, remoteMoved bool) (*fs.GuardedWriteIntent, error) {
-	if remoteMoved || !item.guardActive || !item.info.Dirty || !item._neverAttemptedLocked() {
+// RenameCapture is the write destination captured at the new name of a
+// pending guarded new file before a file rename changes any name.
+type RenameCapture struct {
+	generation string
+	intent     fs.GuardedWriteIntent
+}
+
+// _renameCapturableLocked reports whether a file rename may re-capture the
+// destination: only a dirty guarded new file (absent baseline) which provably
+// sent nothing. A version baseline keeps its pinned version, so its renamed
+// generation is held. Call with item.mu held.
+func (item *Item) _renameCapturableLocked() bool {
+	return item.guardActive && item.info.Dirty && item._neverAttemptedLocked() &&
+		item.guardJournal.Intent.Baseline.Kind == fs.GuardedBaselineAbsent && item.guardJournal.Intent.Baseline.FileID == ""
+}
+
+// captureRename captures the destination at newName for a pending new file.
+// It returns nil, nil when the rename does not re-capture.
+func (item *Item) captureRename(newName string) (*RenameCapture, error) {
+	item.mu.Lock()
+	if !item._renameCapturableLocked() {
+		item.mu.Unlock()
 		return nil, nil
 	}
 	generation := item.info.UploadGeneration
 	item.mu.Unlock()
 	intent, err := item.c.fremote.(fs.GuardedWriteFs).CaptureWriteDestination(item.c.ctx, newName)
-	item.mu.Lock()
-	if item.info.UploadGeneration != generation || !item._neverAttemptedLocked() {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrRenameRolledBack, err)
 	}
-	return &intent, nil
+	return &RenameCapture{generation: generation, intent: intent}, nil
 }
 
 // reconcileGuardAttempt performs one read-only receipt proof and alias

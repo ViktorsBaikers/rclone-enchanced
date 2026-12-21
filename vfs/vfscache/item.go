@@ -1868,7 +1868,9 @@ func (item *Item) Sync() (err error) {
 }
 
 // rename the item
-func (item *Item) rename(name string, newName string, newObj fs.Object) (err error) {
+// capture is used only if the item is still the pending new file it was
+// captured for; otherwise the renamed generation keeps the attempted path.
+func (item *Item) rename(name string, newName string, newObj fs.Object, capture *RenameCapture) (err error) {
 	item.preAccess()
 	defer item.postAccess()
 	item.mu.Lock()
@@ -1902,13 +1904,14 @@ func (item *Item) rename(name string, newName string, newObj fs.Object) (err err
 		<-done
 	}
 	item.mu.Lock()
-	captured, err := item._renameCaptureLocked(newName, newObj != nil)
+	var captured *fs.GuardedWriteIntent
+	if capture != nil && newObj == nil && capture.generation == item.info.UploadGeneration && item._renameCapturableLocked() {
+		captured = &capture.intent
+	}
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen := item.admissionErr, item.admissionFrozen
 	dataMoved, metaMoved := false, false
-	if err == nil {
-		err = rename(item.c.toOSPath(name), item.c.toOSPath(newName))
-	}
+	err = rename(item.c.toOSPath(name), item.c.toOSPath(newName))
 	if err == nil {
 		dataMoved = true
 		err = rename(item.c.toOSPathMeta(name), item.c.toOSPathMeta(newName))
