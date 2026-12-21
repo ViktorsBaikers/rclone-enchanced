@@ -94,6 +94,13 @@ func TestItemReloadLookupErrorPresentUploads(t *testing.T) {
 		return err == nil
 	}, 10*time.Second, time.Millisecond)
 	checkObject(t, r, "full.txt", "full bytes")
+	// The clean-metadata save follows the upload; let it finish before TempDir cleanup.
+	item, found := c.get("full.txt")
+	require.True(t, found)
+	require.Eventually(t, func() bool {
+		uploading, queued := c.writeback.Stats()
+		return !item.IsDirty() && uploading == 0 && queued == 0
+	}, 10*time.Second, time.Millisecond)
 }
 
 // A partially cached dirty file whose start-up lookup fails is listed, is not
