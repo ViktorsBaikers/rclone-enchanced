@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -398,7 +400,7 @@ func (f *b3ReconcileFixture) reveal() {
 		upload.revealed = true
 		id := f.resultIDLocked(upload)
 		if entry := f.entries[id]; entry != nil {
-			// A committed replacement keeps the file id and bumps its generation.
+			// A committed b3EditedBytes keeps the file id and bumps its generation.
 			if upload.expected != "" && upload.completed {
 				entry.Size, entry.Generation, entry.ModTime = upload.size, cmp.Or(upload.gen, 1), upload.modTime
 				entry.Hash = &api.FileHash{Algorithm: "blake3", Value: f.resultHashLocked(upload)}
@@ -1629,14 +1631,94 @@ func b3EntriesNamed(f *b3ReconcileFixture, name string) int {
 	return n
 }
 
+// b3EditedBytes replaces "original version bytes" with different content and
+// a different size.
+const b3EditedBytes = "EDITED version bytes, now longer"
+
+// b3EditInPlace overwrites name from offset 0 without truncation, so the
+// original is verified before the first byte changes.
+func b3EditInPlace(t *testing.T, v *VFS, name, content string) {
+	t.Helper()
+	h, err := v.OpenFile(name, os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = h.WriteAt([]byte(content), 0)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	require.NotNil(t, v.cache.DirtyItem(name))
+}
+
+// b3ReplacedVersion asserts the server replaced seed in place with content.
+func b3ReplacedVersion(t *testing.T, v *VFS, fixture *b3ReconcileFixture, name, seed, content string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return v.cache.DirtyItem(name) == nil }, 10*time.Second, 5*time.Millisecond)
+	require.Empty(t, v.cache.HeldItem(name))
+	creates, _, _, _, _ := fixture.counts()
+	require.Equal(t, 1, creates)
+	require.Equal(t, 1, b3EntriesNamed(fixture, path.Base(name)))
+	fixture.mu.Lock()
+	upload := fixture.uploads[fixture.uploadOrder[len(fixture.uploadOrder)-1]]
+	require.Equal(t, seed, upload.expected)
+	require.Equal(t, content, string(upload.content))
+	require.EqualValues(t, 2, fixture.entries[seed].Generation)
+	require.EqualValues(t, len(content), fixture.entries[seed].Size)
+	fixture.mu.Unlock()
+	require.Equal(t, content, string(b3OpenBytes(t, v, name)))
+}
+
+// A live guarded edit which changes an existing file's bytes and size is
+// uploaded over the same file id and ends clean.
+func TestGuardEditOfExistingFileUploads(t *testing.T) {
+	const name = "folder/edited.txt"
+	m := b3NewRestartMount(t)
+	fixture := newB3ReconcileFixture()
+	fixture.addFolder("folder-1", "folder", "")
+	seed := fixture.seedFile("folder-1", "edited.txt", "original version bytes")
+	fixture.completeHook = func(*b3Upload) { fixture.reveal() }
+	v := m.start(t, fixture)
+	t.Cleanup(v.Shutdown)
+	b3EditInPlace(t, v, name, b3EditedBytes)
+	forceWriteback(t, v, name)
+	b3ReplacedVersion(t, v, fixture, name, seed, b3EditedBytes)
+}
+
+// A remote version written by someone else after the local cache was filled
+// still refuses the first local mutation: the original is verified there.
+func TestGuardEditRefusesForeignRemoteChange(t *testing.T) {
+	const name, original = "folder/edited.txt", "original version bytes"
+	m := b3NewRestartMount(t)
+	fixture := newB3ReconcileFixture()
+	fixture.addFolder("folder-1", "folder", "")
+	seed := fixture.seedFile("folder-1", "edited.txt", original)
+	v := m.start(t, fixture)
+	t.Cleanup(v.Shutdown)
+	require.Equal(t, original, string(b3OpenBytes(t, v, name)))
+
+	foreign := "FOREIGN version bytes!"
+	require.Len(t, foreign, len(original))
+	fixture.mu.Lock()
+	fixture.uploads[strings.TrimPrefix(seed, "file-")].content = []byte(foreign)
+	entry := fixture.entries[seed]
+	entry.Generation = 2
+	entry.Hash = &api.FileHash{Algorithm: "blake3", Value: tdhash.SumString([]byte(foreign))}
+	fixture.mu.Unlock()
+
+	h, err := v.OpenFile(name, os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, writeErr := h.WriteAt([]byte(b3EditedBytes), 0)
+	closeErr := h.Close()
+	require.Error(t, errors.Join(writeErr, closeErr), "a stale local original must not be edited")
+	creates, _, _, _, _ := fixture.counts()
+	require.Zero(t, creates)
+	fixture.mu.Lock()
+	require.EqualValues(t, 2, fixture.entries[seed].Generation)
+	fixture.mu.Unlock()
+}
+
 // An edit of an existing version keeps its frozen incarnation across a
 // restart: a restore can repeat the version's generation, so only the
 // server's incarnation check may admit or refuse it.
 func TestGuardRestartKeepsIncarnationForExistingVersion(t *testing.T) {
 	const name, original = "folder/edited.txt", "original version bytes"
-	// The rewrite keeps the original bytes: _store compares a version
-	// baseline's local digest with the original's (see the R9 report).
-	const replacement = original
 	edit := func(t *testing.T, rotate bool) (*VFS, *b3ReconcileFixture, string) {
 		m := b3NewRestartMount(t)
 		fixture := newB3ReconcileFixture()
@@ -1645,12 +1727,7 @@ func TestGuardRestartKeepsIncarnationForExistingVersion(t *testing.T) {
 		fixture.completeHook = func(*b3Upload) { fixture.reveal() }
 		v := m.start(t, fixture)
 		t.Cleanup(v.Shutdown)
-		h, err := v.OpenFile(name, os.O_WRONLY, 0o600)
-		require.NoError(t, err)
-		_, err = h.WriteAt([]byte(replacement[:8]), 0)
-		require.NoError(t, err)
-		require.NoError(t, h.Close())
-		require.NotNil(t, v.cache.DirtyItem(name))
+		b3EditInPlace(t, v, name, b3EditedBytes)
 		v.Shutdown()
 		if rotate {
 			fixture.mu.Lock()
@@ -1666,16 +1743,7 @@ func TestGuardRestartKeepsIncarnationForExistingVersion(t *testing.T) {
 
 	t.Run("same incarnation replaces the same file", func(t *testing.T) {
 		v, fixture, seed := edit(t, false)
-		require.Eventually(t, func() bool { return v.cache.DirtyItem(name) == nil }, 10*time.Second, 5*time.Millisecond)
-		creates, _, _, _, _ := fixture.counts()
-		require.Equal(t, 1, creates)
-		require.Equal(t, 1, b3EntriesNamed(fixture, "edited.txt"))
-		fixture.mu.Lock()
-		upload := fixture.uploads[fixture.uploadOrder[len(fixture.uploadOrder)-1]]
-		require.Equal(t, seed, upload.expected)
-		require.EqualValues(t, 2, fixture.entries[seed].Generation)
-		fixture.mu.Unlock()
-		require.Equal(t, replacement, string(b3OpenBytes(t, v, name)))
+		b3ReplacedVersion(t, v, fixture, name, seed, b3EditedBytes)
 	})
 
 	t.Run("rotated incarnation holds without a create", func(t *testing.T) {
@@ -1687,7 +1755,7 @@ func TestGuardRestartKeepsIncarnationForExistingVersion(t *testing.T) {
 		require.Equal(t, []string{"upload_recovery_changed"}, fixture.refusals)
 		require.EqualValues(t, 1, fixture.entries[seed].Generation)
 		fixture.mu.Unlock()
-		require.Equal(t, replacement, string(b3OpenBytes(t, v, name)))
+		require.Equal(t, b3EditedBytes, string(b3OpenBytes(t, v, name)))
 	})
 }
 

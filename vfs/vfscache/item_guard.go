@@ -327,14 +327,26 @@ func (item *Item) GuardedReceiptProof() (fs.GuardedReceiptProof, bool) {
 	}, true
 }
 
-// guardedLocalProof hashes the complete local plaintext and proves the frozen
-// baseline at the backend. The cache item must be unlocked by the caller.
+// guardedLocalProof hashes the complete local plaintext. An existing version
+// was verified in _beginMutation before the first byte changed, and the server
+// enforces its id and generation at create, so the edited bytes are never
+// compared with the original. The cache item must be unlocked by the caller.
 func (item *Item) guardedLocalProof(ctx context.Context, guard fs.GuardedWriteFs, cacheObj fs.Object, intent fs.GuardedWriteIntent, size int64) (fs.ContentHash, error) {
+	hasher, ok := guard.(fs.GuardedPlaintextHasher)
+	if intent.Baseline.Kind == fs.GuardedBaselineVersion && !ok {
+		return fs.ContentHash{}, fs.ErrGuardedProofUnavailable
+	}
 	in, err := cacheObj.Open(ctx)
 	if err != nil {
 		return fs.ContentHash{}, fmt.Errorf("vfs cache: failed to open guarded source: %w", err)
 	}
-	hash, verifyErr := guard.VerifyGuardedOriginal(ctx, intent, in, size)
+	var hash fs.ContentHash
+	var verifyErr error
+	if intent.Baseline.Kind == fs.GuardedBaselineVersion {
+		hash, verifyErr = hasher.HashGuardedPlaintext(ctx, in, size)
+	} else {
+		hash, verifyErr = guard.VerifyGuardedOriginal(ctx, intent, in, size)
+	}
 	return hash, errors.Join(verifyErr, in.Close())
 }
 
