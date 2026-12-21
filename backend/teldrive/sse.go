@@ -469,7 +469,9 @@ func (f *Fs) consumeOrderedSSE(ctx context.Context, body io.Reader, notify func(
 				return sseProtocol
 			}
 			next, ok := parseSSECursor(marker.Cursor)
-			if !ok || !cursor.accepts(next, name == "sync.ready") {
+			// Markers report the position the stream is synced through, which may
+			// equal the last delivered event; only a regression is a protocol error.
+			if !ok || !cursor.accepts(next, true) {
 				return sseProtocol
 			}
 			if name == "sync.ready" {

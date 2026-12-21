@@ -924,7 +924,7 @@ func b3Checkpoint(position int) string {
 }
 
 func TestB3SSEReplayBarrier(t *testing.T) {
-	for _, leaf := range []string{"full_replay_no_blanket_reset", "malformed_frame", "duplicate_ready", "regressing_cursor", "interrupted_replay", "callback_failure", "invalid_cursor_restarts", "oversized_reset_clears_cursor"} {
+	for _, leaf := range []string{"full_replay_no_blanket_reset", "malformed_frame", "duplicate_ready", "regressing_cursor", "checkpoint_at_last_event", "interrupted_replay", "callback_failure", "invalid_cursor_restarts", "oversized_reset_clears_cursor"} {
 		t.Run(leaf, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var reject atomic.Bool
@@ -964,10 +964,17 @@ func TestB3SSEReplayBarrier(t *testing.T) {
 					resume.fixed(http.StatusOK, b3StrictHeaders(), b3Event(12, "applied")+b3Ready("replay", 11)+b3Event(13, "must-not-apply"))
 					require.Equal(t, []string{"applied"}, b3Receive(t, applied).Subtrees)
 					resume = b3WireNext(t, attempts, b3Cursor(12))
-					resume.fixed(http.StatusOK, b3StrictHeaders(), b3Ready("replay", 13)+b3Checkpoint(13)+b3Event(14, "must-not-apply"))
+					resume.fixed(http.StatusOK, b3StrictHeaders(), b3Ready("replay", 13)+b3Checkpoint(12)+b3Event(14, "must-not-apply"))
 					resume = b3WireNext(t, attempts, b3Cursor(13))
 					resume.fixed(http.StatusOK, b3StrictHeaders(), b3Ready("replay", 13)+b3Event(12, "must-not-apply"))
 					b3WireNext(t, attempts, b3Cursor(13))
+				case "checkpoint_at_last_event":
+					// The server checkpoints at the last delivered event; only a regression is a protocol error.
+					resume.fixed(http.StatusOK, b3StrictHeaders(), b3Event(12, "replayed")+b3Ready("replay", 12)+b3Checkpoint(12)+
+						b3Event(13, "live")+b3Checkpoint(13)+b3Checkpoint(15))
+					require.Equal(t, []string{"replayed"}, b3Receive(t, applied).Subtrees)
+					require.Equal(t, []string{"live"}, b3Receive(t, applied).Subtrees)
+					b3WireNext(t, attempts, b3Cursor(15))
 				case "interrupted_replay":
 					partial := b3Event(13, "partial")
 					resume.fixed(http.StatusOK, b3StrictHeaders(), b3Event(12, "applied")+partial[:len(partial)-1])
