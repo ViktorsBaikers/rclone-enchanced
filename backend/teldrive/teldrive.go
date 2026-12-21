@@ -165,6 +165,15 @@ traffic to a different server or CDN endpoint.
 			Name:      "upload_host",
 			Sensitive: true,
 		}, {
+			Name:    "no_pool",
+			Default: false,
+			Help: `Accepted for compatibility with the upstream TelDrive rclone build.
+
+It has no effect: this build does not use the server-side download
+pool switch and never adds d=1 to content requests.
+`,
+			Advanced: true,
+		}, {
 			Name:    "encrypt_files",
 			Default: false,
 			Help: `Enable native TelDrive encryption for stored files.
