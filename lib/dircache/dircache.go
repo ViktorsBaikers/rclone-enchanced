@@ -26,7 +26,7 @@ type DirCache struct {
 	rootLineage map[string]bool
 	pinRoot     bool              // immutable after construction
 	dirEpochs   map[string]uint64 // per-directory content fences, bounded
-	dirSeq      uint64            // last value handed to a directory fence
+	dirSeq      uint64            // moves on every directory or global bump
 	dirFloor    uint64            // fence of every directory absent from dirEpochs
 
 	mu           sync.Mutex // protects the below
@@ -113,7 +113,8 @@ func (dc *DirCache) DirEpoch(dirID string) uint64 {
 }
 
 // DirEpochMark returns a fence no directory has moved past yet: passed to
-// CheckDir it rejects any directory bumped after the mark was taken.
+// CheckDir it rejects any directory bumped after the mark was taken. The mark
+// itself moves on every global or directory bump.
 func (dc *DirCache) DirEpochMark() uint64 {
 	if !dc.pinRoot {
 		return 0
@@ -147,8 +148,9 @@ func (dc *DirCache) BumpDir(dirIDs ...string) {
 	dc.bumpDirLocked(dirIDs)
 }
 
+// Directory IDs are UUIDs whose case varies between event and listing sources.
 func (dc *DirCache) dirEpochLocked(dirID string) uint64 {
-	if e, ok := dc.dirEpochs[dirID]; ok {
+	if e, ok := dc.dirEpochs[strings.ToLower(dirID)]; ok {
 		return e
 	}
 	return dc.dirFloor
@@ -156,6 +158,7 @@ func (dc *DirCache) dirEpochLocked(dirID string) uint64 {
 
 func (dc *DirCache) bumpDirLocked(dirIDs []string) {
 	for _, id := range dirIDs {
+		id = strings.ToLower(id)
 		if _, ok := dc.dirEpochs[id]; !ok && len(dc.dirEpochs) >= dirEpochLimit {
 			dc.dropDirEpochsLocked()
 		}
@@ -174,6 +177,7 @@ func (dc *DirCache) dropDirEpochsLocked() {
 }
 
 func (dc *DirCache) dropDirEpochLocked(id string) {
+	id = strings.ToLower(id)
 	if _, ok := dc.dirEpochs[id]; ok {
 		delete(dc.dirEpochs, id)
 		dc.dirFloor = dc.dirSeq
@@ -182,6 +186,7 @@ func (dc *DirCache) dropDirEpochLocked(id string) {
 
 func (dc *DirCache) bumpGlobalLocked() {
 	dc.epoch++
+	dc.dirSeq++
 	dc.dropDirEpochsLocked()
 }
 
@@ -194,6 +199,9 @@ type NamespaceView struct {
 // BumpDir declares the change content-only: only the fences of dirIDs move.
 // The global epoch and aliases stay, whatever scope the resolver returns.
 func (v NamespaceView) BumpDir(dirIDs ...string) {
+	if !v.dc.pinRoot {
+		return
+	}
 	*v.contentOnly = true
 	v.dc.bumpDirLocked(dirIDs)
 }
@@ -335,6 +343,9 @@ func (dc *DirCache) Flush() {
 	dc.cacheMu.Lock()
 	dc.cache = make(map[string]string)
 	dc.invCache = make(map[string]string)
+	if dc.pinRoot {
+		dc.dropDirEpochsLocked()
+	}
 	dc.cacheMu.Unlock()
 }
 

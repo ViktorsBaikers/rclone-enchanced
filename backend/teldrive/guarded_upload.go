@@ -18,6 +18,7 @@ import (
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/lib/rest"
 )
@@ -100,8 +101,10 @@ func (f *Fs) partOrigin() string {
 }
 
 // GuardedNamespaceEpoch snapshots the namespace a receipt is installed against.
+// It moves on every namespace or directory content change, so a file event in
+// the destination parent still rejects the receipt.
 func (f *Fs) GuardedNamespaceEpoch() uint64 {
-	return f.dirCache.NamespaceEpoch()
+	return f.dirCache.DirEpochMark()
 }
 
 // HashGuardedPlaintext derives the exact plaintext digest a receipt publishes.
@@ -305,7 +308,7 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 		!validPartChecksum(proof.Hash.Value) || proof.LocalGeneration == "" {
 		return result, fs.ErrGuardedConflict
 	}
-	if proof.NamespaceEpoch != 0 && f.dirCache.NamespaceEpoch() != proof.NamespaceEpoch {
+	if proof.NamespaceEpoch != 0 && f.GuardedNamespaceEpoch() != proof.NamespaceEpoch {
 		return result, fs.ErrGuardedConflict
 	}
 	intent := &guardedIntent{incarnation: proof.RecoveryIncarnation, createKey: proof.AdmissionKey}
@@ -336,7 +339,7 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 			return result, err
 		}
 	}
-	if proof.NamespaceEpoch != 0 && f.dirCache.NamespaceEpoch() != proof.NamespaceEpoch {
+	if proof.NamespaceEpoch != 0 && f.GuardedNamespaceEpoch() != proof.NamespaceEpoch {
 		return result, fs.ErrGuardedConflict
 	}
 	remote := f.opt.Enc.ToStandardName(entry.Name)
@@ -824,7 +827,7 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	if manifest.Hash == nil {
 		return nil, errAdmissionUnresolved
 	}
-	epoch := o.fs.dirCache.NamespaceEpoch()
+	epoch := o.fs.GuardedNamespaceEpoch()
 	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
 		if err := verifyAdmissionUploadSource(ctx, intent.Source, manifest); err != nil {
 			return nil, err
@@ -848,8 +851,8 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	if err != nil {
 		return nil, o.fs.noteGuardedError(err)
 	}
-	if err := o.fs.dirCache.CheckNamespace(epoch); err != nil {
-		return nil, errors.Join(err, fs.ErrGuardedConflict)
+	if o.fs.GuardedNamespaceEpoch() != epoch {
+		return nil, errors.Join(dircache.ErrNamespaceChanged, fs.ErrGuardedConflict)
 	}
 	if resp == nil || resp.Header.Get("Etag") == "" || resp.Header.Get("Location") == "" {
 		return nil, errors.New("guarded completion is missing its exact result identity")

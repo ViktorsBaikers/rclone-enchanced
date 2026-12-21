@@ -44,4 +44,10 @@ func TestDirEpochMonotonicAcrossDrops(t *testing.T) {
 	require.NoError(t, dc.CheckDir(global, "C", mark))
 	dc.BumpDir("C")
 	require.ErrorIs(t, dc.CheckDir(global, "C", mark), ErrNamespaceChanged)
+	upper := dc.DirEpoch("D")
+	dc.BumpDir("d")
+	require.ErrorIs(t, dc.CheckDir(global, "D", upper), ErrNamespaceChanged, "listing ID case must not hide a bump")
+	dc.Flush()
+	assert.Empty(t, dc.dirEpochs)
+	require.NoError(t, dc.CheckDir(global, "C", dc.DirEpoch("C")))
 }

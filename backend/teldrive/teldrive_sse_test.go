@@ -1088,3 +1088,21 @@ func TestFolderEventMovesGlobalEpoch(t *testing.T) {
 		})
 	}
 }
+
+// A file event in the destination parent between capture and check rejects a
+// guarded receipt, as it did when every file event moved the global epoch.
+func TestGuardedReceiptRejectsFileEventInParent(t *testing.T) {
+	f, stream, applied := b3EpochFixture(t)
+	f.opt.GuardedUpload = true
+	proof := fs.GuardedReceiptProof{
+		Owner: "1", AdmissionKey: "admission", SessionID: "session", RecoveryIncarnation: guardedIncarnationFixture,
+		LocalGeneration: "generation", Size: 1, Hash: fs.ContentHash{Algorithm: "blake3", Value: strings.Repeat("ab", 32)},
+		NamespaceEpoch: f.GuardedNamespaceEpoch(),
+	}
+	require.NotZero(t, proof.NamespaceEpoch)
+	stream.send(t, b3Data(11, "file.created", b3Resource, `"kind":"file","after":`+b3Location(b3Left, "file.txt")))
+	b3Receive(t, applied)
+	assert.NotEqual(t, proof.NamespaceEpoch, f.GuardedNamespaceEpoch())
+	_, err := f.ReconcileGuardedReceipt(t.Context(), proof)
+	require.ErrorIs(t, err, fs.ErrGuardedConflict)
+}
