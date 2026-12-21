@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/require"
 )
@@ -32,6 +35,10 @@ var upstreamWritePath = []string{
 	`Copy "dir/a.txt" "dir/b.txt"`,
 	`Remove "dir/a.txt"`,
 	`Remove "dir/b.txt"`,
+	`Update "c.txt" size=3`,
+	`List ""`,
+	`NewObject "e.txt" err=true`,
+	`Put "e.txt" size=7`,
 }
 
 type callRecorder struct {
@@ -59,8 +66,11 @@ type recordFs struct {
 	features *fs.Features
 }
 
+var recordBuckets atomic.Int64
+
 func newRecordFs(ctx context.Context, t *testing.T, bucket string) *recordFs {
-	inner, err := memory.NewFs(ctx, "record", bucket, configmap.Simple{})
+	// Memory remotes are process-global, so each run gets a fresh bucket.
+	inner, err := memory.NewFs(ctx, "record", fmt.Sprintf("%s-%d", bucket, recordBuckets.Add(1)), configmap.Simple{})
 	require.NoError(t, err)
 	f := &recordFs{Fs: inner, rec: &callRecorder{}}
 	f.features = (&fs.Features{}).Fill(ctx, f)
@@ -150,10 +160,16 @@ func waitWrittenBack(t *testing.T, v *VFS, name string) {
 
 // writePathScenario creates, rewrites, truncates, renames and removes a file
 // through a full-mode cache with asynchronous write-back, one step at a time.
-func writePathScenario(t *testing.T, f fs.Fs) {
+// It then overwrites an object created outside the VFS, renames a dirty file
+// before its write-back is due, and restarts the VFS so the pending file is
+// uploaded by the cache reload.
+func writePathScenario(t *testing.T, f fs.Fs, seed fs.Fs) {
 	previous := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(t.TempDir()))
 	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(previous)) })
+	ctx := context.Background()
+	_, err := seed.Put(ctx, strings.NewReader("old contents"), object.NewStaticObjectInfo("c.txt", time.Now(), 12, true, nil, seed))
+	require.NoError(t, err)
 	opt := vfscommon.Opt
 	opt.CacheMode = vfscommon.CacheModeFull
 	opt.WriteBack = fs.Duration(10 * time.Millisecond)
@@ -161,26 +177,41 @@ func writePathScenario(t *testing.T, f fs.Fs) {
 	opt.CachePollInterval = 0
 	opt.PollInterval = 0
 	opt.DirCacheTime = fs.Duration(time.Hour)
-	v := New(context.Background(), f, &opt)
-	defer func() {
-		v.Shutdown()
-		_ = v.CleanUp()
-	}()
+	v := New(ctx, f, &opt)
 
 	require.NoError(t, v.Mkdir("dir", 0o777))
-	write := func(flags int, off int64, data string) {
-		h, err := v.OpenFile("dir/a.txt", flags, 0o666)
+	write := func(v *VFS, name string, flags int, off int64, data string, wait bool) {
+		h, err := v.OpenFile(name, flags, 0o666)
 		require.NoError(t, err)
 		_, err = h.WriteAt([]byte(data), off)
 		require.NoError(t, err)
 		require.NoError(t, h.Close())
-		waitWrittenBack(t, v, "dir/a.txt")
+		if wait {
+			waitWrittenBack(t, v, name)
+		}
 	}
-	write(os.O_CREATE|os.O_WRONLY, 0, string(make([]byte, 1000)))
-	write(os.O_RDWR, 10, "middle")
-	write(os.O_RDWR|os.O_TRUNC, 0, "short")
+	write(v, "dir/a.txt", os.O_CREATE|os.O_WRONLY, 0, string(make([]byte, 1000)), true)
+	write(v, "dir/a.txt", os.O_RDWR, 10, "middle", true)
+	write(v, "dir/a.txt", os.O_RDWR|os.O_TRUNC, 0, "short", true)
 	require.NoError(t, v.Rename("dir/a.txt", "dir/b.txt"))
 	require.NoError(t, v.Remove("dir/b.txt"))
+	write(v, "c.txt", os.O_WRONLY|os.O_TRUNC, 0, "new", true)
+	v.Shutdown()
+
+	// Write-back far in the future: the rename happens while the file is dirty.
+	pending := opt
+	pending.WriteBack = fs.Duration(time.Hour)
+	v = New(ctx, f, &pending)
+	write(v, "d.txt", os.O_CREATE|os.O_WRONLY, 0, "pending", false)
+	require.NoError(t, v.Rename("d.txt", "e.txt"))
+	v.Shutdown()
+
+	v = New(ctx, f, &opt)
+	defer func() {
+		v.Shutdown()
+		_ = v.CleanUp()
+	}()
+	waitWrittenBack(t, v, "e.txt")
 }
 
 // disabledGuardFs exposes the fork guard interface with the option off. Any
@@ -208,16 +239,66 @@ func (f disabledGuardFs) VerifyGuardedOriginal(ctx context.Context, intent fs.Gu
 
 var _ fs.GuardedWriteFs = disabledGuardFs{}
 
+// admissionFs is a teldrive-like backend with guarded upload off: it exposes
+// upload admission and scoped change notification. Calls to those fork
+// interfaces are recorded apart from the upstream-visible calls.
+type admissionFs struct {
+	disabledGuardFs
+	fork *callRecorder
+}
+
+func newAdmissionFs(ctx context.Context, t *testing.T, bucket string) *admissionFs {
+	f := &admissionFs{disabledGuardFs: disabledGuardFs{newRecordFs(ctx, t, bucket)}, fork: &callRecorder{}}
+	f.features = (&fs.Features{}).Fill(ctx, f)
+	return f
+}
+
+func (f *admissionFs) CheckUploadAdmission(ctx context.Context, src fs.Object, remote string) (bool, error) {
+	f.fork.add("CheckUploadAdmission %q", remote)
+	return false, nil
+}
+
+func (f *admissionFs) ScopedChangeNotify(ctx context.Context, notify func(fs.ChangeScope) error, poll <-chan time.Duration) {
+	f.fork.add("ScopedChangeNotify")
+	go func() {
+		for range poll {
+		}
+	}()
+}
+
+var (
+	_ fs.UploadAdmissionChecker = (*admissionFs)(nil)
+	_ fs.ScopedChangeNotifier   = (*admissionFs)(nil)
+)
+
+// admissionForkCalls is every fork-interface call the admission-capable
+// backend may see in writePathScenario: one notifier per VFS start and an
+// admission check before the rename's server-side copy.
+var admissionForkCalls = map[string]bool{
+	`ScopedChangeNotify`:               true,
+	`CheckUploadAdmission "dir/b.txt"`: true,
+}
+
 // TestGuardedDisabledMatchesUpstreamWritePath proves that with guarded uploads
 // off, the backend sees exactly the v1.76.1 call sequence for a VFS write path,
-// whether or not the backend implements the fork guard interface.
+// whether or not the backend implements the fork guard, upload admission and
+// scoped change interfaces.
 func TestGuardedDisabledMatchesUpstreamWritePath(t *testing.T) {
 	ctx := context.Background()
 	plain := newRecordFs(ctx, t, "guard-disabled-plain")
-	writePathScenario(t, plain)
+	writePathScenario(t, plain, plain.Fs)
 	require.Equal(t, upstreamWritePath, plain.rec.snapshot(), "plain backend drifted from v1.76.1")
 
 	guarded := disabledGuardFs{newRecordFs(ctx, t, "guard-disabled-guarded")}
-	writePathScenario(t, guarded)
+	writePathScenario(t, guarded, guarded.Fs)
 	require.Equal(t, upstreamWritePath, guarded.rec.snapshot(), "guard-capable backend with the option off drifted from v1.76.1")
+
+	admission := newAdmissionFs(ctx, t, "guard-disabled-admission")
+	writePathScenario(t, admission, admission.Fs)
+	require.Equal(t, upstreamWritePath, admission.rec.snapshot(), "admission-capable backend with the option off drifted from v1.76.1")
+	forkCalls := admission.fork.snapshot()
+	t.Logf("fork calls: %q", forkCalls)
+	for _, call := range forkCalls {
+		require.True(t, admissionForkCalls[call], "unexpected fork call %s", call)
+	}
 }
