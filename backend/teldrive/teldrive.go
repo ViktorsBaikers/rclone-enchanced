@@ -883,6 +883,10 @@ func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInf
 			Parameters: url.Values{"limit": []string{"200"}},
 		}
 		setParentParameter(opts.Parameters, pathID)
+		// K1: name needs parentId (else 422) and 1..255 bytes; servers without the filter ignore it, so keep the exact compare and cursor loop.
+		if opts.Parameters.Has("parentId") && encodedLeaf != "" && len(encodedLeaf) <= 255 {
+			opts.Parameters.Set("name", encodedLeaf)
+		}
 		if cursor != "" {
 			opts.Parameters.Set("cursor", cursor)
 		}
