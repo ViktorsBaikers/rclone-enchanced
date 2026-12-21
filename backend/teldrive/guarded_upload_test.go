@@ -582,3 +582,15 @@ func TestReconcileGuardedReceiptRetriesOnEpochMove(t *testing.T) {
 	require.ErrorIs(t, err, dircache.ErrNamespaceChanged)
 	assert.NotErrorIs(t, err, fs.ErrGuardedConflict)
 }
+
+// A status answered for another session is definitive: it conflicts and names
+// the mismatch for the cache hold.
+func TestReconcileGuardedReceiptHoldsForeignSession(t *testing.T) {
+	f, proof, _, _ := b3ReceiptFixture(t, b3Resource, nil)
+	proof.SessionID = "other"
+	_, err := f.ReconcileGuardedReceipt(t.Context(), proof)
+	require.ErrorIs(t, err, fs.ErrGuardedConflict)
+	var named interface{ GuardedHoldReason() string }
+	require.ErrorAs(t, err, &named)
+	assert.Equal(t, "upload session does not match the receipt", named.GuardedHoldReason())
+}

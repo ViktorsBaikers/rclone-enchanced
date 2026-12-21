@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -58,6 +59,7 @@ type Cache struct {
 	localFn    func(remote string, size int64) error // if set, adds a local-only overlay entry
 	localRmFn  func(remote string)                   // if set, drops a local-only overlay entry
 
+	reconcileWG   sync.WaitGroup   // background guarded reconciliations
 	mu            sync.Mutex       // protects the following variables
 	cond          sync.Cond        // cond lock for synchronous cache cleaning
 	item          map[string]*Item // files/directories in the cache
@@ -431,9 +433,22 @@ func (c *Cache) SetLocalRemove(fn func(remote string)) {
 	c.localRmFn = fn
 }
 
-// GuardReconcileSleep waits d before a background guarded reconciliation and
-// reports false once ctx ends. Tests replace it before the cache starts.
-var GuardReconcileSleep = func(ctx context.Context, d time.Duration) bool {
+// guardReconcileSleep, when set, replaces the background backoff wait.
+var guardReconcileSleep atomic.Pointer[func(context.Context, time.Duration) bool]
+
+// SetGuardReconcileSleepForTest replaces the wait between background guarded
+// reconciliations for caches started afterwards and returns a restore
+// function. It exists for tests only.
+func SetGuardReconcileSleepForTest(fn func(ctx context.Context, d time.Duration) bool) (restore func()) {
+	previous := guardReconcileSleep.Swap(&fn)
+	return func() { guardReconcileSleep.Store(previous) }
+}
+
+// reconcileSleep waits d and reports false once ctx ends.
+func reconcileSleep(ctx context.Context, d time.Duration) bool {
+	if fn := guardReconcileSleep.Load(); fn != nil {
+		return (*fn)(ctx, d)
+	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -442,6 +457,12 @@ var GuardReconcileSleep = func(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// WaitGuardedReconcile waits for background guarded reconciliations, which
+// end once the cache context is cancelled.
+func (c *Cache) WaitGuardedReconcile() {
+	c.reconcileWG.Wait()
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.
@@ -468,7 +489,10 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 		items = append(items, item)
 	}
 	c.mu.Unlock()
-	sleep := GuardReconcileSleep
+	sleep := reconcileSleep
+	if fn := guardReconcileSleep.Load(); fn != nil {
+		sleep = *fn
+	}
 	for _, item := range items {
 		adopted, err := item.reconcileGuard(ctx)
 		if ctx.Err() != nil {
@@ -494,7 +518,11 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 			}
 		}
 		if retry {
-			go c.retryReconcileGuarded(item, sleep)
+			c.reconcileWG.Add(1)
+			go func() {
+				defer c.reconcileWG.Done()
+				c.retryReconcileGuarded(item, sleep)
+			}()
 		}
 	}
 }
@@ -504,6 +532,11 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 // held. An adopted item leaves the local overlay for its real listing.
 func (c *Cache) retryReconcileGuarded(item *Item, sleep func(context.Context, time.Duration) bool) {
 	for delay := time.Second; sleep(c.ctx, delay); delay = min(delay*2, guardReconcileMaxDelay) {
+		// The overlay was published at the held name; adoption may re-home
+		// the item onto another alias.
+		item.mu.Lock()
+		held := item.name
+		item.mu.Unlock()
 		adopted, err := item.reconcileGuard(c.ctx)
 		if c.ctx.Err() != nil {
 			return
@@ -513,7 +546,10 @@ func (c *Cache) retryReconcileGuarded(item *Item, sleep func(context.Context, ti
 		retry := !adopted && item._holdTransientLocked(err)
 		item.mu.Unlock()
 		if adopted && c.localRmFn != nil {
-			c.localRmFn(name)
+			c.localRmFn(held)
+			if name != held {
+				c.localRmFn(name)
+			}
 		}
 		if !retry {
 			return

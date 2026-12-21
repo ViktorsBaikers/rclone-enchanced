@@ -409,13 +409,18 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
 
 // shutdown the cache if it was running
 func (vfs *VFS) shutdownCache() {
-	if vfs.releaseCacheRoot != nil {
-		vfs.releaseCacheRoot()
-		vfs.releaseCacheRoot = nil
-	}
 	if vfs.cancelCache != nil {
 		vfs.cancelCache()
 		vfs.cancelCache = nil
+		// Background reconciliations end with the cache context; none may
+		// write after the cache root is released.
+		if vfs.cache != nil {
+			vfs.cache.WaitGuardedReconcile()
+		}
+	}
+	if vfs.releaseCacheRoot != nil {
+		vfs.releaseCacheRoot()
+		vfs.releaseCacheRoot = nil
 	}
 }
 

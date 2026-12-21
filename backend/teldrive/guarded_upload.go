@@ -44,8 +44,9 @@ func (e guardedMismatch) Error() string { return string(e) }
 func (e guardedMismatch) GuardedHoldReason() string { return string(e) }
 
 const (
-	errGuardedParentMoved  guardedMismatch = "guarded parent moved or is gone"
-	errGuardedNameReplaced guardedMismatch = "guarded name no longer holds the result"
+	errGuardedParentMoved    guardedMismatch = "guarded parent moved or is gone"
+	errGuardedNameReplaced   guardedMismatch = "guarded name no longer holds the result"
+	errGuardedForeignSession guardedMismatch = "upload session does not match the receipt"
 )
 
 // reverifyGuardedResult re-proves a guarded result whose namespace fence moved:
@@ -719,7 +720,7 @@ func (o *Object) getGuardedUploadSession(ctx context.Context, uploadID string, i
 		return nil, err
 	}
 	if session.ID != uploadID {
-		return nil, errAdmissionUnresolved
+		return nil, errors.Join(errGuardedForeignSession, errAdmissionUnresolved, fs.ErrGuardedConflict)
 	}
 	return &session, nil
 }

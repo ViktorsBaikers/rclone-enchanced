@@ -1260,8 +1260,7 @@ func b3CacheFiles(t *testing.T, m *b3RestartMount) map[string]string {
 func b3InjectReconcileSleep(t *testing.T) (slept <-chan time.Duration, wake chan struct{}) {
 	t.Helper()
 	waits, wake := make(chan time.Duration, 64), make(chan struct{})
-	previous := vfscache.GuardReconcileSleep
-	vfscache.GuardReconcileSleep = func(ctx context.Context, d time.Duration) bool {
+	restore := vfscache.SetGuardReconcileSleepForTest(func(ctx context.Context, d time.Duration) bool {
 		select {
 		case waits <- d:
 		default:
@@ -1272,8 +1271,8 @@ func b3InjectReconcileSleep(t *testing.T) (slept <-chan time.Duration, wake chan
 		case <-ctx.Done():
 			return false
 		}
-	}
-	t.Cleanup(func() { vfscache.GuardReconcileSleep = previous })
+	})
+	t.Cleanup(restore)
 	return waits, wake
 }
 
@@ -1302,6 +1301,10 @@ func TestB3GuardedRestartRetriesWhileServerUnavailable(t *testing.T) {
 	require.False(t, b3Persisted(t, m, "did not settle"), "a transient outcome is never durable")
 	require.NotNil(t, v.cache.DirtyItem(name))
 	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
+	// A memory-only hold refuses delete and rename like a durable one.
+	require.ErrorIs(t, v.Remove(name), EPERM)
+	require.ErrorIs(t, v.Rename(name, "folder/renamed.txt"), EPERM)
+	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
 
 	fixture.mu.Lock()
 	recovered, fixture.failGets = true, 0
@@ -1310,6 +1313,7 @@ func TestB3GuardedRestartRetriesWhileServerUnavailable(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return v.cache.DirtyItem(name) == nil && v.cache.HeldItem(name) == ""
 	}, 10*time.Second, time.Millisecond)
+	v.cache.WaitGuardedReconcile()
 	require.False(t, b3Persisted(t, m, "did not settle"))
 	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
 }
@@ -1394,4 +1398,41 @@ func TestB3GuardedRestartFenceDetectsIntruder(t *testing.T) {
 	require.Equal(t, "vfs cache: guarded name does not hold the result", v.cache.HeldItem(name))
 	require.True(t, b3Persisted(t, m, "guarded name does not hold the result"))
 	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
+}
+
+// Adoption after an outage may re-home the item: the parent was renamed on the
+// server meanwhile. The overlay published at the held path goes, and the new
+// path binds the real object.
+func TestB3GuardedRestartAdoptsUnderRenamedParent(t *testing.T) {
+	const payload = "pending bytes whose parent was renamed during an outage"
+	m, fixture, session := b3PendingRestart(t, payload)
+	fixture.setEntry("folder-1", "renamed", "folder", "")
+	fixture.mu.Lock()
+	fixture.uploads[session].segments = []string{"renamed"}
+	fixture.failGets = 1 << 20
+	fixture.mu.Unlock()
+	slept, wake := b3InjectReconcileSleep(t)
+
+	v := m.restartClient(t)
+	t.Cleanup(v.Shutdown)
+	b3VFSReceive(t, slept)
+	require.Contains(t, v.cache.HeldItem("folder/pending.txt"), "reconcile did not settle")
+	require.Equal(t, payload, string(b3OpenBytes(t, v, "folder/pending.txt")))
+
+	fixture.mu.Lock()
+	fixture.failGets = 0
+	fixture.mu.Unlock()
+	close(wake)
+	require.Eventually(t, func() bool {
+		return v.cache.DirtyItem("folder/pending.txt") == nil && v.cache.DirtyItem("renamed/pending.txt") == nil
+	}, 10*time.Second, time.Millisecond)
+	v.cache.WaitGuardedReconcile()
+
+	// Drop the client's stale alias for the old parent name; only the local
+	// overlay could still answer at the held path.
+	m.remote.(fs.DirCacheFlusher).DirCacheFlush()
+	_, err := v.Stat("folder/pending.txt")
+	require.Error(t, err, "no entry may remain at the held path")
+	b3VFSID(t, v, "renamed/pending.txt", "file-"+session)
+	require.Equal(t, payload, string(b3OpenBytes(t, v, "renamed/pending.txt")))
 }
