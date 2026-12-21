@@ -780,10 +780,13 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		// The installation fence is captured before the completing request.
 		epoch = guardedNamespaceEpoch(item.c.fremote)
 		state, ok := item._admissionStateLocked()
-		// Only a generation with no admitted request may adopt the current
-		// incarnation; a session stays bound to the one it was created under.
+		// Only a new-file generation with no admitted request may adopt the
+		// current incarnation: the server checks an empty slot live, but a
+		// restore can repeat a frozen version's generation. A session stays
+		// bound to the incarnation it was created under.
 		refresh, _ := item.c.fremote.(fs.GuardedIncarnationFs)
-		if !ok || state.RequestKey != "" || state.UploadID != "" || journal.AdmissionKey != "" || journal.SessionID != "" {
+		if !ok || state.RequestKey != "" || state.UploadID != "" || journal.AdmissionKey != "" || journal.SessionID != "" ||
+			journal.Intent.Baseline.Kind != fs.GuardedBaselineAbsent || journal.Intent.Baseline.FileID != "" {
 			refresh = nil
 		}
 		item.mu.Unlock()

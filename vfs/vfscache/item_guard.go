@@ -509,6 +509,7 @@ func (item *Item) _neverAttemptedLocked() bool {
 	journal := item.guardJournal
 	if item.mutationUncertain || item.guardHeld != "" || item.info.GuardHold != "" || item.info.MutationMarker != "" ||
 		journal == nil || journal.Generation != item.info.UploadGeneration ||
+		journal.AdmissionKey != "" || journal.SessionID != "" ||
 		journal.PublicationOutcome() != fs.GuardedPublicationAbsent || journal.PlainHash != nil || journal.PlainSize != 0 {
 		return false
 	}

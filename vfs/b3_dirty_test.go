@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -302,6 +303,8 @@ type b3Upload struct {
 	segments  []string
 	wrongHash bool
 	missing   bool
+	expected  string // file id a version-baseline create replaces
+	gen       int64  // result generation; 1 when zero
 }
 
 // b3ReconcileFixture is a synthetic server for restart reconciliation. It
@@ -328,6 +331,7 @@ type b3ReconcileFixture struct {
 	mkdirs       int
 	recovery     string   // discovered incarnation; b3DirtyRecovery when empty
 	incarnations []string // incarnation header of every create
+	refusals     []string // error code of every refused create
 }
 
 func newB3ReconcileFixture() *b3ReconcileFixture {
@@ -389,18 +393,60 @@ func (f *b3ReconcileFixture) uploadID(t *testing.T) string {
 func (f *b3ReconcileFixture) reveal() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, upload := range f.uploads {
+	for _, uploadID := range f.uploadOrder {
+		upload := f.uploads[uploadID]
 		upload.revealed = true
-		id := "file-" + upload.id
-		if f.entries[id] == nil {
-			f.entries[id] = &api.FileInfo{
-				Id: id, ParentId: upload.parentID, Name: upload.name, Kind: "file", Status: "active",
-				Size: upload.size, Generation: 1, ModTime: upload.modTime,
-				Hash: &api.FileHash{Algorithm: "blake3", Value: f.resultHashLocked(upload)},
+		id := f.resultIDLocked(upload)
+		if entry := f.entries[id]; entry != nil {
+			// A committed replacement keeps the file id and bumps its generation.
+			if upload.expected != "" && upload.completed {
+				entry.Size, entry.Generation, entry.ModTime = upload.size, cmp.Or(upload.gen, 1), upload.modTime
+				entry.Hash = &api.FileHash{Algorithm: "blake3", Value: f.resultHashLocked(upload)}
 			}
-			f.order = append(f.order, id)
+			continue
+		}
+		f.entries[id] = &api.FileInfo{
+			Id: id, ParentId: upload.parentID, Name: upload.name, Kind: "file", Status: "active",
+			Size: upload.size, Generation: cmp.Or(upload.gen, 1), ModTime: upload.modTime,
+			Hash: &api.FileHash{Algorithm: "blake3", Value: f.resultHashLocked(upload)},
+		}
+		f.order = append(f.order, id)
+	}
+}
+
+func (f *b3ReconcileFixture) resultIDLocked(upload *b3Upload) string {
+	if upload.expected != "" {
+		return upload.expected
+	}
+	return "file-" + upload.id
+}
+
+// seedFile publishes an existing file version with content.
+func (f *b3ReconcileFixture) seedFile(parent, name, content string) string {
+	f.mu.Lock()
+	upload := &b3Upload{
+		id: uuid.NewString(), parentID: parent, name: name, size: int64(len(content)),
+		content: []byte(content), completed: true, modTime: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+	f.uploads[upload.id] = upload
+	f.uploadOrder = append(f.uploadOrder, upload.id)
+	f.mu.Unlock()
+	f.reveal()
+	return "file-" + upload.id
+}
+
+// slotConflictLocked models the server's live destination slot check.
+func (f *b3ReconcileFixture) slotConflictLocked(parent, name string, expected api.GuardedSlotExpectation) bool {
+	var occupant *api.FileInfo
+	for _, entry := range f.entries {
+		if entry.ParentId == parent && entry.Name == name && entry.Status == "active" {
+			occupant = entry
 		}
 	}
+	if expected.Kind != "version" {
+		return occupant != nil
+	}
+	return occupant == nil || occupant.Id != expected.FileID || strconv.FormatInt(occupant.Generation, 10) != expected.Generation
 }
 
 func (f *b3ReconcileFixture) uploadIDForParent(t *testing.T, parent string) string {
@@ -489,9 +535,11 @@ func (f *b3ReconcileFixture) serveContent(w http.ResponseWriter, r *http.Request
 	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/files/"), "/content")
 	f.mu.Lock()
 	var content []byte
-	for _, upload := range f.uploads {
-		if "file-"+upload.id == id {
-			content = append([]byte(nil), upload.content...)
+	var etag string
+	for _, uploadID := range f.uploadOrder {
+		upload := f.uploads[uploadID]
+		if f.resultIDLocked(upload) == id && (upload.expected == "" || upload.revealed) {
+			content, etag = append([]byte(nil), upload.content...), `"`+f.resultHashLocked(upload)+`"`
 		}
 	}
 	f.mu.Unlock()
@@ -499,7 +547,9 @@ func (f *b3ReconcileFixture) serveContent(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	_, _ = w.Write(content)
+	// The content ETag is the quoted content hash, as the server sends it.
+	w.Header().Set("ETag", etag)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(content))
 }
 
 func (f *b3ReconcileFixture) serveList(w http.ResponseWriter, r *http.Request) {
@@ -541,6 +591,20 @@ func (f *b3ReconcileFixture) serveCreate(w http.ResponseWriter, r *http.Request)
 		parent = *request.Destination.ParentID
 	}
 	f.mu.Lock()
+	code := ""
+	switch {
+	case r.Header.Get("X-TelDrive-Recovery-Incarnation") != cmp.Or(f.recovery, b3DirtyRecovery):
+		code = "upload_recovery_changed"
+	case f.slotConflictLocked(parent, request.Name, request.Destination.Expected):
+		code = "upload_destination_changed"
+	}
+	if code != "" {
+		f.refusals = append(f.refusals, code)
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusPreconditionFailed)
+		_, _ = io.WriteString(w, `{"error":{"code":"`+code+`","message":"guarded create refused"}}`)
+		return
+	}
 	f.creates++
 	f.nextUpload++
 	f.incarnations = append(f.incarnations, r.Header.Get("X-TelDrive-Recovery-Incarnation"))
@@ -548,6 +612,10 @@ func (f *b3ReconcileFixture) serveCreate(w http.ResponseWriter, r *http.Request)
 		id: uuid.NewString(), admission: r.Header.Get("Idempotency-Key"),
 		parentID: parent, name: request.Name, mimeType: request.MimeType,
 		size: request.Size, modTime: request.ModTime,
+	}
+	if expected := request.Destination.Expected; expected.Kind == "version" {
+		upload.expected = expected.FileID
+		upload.gen = f.entries[expected.FileID].Generation + 1
 	}
 	f.uploads[upload.id] = upload
 	f.uploadOrder = append(f.uploadOrder, upload.id)
@@ -570,7 +638,7 @@ func (f *b3ReconcileFixture) sessionBodyLocked(upload *b3Upload) map[string]any 
 		return body
 	}
 	body["state"] = "completed"
-	body["fileId"] = "file-" + upload.id
+	body["fileId"] = f.resultIDLocked(upload)
 	body["completedReceipt"] = map[string]any{
 		"admissionKey": upload.admission, "uploadId": upload.id, "size": upload.size,
 		"hash":   map[string]any{"algorithm": "blake3", "value": f.resultHashLocked(upload)},
@@ -588,8 +656,8 @@ func (f *b3ReconcileFixture) resultHashLocked(upload *b3Upload) string {
 
 func (f *b3ReconcileFixture) resultEntryLocked(upload *b3Upload) map[string]any {
 	return map[string]any{
-		"id": "file-" + upload.id, "name": upload.name, "kind": "file", "status": "active",
-		"parentId": upload.parentID, "size": upload.size, "generation": 1,
+		"id": f.resultIDLocked(upload), "name": upload.name, "kind": "file", "status": "active",
+		"parentId": upload.parentID, "size": upload.size, "generation": cmp.Or(upload.gen, 1),
 		"hash":           map[string]any{"algorithm": "blake3", "value": f.resultHashLocked(upload)},
 		"modTime":        upload.modTime.UTC().Format(time.RFC3339Nano),
 		"parentSegments": upload.segments,
@@ -721,7 +789,7 @@ func (f *b3ReconcileFixture) serveComplete(w http.ResponseWriter, r *http.Reques
 		f.mu.Unlock()
 	}
 	w.Header().Set("Etag", `"1"`)
-	w.Header().Set("Location", "/files/file-"+id)
+	w.Header().Set("Location", "/files/"+body["id"].(string))
 	_ = json.NewEncoder(w).Encode(body)
 }
 
@@ -1449,11 +1517,28 @@ func (f *b3ReconcileFixture) statusCount() int {
 	return f.status
 }
 
-// A rewrite which cancels an attempt before its session reaches the journal
-// starts a generation that has sent nothing. A restart must queue it without
-// asking the server about the stale session, and write-back must complete it.
-func TestGuardJournalDropsAttemptIdentityOnNewGeneration(t *testing.T) {
-	const name, first, second = "folder/rewritten.txt", "first generation bytes", "FIRST generation bytes"
+// b3WritebackUntilClean runs every further write-back pass of name at once
+// until the item is clean.
+func b3WritebackUntilClean(t *testing.T, v *VFS, name string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if v.cache.DirtyItem(name) == nil {
+			return true
+		}
+		for _, info := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
+			if info.Name == name && !info.Uploading && info.Tries > 0 {
+				_ = v.cache.QueueSetExpiry(info.ID, time.Now(), 0)
+			}
+		}
+		return false
+	}, 10*time.Second, 5*time.Millisecond)
+}
+
+// b3RewriteDuringAttempt cancels a new file's attempt at its completion by a
+// single in-place rewrite, stops the mount and lets the old completion run.
+// commit decides whether that completion is published.
+func b3RewriteDuringAttempt(t *testing.T, name, first, second string, commit bool) (*b3RestartMount, *b3ReconcileFixture) {
+	t.Helper()
 	m := b3NewRestartMount(t)
 	fixture := newB3ReconcileFixture()
 	fixture.addFolder("folder-1", "folder", "")
@@ -1480,9 +1565,24 @@ func TestGuardJournalDropsAttemptIdentityOnNewGeneration(t *testing.T) {
 	v.Shutdown()
 	released.Do(func() { close(release) })
 	require.False(t, b3Persisted(t, m, stale), "the stale session must not survive into the new generation")
+	fixture.mu.Lock()
+	fixture.completeHook = nil
+	fixture.mu.Unlock()
+	if commit {
+		fixture.reveal()
+	}
+	return m, fixture
+}
+
+// A rewrite which cancels an attempt before its session reaches the journal
+// starts a generation that has sent nothing. A restart must queue it without
+// asking the server about the stale session, and write-back must complete it.
+func TestGuardJournalDropsAttemptIdentityOnNewGeneration(t *testing.T) {
+	const name, first, second = "folder/rewritten.txt", "first generation bytes", "FIRST generation bytes"
+	m, fixture := b3RewriteDuringAttempt(t, name, first, second, false)
 
 	statuses := fixture.statusCount()
-	v = m.restart(t)
+	v := m.restart(t)
 	t.Cleanup(v.Shutdown)
 	require.Equal(t, statuses, fixture.statusCount(), "restart must not ask about the stale session")
 	require.NotNil(t, v.cache.DirtyItem(name))
@@ -1493,6 +1593,102 @@ func TestGuardJournalDropsAttemptIdentityOnNewGeneration(t *testing.T) {
 		return completes == 2
 	}, 10*time.Second, 5*time.Millisecond)
 	require.Equal(t, second, string(fixture.uploadContent(fixture.uploadIDForParent(t, "folder-1"))))
+}
+
+// When the cancelled attempt's completion commits after the new generation
+// dropped its identity, the new generation's create meets an occupied slot
+// and holds; it never publishes a duplicate.
+func TestGuardOldAttemptCommitAfterRewriteHolds(t *testing.T) {
+	const name, first, second = "folder/rewritten.txt", "first generation bytes", "FIRST generation bytes"
+	m, fixture := b3RewriteDuringAttempt(t, name, first, second, true)
+
+	v := m.restart(t)
+	t.Cleanup(v.Shutdown)
+	forceWriteback(t, v, name)
+	require.Eventually(t, func() bool { return v.cache.HeldItem(name) != "" }, 10*time.Second, 5*time.Millisecond)
+	creates, _, completes, _, _ := fixture.counts()
+	require.Equal(t, 1, creates, "no second session may be created")
+	require.Equal(t, 1, completes)
+	require.Equal(t, 1, b3EntriesNamed(fixture, "rewritten.txt"))
+	fixture.mu.Lock()
+	require.Equal(t, []string{"upload_destination_changed"}, fixture.refusals)
+	fixture.mu.Unlock()
+	require.NotNil(t, v.cache.DirtyItem(name))
+	require.Equal(t, second, string(b3OpenBytes(t, v, name)))
+}
+
+func b3EntriesNamed(f *b3ReconcileFixture, name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, entry := range f.entries {
+		if entry.Name == name && entry.Status == "active" {
+			n++
+		}
+	}
+	return n
+}
+
+// An edit of an existing version keeps its frozen incarnation across a
+// restart: a restore can repeat the version's generation, so only the
+// server's incarnation check may admit or refuse it.
+func TestGuardRestartKeepsIncarnationForExistingVersion(t *testing.T) {
+	const name, original = "folder/edited.txt", "original version bytes"
+	// The rewrite keeps the original bytes: _store compares a version
+	// baseline's local digest with the original's (see the R9 report).
+	const replacement = original
+	edit := func(t *testing.T, rotate bool) (*VFS, *b3ReconcileFixture, string) {
+		m := b3NewRestartMount(t)
+		fixture := newB3ReconcileFixture()
+		fixture.addFolder("folder-1", "folder", "")
+		seed := fixture.seedFile("folder-1", "edited.txt", original)
+		fixture.completeHook = func(*b3Upload) { fixture.reveal() }
+		v := m.start(t, fixture)
+		t.Cleanup(v.Shutdown)
+		h, err := v.OpenFile(name, os.O_WRONLY, 0o600)
+		require.NoError(t, err)
+		_, err = h.WriteAt([]byte(replacement[:8]), 0)
+		require.NoError(t, err)
+		require.NoError(t, h.Close())
+		require.NotNil(t, v.cache.DirtyItem(name))
+		v.Shutdown()
+		if rotate {
+			fixture.mu.Lock()
+			fixture.recovery = uuid.NewString()
+			fixture.mu.Unlock()
+		}
+		v = m.restart(t)
+		t.Cleanup(v.Shutdown)
+		require.Empty(t, v.cache.HeldItem(name))
+		forceWriteback(t, v, name)
+		return v, fixture, seed
+	}
+
+	t.Run("same incarnation replaces the same file", func(t *testing.T) {
+		v, fixture, seed := edit(t, false)
+		require.Eventually(t, func() bool { return v.cache.DirtyItem(name) == nil }, 10*time.Second, 5*time.Millisecond)
+		creates, _, _, _, _ := fixture.counts()
+		require.Equal(t, 1, creates)
+		require.Equal(t, 1, b3EntriesNamed(fixture, "edited.txt"))
+		fixture.mu.Lock()
+		upload := fixture.uploads[fixture.uploadOrder[len(fixture.uploadOrder)-1]]
+		require.Equal(t, seed, upload.expected)
+		require.EqualValues(t, 2, fixture.entries[seed].Generation)
+		fixture.mu.Unlock()
+		require.Equal(t, replacement, string(b3OpenBytes(t, v, name)))
+	})
+
+	t.Run("rotated incarnation holds without a create", func(t *testing.T) {
+		v, fixture, seed := edit(t, true)
+		require.Eventually(t, func() bool { return v.cache.HeldItem(name) != "" }, 10*time.Second, 5*time.Millisecond)
+		creates, _, _, _, _ := fixture.counts()
+		require.Zero(t, creates)
+		fixture.mu.Lock()
+		require.Equal(t, []string{"upload_recovery_changed"}, fixture.refusals)
+		require.EqualValues(t, 1, fixture.entries[seed].Generation)
+		fixture.mu.Unlock()
+		require.Equal(t, replacement, string(b3OpenBytes(t, v, name)))
+	})
 }
 
 // A journal which recorded an attempt is still reconciled read-only against

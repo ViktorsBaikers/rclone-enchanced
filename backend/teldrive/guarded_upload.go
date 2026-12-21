@@ -123,7 +123,8 @@ func (f *Fs) noteGuardedError(err error) error {
 
 // GuardedRecoveryIncarnation returns the server's current recovery incarnation.
 func (f *Fs) GuardedRecoveryIncarnation(ctx context.Context) (string, error) {
-	return f.discoverGuarded(ctx)
+	incarnation, err := f.discoverGuarded(ctx)
+	return incarnation, f.noteGuardedError(err)
 }
 
 // GuardedWriteEnabled reports whether this remote requires guarded writes.

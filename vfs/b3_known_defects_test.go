@@ -41,8 +41,14 @@ func TestB3DirtyRestartBeforeAttempt(t *testing.T) {
 	}, 10*time.Second, 5*time.Millisecond)
 	require.Equal(t, payload, string(fixture.uploadContent(fixture.uploadID(t))))
 	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
 	require.Equal(t, []string{recovered}, fixture.incarnations)
+	fixture.mu.Unlock()
+	// The completion committed but its result was not yet listed; once it is,
+	// the next pass turns clean through the same session.
+	fixture.reveal()
+	b3WritebackUntilClean(t, v, name)
+	creates, _, _, _, _ = fixture.counts()
+	require.Equal(t, 1, creates)
 }
 
 // Renaming a guarded file that is still waiting for write-back must leave it
