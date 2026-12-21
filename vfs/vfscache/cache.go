@@ -143,6 +143,10 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		avFn:       avFn,
 	}
 
+	if guard, ok := fremote.(fs.GuardedWriteFs); ok && guard.GuardedWriteEnabled() {
+		c.writeback.SetTerminalStops(true)
+	}
+
 	// load in the cache and metadata off disk
 	err = c.reload(ctx)
 	if err != nil {

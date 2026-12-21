@@ -1113,9 +1113,11 @@ func b4DebugLogs(t *testing.T) {
 	t.Cleanup(func() { fs.GetConfig(context.Background()).LogLevel = old })
 }
 
-// TestB4FatalWriteBackNotRetried proves a fatal accounting stop or a
-// cancellation is attempted once and never rescheduled, while an ordinary
-// error keeps the existing retry behaviour.
+// TestB4FatalWriteBackNotRetried proves that, with terminal stops enabled
+// (guarded upload on), a fatal accounting stop or a cancellation is attempted
+// once and not rescheduled by itself, while an ordinary error keeps the
+// existing retry behaviour. Without guarded upload see
+// TestWriteBackFatalRetriedWhenUnguarded.
 func TestB4FatalWriteBackNotRetried(t *testing.T) {
 	b4DebugLogs(t)
 	for _, test := range []struct {
@@ -1128,6 +1130,7 @@ func TestB4FatalWriteBackNotRetried(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			wb, cancel := newTestWriteBack(t)
 			defer cancel()
+			wb.SetTerminalStops(true)
 			sink := &b4LogSink{}
 			fs.SetLogger(sink)
 

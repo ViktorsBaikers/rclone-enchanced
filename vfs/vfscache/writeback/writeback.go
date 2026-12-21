@@ -58,6 +58,25 @@ type WriteBack struct {
 	timer   *time.Timer               // next scheduled time for the uploader
 	expiry  time.Time                 // time the next item expires or IsZero
 	uploads int                       // number of uploads in progress
+
+	terminalStops bool // fatal and backend cancellations stop an item; only with guarded upload
+}
+
+// SetTerminalStops makes a fatal error or a backend-returned cancellation
+// stop the item until its next Add or Rename instead of retrying it. Only a
+// backend with guarded upload enabled sets this; otherwise retries are upstream's.
+func (wb *WriteBack) SetTerminalStops(on bool) {
+	wb.mu.Lock()
+	wb.terminalStops = on
+	wb.mu.Unlock()
+}
+
+// _requeue puts a stopped item (in lookup, not on the heap, not uploading)
+// back on the heap so a later Add or Rename can schedule it.
+func (wb *WriteBack) _requeue(wbItem *writeBackItem) {
+	if !wbItem.onHeap && !wbItem.uploading {
+		wb._pushItem(wbItem)
+	}
 }
 
 // New make a new WriteBack
@@ -294,7 +313,11 @@ func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putF
 			// We are uploading already so cancel the upload
 			wb._cancelUpload(wbItem)
 		}
+		wb._requeue(wbItem)
 		// Kick the timer on
+		wb.items._update(wbItem, wb._newExpiry())
+	} else if !wbItem.onHeap && !wbItem.uploading {
+		wb._requeue(wbItem)
 		wb.items._update(wbItem, wb._newExpiry())
 	}
 	wbItem.putFn = putFn
@@ -364,6 +387,7 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	}
 
 	wbItem.name = name
+	wb._requeue(wbItem)
 	// Kick the timer on
 	wb.items._update(wbItem, wb._newExpiry())
 
@@ -408,11 +432,11 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 		// Admission failures are recoverable state conflicts that the
 		// caller can resolve, so they keep the transient retry path even
 		// when they carry a fatal wrapper.
-		terminal := fserrors.IsFatalError(err) && !fs.IsUploadAdmissionError(err)
+		terminal := wb.terminalStops && fserrors.IsFatalError(err) && !fs.IsUploadAdmissionError(err)
 		// A cancellation returned by the backend itself terminates the
 		// generation; a cancellation of our own upload context is handled
 		// by the queue (rename/cancel) and must go back on the heap.
-		if !terminal && errors.Is(err, context.Canceled) && !ctxCanceled {
+		if wb.terminalStops && !terminal && errors.Is(err, context.Canceled) && !ctxCanceled {
 			terminal = true
 		}
 		if terminal {

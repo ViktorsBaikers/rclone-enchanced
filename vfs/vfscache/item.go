@@ -1842,15 +1842,20 @@ func (item *Item) rename(name string, newName string, newObj fs.Object) (err err
 	item.admissionChanging = true
 	downloaders := item.downloaders
 	item.downloaders = nil
-	id, done := item.writeBackID, item.storeDone
-	if item.storeCancel != nil {
-		item.storeCancel()
-	}
+	id := item.writeBackID
 	item.mu.Unlock()
 	if downloaders != nil {
 		_ = downloaders.Close(nil)
 	}
+	// Cancel a queued upload through the queue first, so the queue sees its
+	// own cancellation rather than one returned by the backend.
 	item.c.writeback.Rename(id, newName)
+	item.mu.Lock()
+	done := item.storeDone
+	if item.storeCancel != nil {
+		item.storeCancel()
+	}
+	item.mu.Unlock()
 	if done != nil {
 		<-done
 	}
