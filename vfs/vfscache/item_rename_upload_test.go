@@ -77,4 +77,11 @@ func TestItemRenameDuringUploadUploadsNewName(t *testing.T) {
 	checkObject(t, r, "new.txt", "renamed bytes")
 	_, err = r.Fremote.NewObject(context.Background(), "old.txt")
 	require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	// The clean-metadata save follows the upload; let it finish before TempDir cleanup.
+	item, found := c.get("new.txt")
+	require.True(t, found)
+	require.Eventually(t, func() bool {
+		uploading, queued := c.writeback.Stats()
+		return !item.IsDirty() && uploading == 0 && queued == 0
+	}, 10*time.Second, time.Millisecond)
 }
