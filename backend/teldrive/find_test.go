@@ -39,27 +39,49 @@ func newFindTestFs(t *testing.T, handler http.HandlerFunc) *Fs {
 
 func TestFindObjectSendsExactName(t *testing.T) {
 	const leaf = `50%_a\b ?#é.mkv`
-	var requests atomic.Int32
-	var gotName, gotParent, rawQuery string
-	var f *Fs
-	f = newFindTestFs(t, func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		rawQuery = r.URL.RawQuery
-		gotName = r.URL.Query().Get("name")
-		gotParent = r.URL.Query().Get("parentId")
-		_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{{Id: "f1", Name: f.opt.Enc.FromStandardName(leaf), Kind: "file"}}})
-	})
-	encoded := f.opt.Enc.FromStandardName(leaf)
-	require.NotEqual(t, leaf, encoded)
-	res, err := f.findObject(t.Context(), findParent, leaf)
-	require.NoError(t, err)
-	require.Len(t, res, 1)
-	assert.Equal(t, "f1", res[0].Id)
-	assert.Equal(t, int32(1), requests.Load())
-	assert.Equal(t, encoded, gotName)
-	assert.Equal(t, findParent, gotParent)
-	assert.NotContains(t, rawQuery, "#")
-	assert.NotContains(t, rawQuery, " ")
+	for _, tc := range []struct {
+		name, root, parentID, path string
+	}{
+		{"account root", "", "", "/"},
+		{"subfolder root", "sub", findParent, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var queries []url.Values
+			var raw []string
+			var f *Fs
+			f = newFindTestFs(t, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				queries = append(queries, q)
+				raw = append(raw, r.URL.RawQuery)
+				file := api.FileInfo{Id: "f1", Name: f.opt.Enc.FromStandardName(leaf), Kind: "file"}
+				if q.Get("name") == "sub" {
+					file = api.FileInfo{Id: findParent, Name: "sub", Kind: "folder"}
+				}
+				_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{file}})
+			})
+			f.root = tc.root
+			f.dirCache = dircache.NewPinned(tc.root, rootID, f)
+			require.NoError(t, f.dirCache.FindRoot(t.Context(), false))
+			queries, raw = nil, nil
+			encoded := f.opt.Enc.FromStandardName(leaf)
+			require.NotEqual(t, leaf, encoded)
+			o, err := f.NewObject(t.Context(), leaf)
+			require.NoError(t, err)
+			assert.Equal(t, "f1", o.(*Object).id)
+			want := url.Values{"limit": {"200"}, "name": {encoded}}
+			if tc.path != "" {
+				want.Set("path", tc.path)
+			}
+			if tc.parentID != "" {
+				want.Set("parentId", tc.parentID)
+			}
+			assert.Equal(t, []url.Values{want}, queries)
+			for _, query := range raw {
+				assert.NotContains(t, query, "#")
+				assert.NotContains(t, query, " ")
+			}
+		})
+	}
 }
 
 func TestFindObjectFallsBackOnServerWithoutNameFilter(t *testing.T) {

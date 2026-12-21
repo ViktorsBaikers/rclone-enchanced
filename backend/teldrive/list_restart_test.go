@@ -3,7 +3,9 @@ package teldrive
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -113,7 +115,18 @@ func TestListPRestartBackoff(t *testing.T) {
 		waits = append(waits, d)
 		return true
 	}
+	sink := &b4LogCapture{}
+	previous := slog.Default().Handler()
+	fs.SetLogger(sink)
+	t.Cleanup(func() { fs.SetLogger(previous) })
+	cfg := fs.GetConfig(context.Background())
+	oldLevel := cfg.LogLevel
+	cfg.LogLevel = fs.LogLevelDebug
+	t.Cleanup(func() { cfg.LogLevel = oldLevel })
 	require.NoError(t, f.ListP(t.Context(), "left", func(fs.DirEntries) error { return nil }))
+	logged := strings.Join(sink.messages(), "\n")
+	assert.Contains(t, logged, "crossed a namespace event")
+	assert.NotContains(t, logged, "left")
 	assert.Equal(t, []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}, waits)
 	assert.EqualValues(t, 4, first.Load())
 

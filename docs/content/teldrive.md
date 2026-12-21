@@ -208,6 +208,8 @@ rclone backend purge remote: FILE_ID
 - `guarded_upload` is off by default and experimental. With
   `--vfs-write-back` greater than zero, a restart or a rename while a file
   is pending leaves it held until an operator intervenes.
+- `--max-connections` applies separately to metadata calls, file opens and
+  upload parts.
 
 ## Configuration
 

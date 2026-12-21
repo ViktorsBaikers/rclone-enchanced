@@ -157,7 +157,7 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 		Path:       "/api/v1/uploads/" + url.PathEscape(info.uploadID),
 		NoResponse: true,
 	}
-	return w.o.fs.pacer.Call(func() (bool, error) {
+	return w.o.fs.pacer.CallRetryAfter(cleanupCtx, func() (bool, error) {
 		resp, err := w.o.fs.srv.Call(cleanupCtx, &opts)
 		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict) {
 			return false, nil
@@ -241,7 +241,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	}
 	var session api.UploadSession
 	var resp *http.Response
-	err = o.fs.pacer.Call(func() (bool, error) {
+	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		var response uploadSessionResponse
 		response, resp, callErr = callUploadResponse[uploadSessionResponse](ctx, o.fs.srv, &opts, request)
@@ -286,7 +286,7 @@ func (o *Object) findResumableUpload(ctx context.Context, request api.UploadCrea
 		opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/uploads", Parameters: parameters}
 		var page uploadPageResponse[uploadSessionResponse]
 		var resp *http.Response
-		err := o.fs.pacer.Call(func() (bool, error) {
+		err := o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 			var callErr error
 			page, resp, callErr = callUploadResponse[uploadPageResponse[uploadSessionResponse]](ctx, o.fs.srv, &opts, nil)
 			return shouldRetry(ctx, resp, callErr)
@@ -325,7 +325,7 @@ func (o *Object) getUploadSession(ctx context.Context, uploadID string) (*api.Up
 	opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/uploads/" + url.PathEscape(uploadID)}
 	var session api.UploadSession
 	var resp *http.Response
-	err := o.fs.pacer.Call(func() (bool, error) {
+	err := o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		var response uploadSessionResponse
 		response, resp, callErr = callUploadResponse[uploadSessionResponse](ctx, o.fs.srv, &opts, nil)
@@ -408,7 +408,7 @@ func (o *Object) listUploadParts(ctx context.Context, uploadID string) ([]api.Up
 		}
 		var page uploadPageResponse[uploadPartResponse]
 		var resp *http.Response
-		err := o.fs.pacer.Call(func() (bool, error) {
+		err := o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 			var callErr error
 			page, resp, callErr = callUploadResponse[uploadPageResponse[uploadPartResponse]](ctx, o.fs.srv, &opts, nil)
 			return shouldRetry(ctx, resp, callErr)
@@ -570,6 +570,10 @@ func logCause(err error) string {
 		return pathErr.Op + ": " + logCause(pathErr.Err)
 	case errors.As(err, &errno):
 		return errno.Error()
+	case errors.Is(err, io.EOF):
+		return io.EOF.Error()
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return io.ErrUnexpectedEOF.Error()
 	}
 	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(err) {
 		err = inner
@@ -725,7 +729,7 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		Reset()
 		BlockHashes() []byte
 	})
-	err := o.fs.partPacer.Call(func() (bool, error) {
+	err := o.fs.partPacer.CallRetryAfter(ctx, func() (bool, error) {
 		if attempt > 0 {
 			seeker, ok := reader.(io.Seeker)
 			if !ok {
@@ -844,7 +848,7 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	}
 	var file api.FileInfo
 	var resp *http.Response
-	err = o.fs.pacer.Call(func() (bool, error) {
+	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		var response uploadFileResponse
 		response, resp, callErr = callUploadResponse[uploadFileResponse](ctx, o.fs.srv, &opts, manifest)

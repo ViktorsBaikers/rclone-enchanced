@@ -28,10 +28,11 @@ func setPacerRetries(f *Fs, retries int) {
 
 // pacerFixture serves the list, content and part routes in memory, so the
 // production pacers run on the synctest clock. The first throttle.count
-// requests to the throttled route answer 429 with Retry-After.
+// requests to the throttled route answer 429, with Retry-After if set.
 type pacerFixture struct {
-	o                    *Object
-	lists, opens, probes atomic.Int32
+	ctx                         context.Context
+	o                           *Object
+	lists, opens, probes, parts atomic.Int32
 }
 
 type throttle struct {
@@ -44,13 +45,15 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 	t.Helper()
 	// Virtual time stops once the test returns: let the pacers refill first.
 	t.Cleanup(func() { time.Sleep(time.Minute) })
-	x := &pacerFixture{}
+	x := &pacerFixture{ctx: context.Background()}
 	serve := func(w http.ResponseWriter, r *http.Request) {
 		throttled := func(route string, n int32) bool {
 			if route != limit.route || n > limit.count {
 				return false
 			}
-			w.Header().Set("Retry-After", limit.retryAfter)
+			if limit.retryAfter != "" {
+				w.Header().Set("Retry-After", limit.retryAfter)
+			}
 			w.WriteHeader(http.StatusTooManyRequests)
 			return true
 		}
@@ -64,12 +67,18 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 				_, _ = io.WriteString(w, "data")
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/uploads/guarded/upload":
-			x.probes.Add(1)
+			if throttled("probe", x.probes.Add(1)) {
+				return
+			}
 			w.Header().Set(uploadGuardHeader, "1")
 			_ = json.NewEncoder(w).Encode(guardedSessionBody("upload", "file.txt", "", 1, "", "open"))
 		case r.Method == http.MethodPut:
-			_, _ = io.Copy(io.Discard, r.Body)
-			_, _ = io.WriteString(w, uploadAck("x"))
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.Equal(t, "x", string(body))
+			if !throttled("part", x.parts.Add(1)) {
+				_, _ = io.WriteString(w, uploadAck("x"))
+			}
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
@@ -97,12 +106,12 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 }
 
 func (x *pacerFixture) list() error {
-	_, err := x.o.fs.findObject(context.Background(), rootID, "file.txt")
+	_, err := x.o.fs.findObject(x.ctx, rootID, "file.txt")
 	return err
 }
 
 func (x *pacerFixture) open() error {
-	rc, err := x.o.Open(context.Background())
+	rc, err := x.o.Open(x.ctx)
 	if err != nil {
 		return err
 	}
@@ -111,7 +120,7 @@ func (x *pacerFixture) open() error {
 
 func (x *pacerFixture) putPart(guarded *guardedIntent) error {
 	info := &uploadInfo{uploadID: "upload", guarded: guarded}
-	_, err := x.o.putUploadPart(context.Background(), info, 1, strings.NewReader("x"), 1)
+	_, err := x.o.putUploadPart(x.ctx, info, 1, strings.NewReader("x"), 1)
 	return err
 }
 
@@ -135,7 +144,7 @@ func requireThrottled(t *testing.T, call func() error, requests *atomic.Int32) <
 	result := timed(call)
 	time.Sleep(100 * time.Millisecond)
 	synctest.Wait()
-	require.EqualValues(t, 2, requests.Load())
+	require.EqualValues(t, 1, requests.Load())
 	return result
 }
 
@@ -187,12 +196,9 @@ func TestOpenNotStalledByListRetryAfter(t *testing.T) {
 func TestOpenRetryAfterStaysOnOpenPacer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		x := newPacerFixture(t, throttle{"open", 1, "2"})
-		// The retry of the throttled call itself uses the token already in the
-		// pacer; Retry-After delays the call after it.
-		require.NoError(t, x.open())
-		next := timed(x.open)
+		open := requireThrottled(t, x.open, &x.opens)
 		assertFast(t, timed(x.list))
-		assertWaited(t, next, 2*time.Second)
+		assertWaited(t, open, 2*time.Second)
 	})
 }
 
@@ -215,4 +221,85 @@ func TestGuardedPartUploadNotStalledByListRetryAfter(t *testing.T) {
 		assert.EqualValues(t, 1, x.probes.Load())
 		assertWaited(t, list, 5*time.Second)
 	})
+}
+
+// throttledRoutes are the calls of all three pacers; a guarded part shares the
+// part pacer between its probe and its body.
+func (x *pacerFixture) throttledRoutes() map[string]func() error {
+	return map[string]func() error{
+		"list":  x.list,
+		"open":  x.open,
+		"part":  func() error { return x.putPart(nil) },
+		"probe": func() error { return x.putPart(&guardedIntent{incarnation: guardedIncarnationFixture}) },
+	}
+}
+
+func TestFirstRetryTiming(t *testing.T) {
+	for _, route := range []string{"list", "open", "part", "probe"} {
+		for _, tc := range []struct {
+			name, header string
+			wait         time.Duration
+		}{
+			{"seconds", "7", 7 * time.Second},
+			{"capped", "3600", retryAfterCap},
+			{"no header", "", 0},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					x := newPacerFixture(t, throttle{route, 1, tc.header})
+					call := x.throttledRoutes()[route]
+					got := <-timed(call)
+					require.NoError(t, got.err)
+					assert.GreaterOrEqual(t, got.elapsed, tc.wait)
+					// Not applied twice, and not left behind for later calls.
+					assert.Less(t, got.elapsed, tc.wait+100*time.Millisecond)
+					for range 5 {
+						assertFast(t, timed(call))
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestRetryAfterWaitEndsOnCancel(t *testing.T) {
+	for _, route := range []string{"list", "open", "part", "probe"} {
+		t.Run(route, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				x := newPacerFixture(t, throttle{route, 1, "20"})
+				ctx, cancel := context.WithCancel(context.Background())
+				x.ctx = ctx
+				result := timed(x.throttledRoutes()[route])
+				time.Sleep(3 * time.Second)
+				cancel()
+				got := <-result
+				assert.ErrorIs(t, got.err, context.Canceled)
+				assert.Equal(t, 3*time.Second, got.elapsed)
+				assert.EqualValues(t, 1, max(x.lists.Load(), x.opens.Load(), x.probes.Load(), x.parts.Load()))
+			})
+		})
+	}
+}
+
+func TestRetryAfterWaitReleasesConnection(t *testing.T) {
+	for _, route := range []string{"list", "open", "part"} {
+		t.Run(route, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				x := newPacerFixture(t, throttle{route, 1, "10"})
+				for _, p := range []*fs.Pacer{x.o.fs.pacer, x.o.fs.openPacer, x.o.fs.partPacer} {
+					p.SetMaxConnections(1)
+				}
+				call := x.throttledRoutes()[route]
+				first := timed(call)
+				time.Sleep(100 * time.Millisecond)
+				for range 3 {
+					assertFast(t, timed(call))
+				}
+				got := <-first
+				require.NoError(t, got.err)
+				assert.GreaterOrEqual(t, got.elapsed, 10*time.Second)
+				assert.Less(t, got.elapsed, 10*time.Second+100*time.Millisecond)
+			})
+		})
+	}
 }

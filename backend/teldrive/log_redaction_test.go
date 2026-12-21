@@ -203,6 +203,11 @@ func TestLogCauseWhitelist(t *testing.T) {
 		&apiError{StatusCode: 409, Code: "conflict", Message: "secret-name.mkv exists"}:                          "TelDrive API error 409 (conflict)",
 		fmt.Errorf("read secret-name.mkv: %w", context.Canceled):                                                 "context canceled",
 		fmt.Errorf("read secret-name.mkv: %w", errors.New("secret-dir gone")):                                    "*errors.errorString",
+		io.EOF:              "EOF",
+		io.ErrUnexpectedEOF: "unexpected EOF",
+		&url.Error{Op: "Get", URL: "http://h/?name=secret-name.mkv", Err: io.EOF}:              "EOF",
+		fmt.Errorf("read secret-name.mkv: %w", io.ErrUnexpectedEOF):                            "unexpected EOF",
+		&iofs.PathError{Op: "read", Path: "/home/u/secret-name.mkv", Err: io.ErrUnexpectedEOF}: "read: unexpected EOF",
 	} {
 		got := logCause(err)
 		assert.Equal(t, want, got)

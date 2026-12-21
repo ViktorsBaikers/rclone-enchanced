@@ -89,7 +89,7 @@ func (f *Fs) restoreFile(ctx context.Context, fileID string) (*api.FileInfo, err
 	}
 	var file api.FileInfo
 	var resp *http.Response
-	err := f.pacer.Call(func() (bool, error) {
+	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &file)
 		return shouldRetry(ctx, resp, callErr)
@@ -109,7 +109,7 @@ func (f *Fs) purgeFile(ctx context.Context, fileID string) error {
 		Path:       "/api/v1/files/" + fileID + "/purge",
 		NoResponse: true,
 	}
-	return f.pacer.Call(func() (bool, error) {
+	return f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.Call(ctx, &opts)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -170,7 +170,7 @@ func (f *Fs) listFilesByParent(ctx context.Context, parentID, status string) ([]
 		opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/files", Parameters: parameters}
 		var page api.ReadMetadataResponse
 		var resp *http.Response
-		err := f.pacer.Call(func() (bool, error) {
+		err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 			var callErr error
 			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
 			return shouldRetry(ctx, resp, callErr)

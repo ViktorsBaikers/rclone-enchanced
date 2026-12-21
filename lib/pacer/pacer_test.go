@@ -295,7 +295,7 @@ func TestCallFixed(t *testing.T) {
 	p := New(CalculatorOption(NewDefault(MinSleep(1*time.Millisecond), MaxSleep(2*time.Millisecond))))
 
 	dp := &dummyPaced{retry: false}
-	err := p.call(dp.fn, 10)
+	err := p.call(dp.fn, 10, nil)
 	assert.Equal(t, 1, dp.called)
 	assert.Equal(t, errFoo, err)
 }
@@ -304,7 +304,7 @@ func Test_callRetry(t *testing.T) {
 	p := New(CalculatorOption(NewDefault(MinSleep(1*time.Millisecond), MaxSleep(2*time.Millisecond))))
 
 	dp := &dummyPaced{retry: true}
-	err := p.call(dp.fn, 10)
+	err := p.call(dp.fn, 10, nil)
 	assert.Equal(t, 10, dp.called)
 	assert.Equal(t, errFoo, err)
 }

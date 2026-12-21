@@ -2,6 +2,7 @@
 package pacer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -217,7 +218,11 @@ func (p *Pacer) endCall(retry bool, err error, limitConnections bool) {
 // This is only needed when p.maxConnections > 0 which isn't a common
 // configuration so adding a bit of extra slowdown here is not a
 // problem.
-func (p *Pacer) call(fn Paced, retries int) (err error) {
+//
+// If wait is set it is called before a retry with the delay of a
+// RetryAfterError, holding neither the pacer nor a connection token, and
+// the calculator doesn't see that error. An error from wait ends the call.
+func (p *Pacer) call(fn Paced, retries int, wait func(time.Duration) error) (err error) {
 	var retry bool
 	limitConnections := false
 	if p.maxConnections > 0 && !caller.Present("(*Pacer).call") {
@@ -226,9 +231,21 @@ func (p *Pacer) call(fn Paced, retries int) (err error) {
 	for i := 1; i <= retries; i++ {
 		p.beginCall(limitConnections)
 		retry, err = p.invoker(i, retries, fn)
-		p.endCall(retry, err, limitConnections)
+		paceErr := err
+		retryAfter, isRetryAfter := time.Duration(0), false
+		if wait != nil {
+			if retryAfter, isRetryAfter = IsRetryAfter(err); isRetryAfter {
+				paceErr = nil
+			}
+		}
+		p.endCall(retry, paceErr, limitConnections)
 		if !retry {
 			break
+		}
+		if isRetryAfter && i < retries {
+			if waitErr := wait(retryAfter); waitErr != nil {
+				return waitErr
+			}
 		}
 	}
 	return err
@@ -244,7 +261,27 @@ func (p *Pacer) Call(fn Paced) (err error) {
 	p.mu.Lock()
 	retries := p.retries
 	p.mu.Unlock()
-	return p.call(fn, retries)
+	return p.call(fn, retries, nil)
+}
+
+// CallRetryAfter is Call for backends whose errors carry RetryAfterError:
+// each retry starts no earlier than that delay after the response. Only the
+// throttled call waits; for other calls the pacer backs off as it does after
+// any other retried error. If ctx is done during the wait its error is returned.
+func (p *Pacer) CallRetryAfter(ctx context.Context, fn Paced) error {
+	p.mu.Lock()
+	retries := p.retries
+	p.mu.Unlock()
+	return p.call(fn, retries, func(delay time.Duration) error {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	})
 }
 
 // CallNoRetry paces the remote operations to not exceed the limits
@@ -253,7 +290,7 @@ func (p *Pacer) Call(fn Paced) (err error) {
 // This calls fn and wraps the output in a RetryError if it would like
 // it to be retried
 func (p *Pacer) CallNoRetry(fn Paced) error {
-	return p.call(fn, 1)
+	return p.call(fn, 1, nil)
 }
 
 func invoke(try, tries int, f Paced) (bool, error) {

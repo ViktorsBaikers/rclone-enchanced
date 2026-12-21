@@ -438,7 +438,7 @@ func (f *Fs) discoverGuarded(ctx context.Context) (string, error) {
 	}
 	opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/uploads/guarded"}
 	var resp *http.Response
-	err := f.pacer.Call(func() (bool, error) {
+	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		_, resp, callErr = callUploadResponse[guardedDiscovery](ctx, f.srv, &opts, nil)
 		return shouldRetry(ctx, resp, callErr)
@@ -540,7 +540,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 	}
 	var session api.UploadSession
 	var resp *http.Response
-	err := o.fs.pacer.Call(func() (bool, error) {
+	err := o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		var response uploadSessionResponse
 		response, resp, callErr = callUploadResponse[uploadSessionResponse](ctx, o.fs.srv, &opts, &payload)
@@ -676,7 +676,7 @@ func (f *Fs) getFileByID(ctx context.Context, id string) (*api.FileInfo, error) 
 	opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/files/" + url.PathEscape(id)}
 	var file api.FileInfo
 	var resp *http.Response
-	err := f.pacer.Call(func() (bool, error) {
+	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &file)
 		return shouldRetry(ctx, resp, callErr)
@@ -712,7 +712,7 @@ func (o *Object) getGuardedUploadSession(ctx context.Context, pacer *fs.Pacer, u
 	opts := o.guardedStatusOpts(uploadID, intent, uploadOrigin)
 	var session api.UploadSession
 	var resp *http.Response
-	err := pacer.Call(func() (bool, error) {
+	err := pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		var response uploadSessionResponse
 		response, resp, callErr = callUploadResponse[uploadSessionResponse](ctx, o.fs.srv, &opts, nil)
@@ -885,7 +885,7 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	}
 	var resp *http.Response
 	var result api.GuardedFileEntry
-	err = o.fs.pacer.Call(func() (bool, error) {
+	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		var response guardedFileResponse
 		response, resp, callErr = callUploadResponse[guardedFileResponse](ctx, o.fs.srv, &opts, &api.UploadCompleteRequest{Size: manifest.Size, Hash: manifest.Hash})

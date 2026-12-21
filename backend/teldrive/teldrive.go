@@ -537,7 +537,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		sessionResp *http.Response
 	)
 
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		sessionResp, err = f.srv.CallJSON(ctx, &opts, nil, &session)
 		return shouldRetry(ctx, sessionResp, err)
 	})
@@ -608,7 +608,7 @@ func (f *Fs) readMetaDataForPath(ctx context.Context, path string, options *api.
 	}
 	var info api.ReadMetadataResponse
 	var resp *http.Response
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err = f.srv.CallJSON(ctx, &opts, nil, &info)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -631,7 +631,7 @@ func (f *Fs) getFileShares(ctx context.Context, id string) ([]api.FileShare, err
 		}
 		var page api.FileSharePage
 		var resp *http.Response
-		err := f.pacer.Call(func() (bool, error) {
+		err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 			var callErr error
 			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
 			return shouldRetry(ctx, resp, callErr)
@@ -691,7 +691,7 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 	for attempt := 1; ; attempt++ {
 		entries, err := f.listEpoch(ctx, dir)
 		if errors.Is(err, dircache.ErrNamespaceChanged) && attempt < attempts {
-			fs.Debugf(f, "list %q crossed a namespace event, restarting", dir)
+			fs.Debugf(f, "list crossed a namespace event, restarting (attempt %d/%d)", attempt, attempts)
 			if !wait(ctx, min(listRestartBase<<min(attempt-1, 5), time.Second)) {
 				return cmp.Or(ctx.Err(), context.Canceled)
 			}
@@ -1019,7 +1019,7 @@ func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInf
 		}
 		var page api.ReadMetadataResponse
 		var resp *http.Response
-		err := f.pacer.Call(func() (bool, error) {
+		err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 			var callErr error
 			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
 			retry, callErr := shouldRetry(ctx, resp, callErr)
@@ -1093,7 +1093,7 @@ func (f *Fs) moveFileToParent(ctx context.Context, id, destinationID string) err
 		ExtraHeaders: map[string]string{"Idempotency-Key": uuid.NewString()},
 	}
 	move := api.MoveFileRequest{ParentId: requestParentID(destinationID), ConflictPolicy: "fail"}
-	return f.pacer.Call(func() (bool, error) {
+	return f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, &move, nil)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -1102,7 +1102,7 @@ func (f *Fs) moveFileToParent(ctx context.Context, id, destinationID string) err
 // updateFileInformation set's various file attributes most importantly it's name
 func (f *Fs) updateFileInformation(ctx context.Context, update *api.UpdateFileInformation, fileID string) error {
 	opts := rest.Opts{Method: "PATCH", Path: "/api/v1/files/" + fileID, NoResponse: true}
-	if err := f.pacer.Call(func() (bool, error) {
+	if err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, update, nil)
 		return shouldRetry(ctx, resp, err)
 	}); err != nil {
@@ -1353,7 +1353,7 @@ func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (string, error)
 		ParentId: requestParentID(pathID), Name: f.opt.Enc.FromStandardName(leaf), ConflictPolicy: "fail",
 	}
 	var info api.FileInfo
-	err := f.pacer.Call(func() (bool, error) {
+	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, &mkdir, &info)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -1393,7 +1393,7 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		}
 	}
 	opts := rest.Opts{Method: "DELETE", Path: "/api/v1/files/" + directoryID, NoResponse: true}
-	if err := f.pacer.Call(func() (bool, error) {
+	if err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.Call(ctx, &opts)
 		return shouldRetry(ctx, resp, err)
 	}); err != nil {
@@ -1510,7 +1510,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 
 func (o *Object) Remove(ctx context.Context) error {
 	opts := rest.Opts{Method: "DELETE", Path: "/api/v1/files/" + o.id, NoResponse: true}
-	return o.fs.pacer.Call(func() (bool, error) {
+	return o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := o.fs.srv.Call(ctx, &opts)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -1539,7 +1539,7 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 				continue
 			}
 			opts := rest.Opts{Method: "DELETE", Path: "/api/v1/shares/" + share.ID, NoResponse: true}
-			if err := f.pacer.Call(func() (bool, error) {
+			if err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 				resp, callErr := f.srv.Call(ctx, &opts)
 				return shouldRetry(ctx, resp, callErr)
 			}); err != nil {
@@ -1562,7 +1562,7 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 		ExtraHeaders: map[string]string{"Idempotency-Key": uuid.NewString()},
 	}
 	var created api.FileShareCreated
-	if err := f.pacer.Call(func() (bool, error) {
+	if err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, callErr := f.srv.CallJSON(ctx, &opts, &payload, &created)
 		return shouldRetry(ctx, resp, callErr)
 	}); err != nil {
@@ -1621,7 +1621,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		fs.Debugf(o.fs, "open range: file %s, range %q, status %d, cause %s", o.id, requestRange, status, logCause(err))
 	}()
 
-	err = o.fs.openPacer.Call(func() (bool, error) {
+	err = o.fs.openPacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -1749,7 +1749,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		ExtraHeaders: map[string]string{"Idempotency-Key": selected.key},
 	}
 	var info api.FileInfo
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -1775,7 +1775,7 @@ func (f *Fs) About(ctx context.Context) (usage *fs.Usage, err error) {
 		Path:   "/api/v1/files/statistics/categories",
 	}
 	var stats []api.CategorySize
-	err = f.pacer.Call(func() (bool, error) {
+	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, nil, &stats)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -1847,7 +1847,7 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 		Path:   "/api/v1/files/" + id,
 	}
 
-	err := o.fs.pacer.Call(func() (bool, error) {
+	err := o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := o.fs.srv.CallJSON(ctx, &opts, nil, &file)
 		return shouldRetry(ctx, resp, err)
 	})
