@@ -833,7 +833,7 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 		return nil, err
 	}
 	if info.completedHash != "" && (manifest.Hash == nil || !strings.EqualFold(info.completedHash, manifest.Hash.Value)) {
-		return nil, errAdmissionConflict
+		return nil, errCommittedConflict
 	}
 	opts := rest.Opts{
 		Method:       "POST",
@@ -852,8 +852,11 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	if err != nil {
 		return nil, err
 	}
-	if file.Id == "" || (info.completed && file.Id != info.completedFileID) {
+	if file.Id == "" {
 		return nil, errAdmissionConflict
+	}
+	if info.completed && file.Id != info.completedFileID {
+		return nil, errCommittedConflict
 	}
 	if file.Size != manifest.Size || file.Hash == nil || file.Hash.Algorithm != "blake3" || !strings.EqualFold(file.Hash.Value, manifest.Hash.Value) {
 		return nil, errors.New("completed upload does not match current stream manifest")

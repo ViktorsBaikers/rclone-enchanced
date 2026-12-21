@@ -6,9 +6,13 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"fmt"
+	iofs "io/fs"
+	"net"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -378,24 +382,25 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	if !ok {
 		return
 	}
-	if wbItem.held != "" {
-		// A held generation cannot be rehomed by a rename either.
-		return
-	}
 	if wbItem.uploading {
 		// We are uploading already so cancel the upload
 		wb._cancelUpload(wbItem)
 	}
 
 	// Check to see if there are any uploads with the existing
-	// name and remove them
+	// name and remove them. A held item is never dropped here: its
+	// dirty bytes would no longer be listed or retried.
 	for existingID, existingItem := range wb.lookup {
-		if existingID != id && existingItem.name == name {
+		if existingID != id && existingItem.name == name && existingItem.held == "" {
 			wb._remove(existingID)
 		}
 	}
 
 	wbItem.name = name
+	if wbItem.held != "" {
+		// A held generation follows its name but is not made runnable.
+		return
+	}
 	wb._requeue(wbItem)
 	// Kick the timer on
 	wb.items._update(wbItem, wb._newExpiry())
@@ -443,7 +448,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			// A held generation is a durable disposition, not a transient
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
-			fs.Errorf(wbItem.name, "vfs cache: upload held: %v", err)
+			fs.Errorf(nil, "vfs cache: upload of queue item %d held: %v", wbItem.id, err)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -459,7 +464,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			terminal = true
 		}
 		if terminal {
-			fs.Errorf(wbItem.name, "vfs cache: upload aborted terminally: %v", err)
+			fs.Errorf(nil, "vfs cache: upload aborted terminally, queue item %d: %s", wbItem.id, logCause(err))
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -473,7 +478,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			wbItem.lastErr = ""
 		} else if msg := err.Error(); msg != wbItem.lastErr {
 			wbItem.lastErr = msg
-			fs.Errorf(wbItem.name, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, err)
+			fs.Errorf(nil, "vfs cache: upload of queue item %d failed to upload try #%d, will retry in %v: %s", wbItem.id, wbItem.tries, wbItem.delay, logCause(err))
 		} else {
 			fs.Debugf(nil, "vfs cache: upload of queue item %d failed again try #%d, will retry in %v", wbItem.id, wbItem.tries, wbItem.delay)
 		}
@@ -488,6 +493,44 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	}
 	wb._resetTimer()
 	close(wbItem.done)
+}
+
+// logCause names an upload failure without file names or server messages.
+func logCause(err error) string {
+	var conflict interface{ UploadConflict() bool }
+	var netErr net.Error
+	var pathErr *iofs.PathError
+	var errno syscall.Errno
+	switch {
+	case errors.As(err, &conflict) && conflict.UploadConflict():
+		return "upload conflicts with a committed result"
+	case errors.Is(err, context.Canceled):
+		return "context canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context deadline exceeded"
+	case fserrors.IsFatalError(err):
+		return "fatal error"
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.As(err, &pathErr):
+		return pathErr.Op + ": " + logCause(pathErr.Err)
+	case errors.As(err, &errno):
+		return errno.Error()
+	}
+	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(err) {
+		err = inner
+	}
+	return fmt.Sprintf("%T", err)
+}
+
+// Held returns the held reason of the queued item id, or "".
+func (wb *WriteBack) Held(id Handle) string {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wbItem, ok := wb.lookup[id]; ok {
+		return wbItem.held
+	}
+	return ""
 }
 
 // cancel the upload - the item should be on the heap after this returns

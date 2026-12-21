@@ -2277,11 +2277,31 @@ func TestUpdateReplayChecksIdentity(t *testing.T) {
 				var conflict interface{ UploadConflict() bool }
 				require.ErrorAs(t, err, &conflict)
 				assert.True(t, conflict.UploadConflict())
+				assert.Empty(t, x.o.id, "a rejected replay must not rewrite the object")
 			case "trashed":
 				require.ErrorIs(t, err, fs.ErrorObjectNotFound)
 			}
 			assert.Equal(t, 1, x.completes)
 			assert.Zero(t, x.puts)
 		})
+	}
+}
+
+// An expired open session is a retryable admission error, not a conflict
+// with a committed result, however often it repeats.
+func TestExpiredSessionIsNotUploadConflict(t *testing.T) {
+	ctx := b2CommandContext(t)
+	x := newB2AdmissionFixture(t, ctx)
+	source := b2AdmissionSource()
+	_, err := x.o.prepareUpload(ctx, "file.txt", source)
+	require.NoError(t, err)
+	x.mu.Lock()
+	x.session.ExpiresAt = time.Now().Add(-time.Hour)
+	x.mu.Unlock()
+	for range 3 {
+		_, err = x.o.prepareUpload(ctx, "file.txt", source)
+		require.ErrorIs(t, err, errAdmissionConflict)
+		var conflict interface{ UploadConflict() bool }
+		assert.False(t, errors.As(err, &conflict))
 	}
 }

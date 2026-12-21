@@ -1243,6 +1243,13 @@ func TestWritebackRetryFloor(t *testing.T) {
 	}
 	assert.Equal(t, 1, errorsLogged)
 	assert.Equal(t, got-1, debugLogged)
+	for _, r := range sink.records {
+		assert.NotContains(t, r.Message, "floor", "no file name in logs")
+		assert.NotContains(t, r.Message, "permanent failure", "no raw error text in logs")
+	}
+	queue := wb.Queue()
+	require.Len(t, queue, 1)
+	assert.Empty(t, queue[0].Held, "a non-conflict error is never held")
 }
 
 type uploadConflictError struct{}

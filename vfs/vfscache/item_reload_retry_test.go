@@ -3,7 +3,10 @@ package vfscache
 import (
 	"bufio"
 	"context"
+	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -100,4 +103,52 @@ func TestSyncStoreCompletesAndReportsObject(t *testing.T) {
 	assert.Equal(t, "part.txt", stored[0].Remote())
 	assert.False(t, item.IsDirty())
 	checkObject(t, r, "part.txt", "ABCDE56789")
+}
+
+type committedConflict struct{}
+
+func (committedConflict) Error() string        { return "committed conflict" }
+func (committedConflict) UploadConflict() bool { return true }
+
+// conflictPutFs rejects every upload with a committed-result conflict.
+type conflictPutFs struct{ fs.Fs }
+
+func (f *conflictPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	return nil, fmt.Errorf("upload: %w", committedConflict{})
+}
+
+// A conflict-held item renamed away keeps its hold under the new name, and a
+// later rename onto its old name does not drop it from the queue.
+func TestConflictHoldSurvivesRenames(t *testing.T) {
+	_, c := newWrappedCache(t, func(inner fs.Fs) fs.Fs { return &conflictPutFs{Fs: inner} }, 10*time.Millisecond)
+	write := func(name, data string) {
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte(data), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	const reason = "upload conflicts with a committed result"
+	write("a.txt", "held bytes")
+	require.Eventually(t, func() bool {
+		return strings.Contains(c.HeldItem("a.txt"), reason)
+	}, 15*time.Second, 5*time.Millisecond)
+	assert.True(t, c.HeldInTree("a.txt"))
+
+	require.NoError(t, c.Rename("a.txt", "b.txt", nil))
+	write("c.txt", "other")
+	require.NoError(t, c.Rename("c.txt", "a.txt", nil))
+
+	assert.Contains(t, c.HeldItem("b.txt"), reason)
+	held := 0
+	for _, q := range c.writeback.Queue() {
+		if q.Held != "" {
+			held++
+			assert.Equal(t, "b.txt", q.Name)
+		}
+	}
+	assert.Equal(t, 1, held)
+	got, err := os.ReadFile(c.toOSPath("b.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "held bytes", string(got))
 }

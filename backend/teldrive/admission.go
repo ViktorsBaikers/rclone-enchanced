@@ -22,20 +22,23 @@ import (
 )
 
 var (
-	errAdmissionConflict   error = admissionConflictError{}
-	errAdmissionUnresolved       = errors.New("TelDrive original admission is unavailable or requires current source proof")
+	errAdmissionConflict   = errors.New("TelDrive upload admission conflicts with the original request")
+	errAdmissionUnresolved = errors.New("TelDrive original admission is unavailable or requires current source proof")
+	// errCommittedConflict is an errAdmissionConflict where the server holds a
+	// committed result that differs from this upload; retrying cannot change it.
+	errCommittedConflict error = committedConflictError{}
 )
 
-// admissionConflictError lets the VFS write-back recognise a repeated
+// committedConflictError lets the VFS write-back recognise a repeated
 // conflict with a committed result without importing this backend.
-type admissionConflictError struct{}
+type committedConflictError struct{}
 
-func (admissionConflictError) Error() string {
-	return "TelDrive upload admission conflicts with the original request"
-}
+func (committedConflictError) Error() string { return errAdmissionConflict.Error() }
+
+func (committedConflictError) Unwrap() error { return errAdmissionConflict }
 
 // UploadConflict marks the error as a conflict with a committed upload.
-func (admissionConflictError) UploadConflict() bool { return true }
+func (committedConflictError) UploadConflict() bool { return true }
 
 // Paths stay private and root-relative spellings are canonicalized before indexing.
 // Source metadata and wire policy are fingerprints, not keys that can select a new attempt.

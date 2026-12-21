@@ -150,8 +150,13 @@ func (item *Item) _loadGuard() {
 // HeldReason returns the sticky non-runnable reason, if any.
 func (item *Item) HeldReason() string {
 	item.mu.Lock()
-	defer item.mu.Unlock()
-	return item.guardHeld
+	reason, id := item.guardHeld, item.writeBackID
+	item.mu.Unlock()
+	if reason == "" && id != 0 {
+		// A write-back hold, such as repeated upload conflicts, lives in the queue.
+		reason = item.c.writeback.Held(id)
+	}
+	return reason
 }
 
 // _holdLocked records a definitive hold and returns a queue disposition
