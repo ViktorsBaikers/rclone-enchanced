@@ -4,13 +4,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
 // A guarded file still waiting out --vfs-write-back when the process stops has
 // no attempt yet. A restart must keep it dirty and runnable, not held.
 func TestB3DirtyRestartBeforeAttempt(t *testing.T) {
-	t.Skip("known defect (guarded_upload=true): a restart holds every never-attempted pending file as \"local guarded bytes are not proven\"")
 	const name = "folder/waiting.txt"
 	const payload = "bytes waiting for write-back"
 	m := b3NewRestartMount(t)
@@ -23,6 +23,12 @@ func TestB3DirtyRestartBeforeAttempt(t *testing.T) {
 	creates, parts, completes, _, _ := fixture.counts()
 	require.Zero(t, creates+parts+completes, "write-back must not have started")
 	v.Shutdown()
+	// A server recovery before the first send must not hold a generation
+	// which sent nothing: the next attempt adopts the current incarnation.
+	recovered := uuid.NewString()
+	fixture.mu.Lock()
+	fixture.recovery = recovered
+	fixture.mu.Unlock()
 
 	v = m.restart(t)
 	t.Cleanup(v.Shutdown)
@@ -33,6 +39,10 @@ func TestB3DirtyRestartBeforeAttempt(t *testing.T) {
 		_, _, completes, _, _ := fixture.counts()
 		return completes > 0
 	}, 10*time.Second, 5*time.Millisecond)
+	require.Equal(t, payload, string(fixture.uploadContent(fixture.uploadID(t))))
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	require.Equal(t, []string{recovered}, fixture.incarnations)
 }
 
 // Renaming a guarded file that is still waiting for write-back must leave it

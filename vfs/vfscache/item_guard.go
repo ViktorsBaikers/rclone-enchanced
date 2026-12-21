@@ -497,6 +497,25 @@ func (item *Item) _holdTransientLocked(cause error) bool {
 	return true
 }
 
+// errGuardNeverAttempted reports a generation which provably sent nothing, so
+// it is queued for write-back instead of reconciled or held.
+var errGuardNeverAttempted = errors.New("vfs cache: guarded generation was never attempted")
+
+// _neverAttemptedLocked reports whether the durable journal proves that this
+// generation sent nothing: _store persists PlainHash before any send and the
+// admission store records a request before any session. Any ambiguity falls
+// back to reconciliation. Call with item.mu held.
+func (item *Item) _neverAttemptedLocked() bool {
+	journal := item.guardJournal
+	if item.mutationUncertain || item.guardHeld != "" || item.info.GuardHold != "" || item.info.MutationMarker != "" ||
+		journal == nil || journal.Generation != item.info.UploadGeneration ||
+		journal.PublicationOutcome() != fs.GuardedPublicationAbsent || journal.PlainHash != nil || journal.PlainSize != 0 {
+		return false
+	}
+	state, ok := item._admissionStateLocked()
+	return ok && state.RequestKey == "" && state.IntentFingerprint == "" && len(state.Request) == 0 && state.UploadID == ""
+}
+
 // reconcileGuardAttempt performs one read-only receipt proof and alias
 // placement fenced by the namespace epoch it started in.
 func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
@@ -504,6 +523,10 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 	if !item.guardActive || !item.info.Dirty {
 		item.mu.Unlock()
 		return false, nil
+	}
+	if item._neverAttemptedLocked() {
+		item.mu.Unlock()
+		return false, errGuardNeverAttempted
 	}
 	journal := item.guardJournal
 	generation := item.info.UploadGeneration
@@ -780,8 +803,13 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		item.info.ATime = item.info.ModTime
 		if marker != "" && (marker == item.info.UploadGeneration || marker == mutationMarkerPending || begin) {
 			item.info.MutationMarker = ""
-			if item.guardJournal != nil {
-				item.guardJournal.Generation = item.info.UploadGeneration
+			if journal := item.guardJournal; journal != nil {
+				journal.Generation = item.info.UploadGeneration
+				if begin {
+					// The new generation has sent nothing; saved with it in one
+					// metadata write, so no restart sees the old attempt's identity.
+					journal.AdmissionKey, journal.SessionID, journal.PlainHash, journal.PlainSize, journal.Receipt = "", "", nil, 0, nil
+				}
 				_ = item._saveGuardLocked()
 			}
 		}

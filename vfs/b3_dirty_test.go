@@ -326,6 +326,8 @@ type b3ReconcileFixture struct {
 	status       int
 	legacy       int
 	mkdirs       int
+	recovery     string   // discovered incarnation; b3DirtyRecovery when empty
+	incarnations []string // incarnation header of every create
 }
 
 func newB3ReconcileFixture() *b3ReconcileFixture {
@@ -455,7 +457,10 @@ func (f *b3ReconcileFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(entry)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/uploads/guarded":
-		w.Header().Set("X-TelDrive-Recovery-Incarnation", b3DirtyRecovery)
+		f.mu.Lock()
+		recovery := cmp.Or(f.recovery, b3DirtyRecovery)
+		f.mu.Unlock()
+		w.Header().Set("X-TelDrive-Recovery-Incarnation", recovery)
 		_, _ = io.WriteString(w, `{}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/uploads/guarded":
 		f.serveCreate(w, r)
@@ -538,6 +543,7 @@ func (f *b3ReconcileFixture) serveCreate(w http.ResponseWriter, r *http.Request)
 	f.mu.Lock()
 	f.creates++
 	f.nextUpload++
+	f.incarnations = append(f.incarnations, r.Header.Get("X-TelDrive-Recovery-Incarnation"))
 	upload := &b3Upload{
 		id: uuid.NewString(), admission: r.Header.Get("Idempotency-Key"),
 		parentID: parent, name: request.Name, mimeType: request.MimeType,
@@ -1435,4 +1441,75 @@ func TestB3GuardedRestartAdoptsUnderRenamedParent(t *testing.T) {
 	require.Error(t, err, "no entry may remain at the held path")
 	b3VFSID(t, v, "renamed/pending.txt", "file-"+session)
 	require.Equal(t, payload, string(b3OpenBytes(t, v, "renamed/pending.txt")))
+}
+
+func (f *b3ReconcileFixture) statusCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status
+}
+
+// A rewrite which cancels an attempt before its session reaches the journal
+// starts a generation that has sent nothing. A restart must queue it without
+// asking the server about the stale session, and write-back must complete it.
+func TestGuardJournalDropsAttemptIdentityOnNewGeneration(t *testing.T) {
+	const name, first, second = "folder/rewritten.txt", "first generation bytes", "FIRST generation bytes"
+	m := b3NewRestartMount(t)
+	fixture := newB3ReconcileFixture()
+	fixture.addFolder("folder-1", "folder", "")
+	release := make(chan struct{})
+	var released sync.Once
+	fixture.completeHook = func(*b3Upload) { <-release }
+	v := m.start(t, fixture)
+	t.Cleanup(v.Shutdown)
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+
+	b3WritePending(t, v, name, first)
+	forceWriteback(t, v, name)
+	require.Eventually(t, func() bool {
+		_, _, completes, _, _ := fixture.counts()
+		return completes == 1
+	}, 5*time.Second, time.Millisecond)
+	stale := fixture.uploadID(t)
+	// One in-place write: a single mutation starts the new generation.
+	h, err := v.OpenFile(name, os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = h.WriteAt([]byte(second[:5]), 0)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	v.Shutdown()
+	released.Do(func() { close(release) })
+	require.False(t, b3Persisted(t, m, stale), "the stale session must not survive into the new generation")
+
+	statuses := fixture.statusCount()
+	v = m.restart(t)
+	t.Cleanup(v.Shutdown)
+	require.Equal(t, statuses, fixture.statusCount(), "restart must not ask about the stale session")
+	require.NotNil(t, v.cache.DirtyItem(name))
+	require.Empty(t, v.cache.HeldItem(name))
+	forceWriteback(t, v, name)
+	require.Eventually(t, func() bool {
+		_, _, completes, _, _ := fixture.counts()
+		return completes == 2
+	}, 10*time.Second, 5*time.Millisecond)
+	require.Equal(t, second, string(fixture.uploadContent(fixture.uploadIDForParent(t, "folder-1"))))
+}
+
+// A journal which recorded an attempt is still reconciled read-only against
+// the server, not queued as never attempted.
+func TestGuardRestartWithAttemptStillReconciles(t *testing.T) {
+	const name, payload = "folder/pending.txt", "attempted bytes reconcile as before"
+	m, fixture, _ := b3PendingRestart(t, payload)
+	creates, _, _, _, _ := fixture.counts()
+	statuses := fixture.statusCount()
+
+	v := m.restartClient(t)
+	t.Cleanup(v.Shutdown)
+
+	require.Greater(t, fixture.statusCount(), statuses, "the recorded session is reconciled at the server")
+	created, _, _, _, _ := fixture.counts()
+	require.Equal(t, creates, created)
+	require.Nil(t, v.cache.DirtyItem(name))
+	require.Empty(t, v.cache.HeldItem(name))
+	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
 }

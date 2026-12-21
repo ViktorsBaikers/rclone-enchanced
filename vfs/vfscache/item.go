@@ -779,8 +779,19 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		guard := item.c.fremote.(fs.GuardedWriteFs)
 		// The installation fence is captured before the completing request.
 		epoch = guardedNamespaceEpoch(item.c.fremote)
+		state, ok := item._admissionStateLocked()
+		// Only a generation with no admitted request may adopt the current
+		// incarnation; a session stays bound to the one it was created under.
+		refresh, _ := item.c.fremote.(fs.GuardedIncarnationFs)
+		if !ok || state.RequestKey != "" || state.UploadID != "" || journal.AdmissionKey != "" || journal.SessionID != "" {
+			refresh = nil
+		}
 		item.mu.Unlock()
 		hash, proofErr := item.guardedLocalProof(ctx, guard, cacheObj, journal.Intent, size)
+		incarnation := journal.Intent.RecoveryIncarnation
+		if proofErr == nil && refresh != nil {
+			incarnation, proofErr = refresh.GuardedRecoveryIncarnation(ctx)
+		}
 		item.mu.Lock()
 		if proofErr != nil {
 			if errors.Is(proofErr, fs.ErrGuardedConflict) || errors.Is(proofErr, fs.ErrGuardedHold) ||
@@ -793,13 +804,9 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 			return err
 		}
 		if state, ok := item._admissionStateLocked(); ok {
-			if state.RequestKey != "" {
-				journal.AdmissionKey = state.RequestKey
-			}
-			if state.UploadID != "" {
-				journal.SessionID = state.UploadID
-			}
+			journal.AdmissionKey, journal.SessionID = state.RequestKey, state.UploadID
 		}
+		journal.Intent.RecoveryIncarnation = incarnation
 		journal.PlainSize = size
 		journal.PlainHash = &hash
 		item.guardJournal = &journal

@@ -499,6 +499,10 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 			// Shutdown: nothing is held, persisted or published.
 			return
 		}
+		if errors.Is(err, errGuardNeverAttempted) {
+			c.queueGuarded(item)
+			continue
+		}
 		if err != nil {
 			fs.Infof(item.name, "vfs cache: guarded generation stays held: %v", err)
 		}
@@ -525,6 +529,22 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 			}()
 		}
 	}
+}
+
+// queueGuarded lists a never-attempted guarded generation and queues it for
+// write-back like any dirty item.
+func (c *Cache) queueGuarded(item *Item) {
+	item.mu.Lock()
+	c.writeback.SetID(&item.writeBackID)
+	id, name, size := item.writeBackID, item.name, item.info.Size
+	item.mu.Unlock()
+	if err := c.AddVirtual(name, size, false); err != nil {
+		fs.Errorf(name, "vfs cache: failed to add virtual dir entry: %v", err)
+	}
+	fs.Infof(name, "vfs cache: queuing for upload in %v", c.opt.WriteBack)
+	c.writeback.Add(id, name, size, true, func(ctx context.Context) error {
+		return item.store(ctx, nil)
+	})
 }
 
 // retryReconcileGuarded reconciles one transiently held generation again with

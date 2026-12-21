@@ -232,6 +232,12 @@ type GuardedAliasResolver interface {
 	ResolveGuardedAlias(ctx context.Context, intent GuardedWriteIntent) (string, error)
 }
 
+// GuardedIncarnationFs reports the server's current recovery incarnation. A
+// generation which never admitted a send adopts it before its first attempt.
+type GuardedIncarnationFs interface {
+	GuardedRecoveryIncarnation(ctx context.Context) (string, error)
+}
+
 type guardedWriteIntentKey struct{}
 
 // WithGuardedWriteIntent carries the journal's frozen intent into the upload so
