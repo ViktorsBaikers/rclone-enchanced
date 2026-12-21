@@ -1266,8 +1266,13 @@ func b2CacheChild(t *testing.T) {
 		require.Error(t, c.fremote.Features().ListR(proofCtx, "", callback))
 		require.Zero(t, callbacks)
 		if mode == "discovery_partial_cache" {
-			require.Error(t, item.reload(ctx))
-			require.Empty(t, c.writeback.Queue())
+			// Kept listed with only a lookup retry queued; the partial bytes are never sent.
+			require.NoError(t, item.reload(ctx))
+			queue := c.writeback.Queue()
+			require.NotEmpty(t, queue)
+			for _, q := range queue {
+				require.NotEqual(t, item.writeBackID, q.ID)
+			}
 		} else {
 			require.NoError(t, item.reload(ctx))
 			require.NotEmpty(t, c.writeback.Queue())

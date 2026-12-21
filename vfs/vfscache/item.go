@@ -1094,7 +1094,10 @@ func (item *Item) reload(ctx context.Context) error {
 		lookupCtx := fs.WithUploadAdmissionDiscovery(ctx, cacheObj.Fs(), &sourceRemote)
 		obj, lookupErr = item.c.fremote.NewObject(lookupCtx, item.name)
 		if lookupErr != nil && (fs.IsUploadAdmissionError(lookupErr) || !errors.Is(lookupErr, fs.ErrorObjectNotFound)) {
-			return fmt.Errorf("reload: destination proof is unavailable: %w", lookupErr)
+			if proceed, err := item.lookupFailed(ctx, lookupErr); !proceed {
+				return err
+			}
+			lookupErr = nil
 		}
 	}
 	// Full local recovery queues a transfer; only its session/body proof may acknowledge success.
