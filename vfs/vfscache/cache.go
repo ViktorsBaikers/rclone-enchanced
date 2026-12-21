@@ -149,6 +149,9 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	if guard, ok := fremote.(fs.GuardedWriteFs); ok && guard.GuardedWriteEnabled() {
 		c.writeback.SetTerminalStops(true)
 	}
+	if s, ok := fremote.(interface{ SanitizeWriteBackLogs() bool }); ok && s.SanitizeWriteBackLogs() {
+		c.writeback.SetSanitizedLogs(true)
+	}
 
 	// load in the cache and metadata off disk
 	err = c.reload(ctx)
@@ -388,6 +391,16 @@ func (c *Cache) DirtyItem(name string) (item *Item) {
 //
 // name should be a remote path not an osPath
 func (c *Cache) HeldItem(name string) string {
+	return c.heldItem(name, (*Item).HeldReason)
+}
+
+// GuardHeldItem is HeldItem for guard holds only. A write-back conflict hold
+// does not protect the file from an explicit remove or rename.
+func (c *Cache) GuardHeldItem(name string) string {
+	return c.heldItem(name, (*Item).guardHeldReason)
+}
+
+func (c *Cache) heldItem(name string, reason func(*Item) string) string {
 	name = clean(name)
 	c.mu.Lock()
 	item := c.item[name]
@@ -395,11 +408,20 @@ func (c *Cache) HeldItem(name string) string {
 	if item == nil {
 		return ""
 	}
-	return item.HeldReason()
+	return reason(item)
 }
 
 // HeldInTree reports whether any held generation lives at or below dir.
 func (c *Cache) HeldInTree(dir string) bool {
+	return c.heldInTree(dir, (*Item).HeldReason)
+}
+
+// GuardHeldInTree is HeldInTree for guard holds only.
+func (c *Cache) GuardHeldInTree(dir string) bool {
+	return c.heldInTree(dir, (*Item).guardHeldReason)
+}
+
+func (c *Cache) heldInTree(dir string, reason func(*Item) string) bool {
 	dir = clean(dir)
 	prefix := dir + "/"
 	c.mu.Lock()
@@ -411,7 +433,7 @@ func (c *Cache) HeldInTree(dir string) bool {
 	}
 	c.mu.Unlock()
 	for _, item := range items {
-		if item.HeldReason() != "" {
+		if reason(item) != "" {
 			return true
 		}
 	}

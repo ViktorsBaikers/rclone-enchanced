@@ -69,6 +69,26 @@ type WriteBack struct {
 	uploads int                       // number of uploads in progress
 
 	terminalStops bool // fatal and backend cancellations stop an item; only with guarded upload
+	sanitizeLogs  bool // log queue ids and logCause instead of names and raw errors
+}
+
+// SetSanitizedLogs makes failure logs name the queue item and a neutral
+// cause instead of the file name and the raw error. Only a remote that asks
+// for it sets this; otherwise logs are upstream's.
+func (wb *WriteBack) SetSanitizedLogs(on bool) {
+	wb.mu.Lock()
+	wb.sanitizeLogs = on
+	wb.mu.Unlock()
+}
+
+// _logArgs returns the subject and cause to log for a failure of wbItem.
+//
+// call with lock held
+func (wb *WriteBack) _logArgs(wbItem *writeBackItem, err error) (subject any, cause any) {
+	if wb.sanitizeLogs {
+		return fmt.Sprintf("queue item %d", wbItem.id), logCause(err)
+	}
+	return wbItem.name, err
 }
 
 // SetTerminalStops makes a fatal error or a backend-returned cancellation
@@ -448,7 +468,8 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			// A held generation is a durable disposition, not a transient
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
-			fs.Errorf(nil, "vfs cache: upload of queue item %d held: %v", wbItem.id, err)
+			subject, _ := wb._logArgs(wbItem, err)
+			fs.Errorf(subject, "vfs cache: upload held: %v", err)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -464,7 +485,8 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			terminal = true
 		}
 		if terminal {
-			fs.Errorf(nil, "vfs cache: upload aborted terminally, queue item %d: %s", wbItem.id, logCause(err))
+			subject, cause := wb._logArgs(wbItem, err)
+			fs.Errorf(subject, "vfs cache: upload aborted terminally: %v", cause)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -478,9 +500,11 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			wbItem.lastErr = ""
 		} else if msg := err.Error(); msg != wbItem.lastErr {
 			wbItem.lastErr = msg
-			fs.Errorf(nil, "vfs cache: upload of queue item %d failed to upload try #%d, will retry in %v: %s", wbItem.id, wbItem.tries, wbItem.delay, logCause(err))
+			subject, cause := wb._logArgs(wbItem, err)
+			fs.Errorf(subject, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, cause)
 		} else {
-			fs.Debugf(nil, "vfs cache: upload of queue item %d failed again try #%d, will retry in %v", wbItem.id, wbItem.tries, wbItem.delay)
+			subject, _ := wb._logArgs(wbItem, err)
+			fs.Debugf(subject, "vfs cache: upload failed again try #%d, will retry in %v", wbItem.tries, wbItem.delay)
 		}
 		// push the item back on the queue for retry, never sooner than
 		// minRetryDelay so --vfs-write-back 0 cannot spin

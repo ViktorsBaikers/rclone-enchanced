@@ -684,7 +684,7 @@ func (f *File) Remove() (err error) {
 	// A held generation, or the protected local ancestry above it, may not be
 	// removed by a mount caller. Copy-out and read stay available.
 	if d.vfs.cache != nil {
-		if reason := d.vfs.cache.HeldItem(f.CachePath()); reason != "" {
+		if reason := d.vfs.cache.GuardHeldItem(f.CachePath()); reason != "" {
 			fs.Errorf(f._path(), "File.Remove refused held generation: %s", reason)
 			return EPERM
 		}

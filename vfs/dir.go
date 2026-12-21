@@ -1191,7 +1191,7 @@ func (d *Dir) Remove() error {
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
 	}
-	if d.vfs.cache != nil && d.vfs.cache.HeldInTree(d.path) {
+	if d.vfs.cache != nil && d.vfs.cache.GuardHeldInTree(d.path) {
 		fs.Errorf(d, "Dir.Remove refused: protected held local ancestry")
 		return EPERM
 	}
@@ -1294,8 +1294,14 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	}
 	// oldName may only match oldNode with case or unicode normalization
 	oldLeaf := oldNode.Name()
-	if d.vfs.cache != nil && d.vfs.cache.HeldInTree(oldPath) {
+	if d.vfs.cache != nil && d.vfs.cache.GuardHeldInTree(oldPath) {
 		fs.Errorf(oldPath, "Dir.Rename refused: protected held local generation")
+		return EPERM
+	}
+	// Any held item, guarded or not, keeps its name: a rename onto it would
+	// overwrite its cached bytes.
+	if d.vfs.cache != nil && d.vfs.cache.HeldInTree(newPath) {
+		fs.Errorf(oldPath, "Dir.Rename refused: target is a held local generation")
 		return EPERM
 	}
 	switch x := oldNode.DirEntry().(type) {

@@ -1214,6 +1214,7 @@ func TestWritebackRetryFloor(t *testing.T) {
 	opt := vfscommon.Opt
 	opt.WriteBack = 0
 	wb := New(ctx, &opt)
+	wb.SetSanitizedLogs(true)
 
 	var mu sync.Mutex
 	calls := 0

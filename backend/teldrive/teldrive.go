@@ -1109,7 +1109,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	}
 	current, ok := resolved.(*Object)
 	if !ok || current.id != original.id {
-		return uploaded, errAdmissionConflict
+		return uploaded, errCommittedConflict
 	}
 	// Keep the exact guarded publication so the cache can persist its result
 	// and authoritative path before it turns clean.
@@ -1155,6 +1155,10 @@ func (f *Fs) lookupAcknowledgedUpload(ctx context.Context, remote string) (fs.Ob
 	}
 	return nil, dircache.ErrNamespaceChanged
 }
+
+// SanitizeWriteBackLogs asks the VFS write-back to log queue ids and neutral
+// causes, never file names or server messages.
+func (f *Fs) SanitizeWriteBackLogs() bool { return true }
 
 // GuardedWriteResult returns the exact guarded publication of this object.
 func (o *Object) GuardedWriteResult() (fs.GuardedWriteResult, bool) {

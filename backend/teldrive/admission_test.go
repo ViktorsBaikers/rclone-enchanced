@@ -35,6 +35,8 @@ import (
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/transform"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2304,4 +2306,49 @@ func TestExpiredSessionIsNotUploadConflict(t *testing.T) {
 		var conflict interface{ UploadConflict() bool }
 		assert.False(t, errors.As(err, &conflict))
 	}
+}
+
+// The teldrive remote asks the VFS write-back for sanitized logs.
+func TestFsSanitizesWriteBackLogs(t *testing.T) {
+	var f any = &Fs{}
+	s, ok := f.(interface{ SanitizeWriteBackLogs() bool })
+	require.True(t, ok)
+	assert.True(t, s.SanitizeWriteBackLogs())
+}
+
+// A new file whose name holds another file after completion is a committed
+// conflict: the write-back holds it after three tries and lists it as held.
+func TestPutUncheckedForeignResultHeld(t *testing.T) {
+	ctx := b2CommandContext(t)
+	x := newB2AdmissionFixture(t, ctx)
+	f := x.o.fs
+	require.NoError(t, f.dirCache.FindRoot(ctx, false))
+	x.onFileList = func(string) {
+		replaced := *x.file
+		replaced.Id = "foreign"
+		x.file = &replaced
+	}
+	opt := vfscommon.Opt
+	opt.WriteBack = 0
+	wb := writeback.New(ctx, &opt)
+	var mu sync.Mutex
+	tries := 0
+	id := wb.Add(0, "file.txt", 4, true, func(ctx context.Context) error {
+		mu.Lock()
+		tries++
+		mu.Unlock()
+		_, err := f.PutUnchecked(ctx, strings.NewReader("data"), b2AdmissionSource())
+		return err
+	})
+	require.Eventually(t, func() bool {
+		q := wb.Queue()
+		return len(q) == 1 && q[0].Held != ""
+	}, 15*time.Second, 5*time.Millisecond)
+	q := wb.Queue()
+	assert.Equal(t, id, q[0].ID)
+	assert.Contains(t, q[0].Held, "upload conflicts with a committed result")
+	time.Sleep(1500 * time.Millisecond)
+	mu.Lock()
+	assert.Equal(t, 3, tries)
+	mu.Unlock()
 }

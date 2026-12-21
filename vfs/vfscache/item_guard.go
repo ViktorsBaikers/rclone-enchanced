@@ -147,6 +147,13 @@ func (item *Item) _loadGuard() {
 	}
 }
 
+// guardHeldReason returns the guard hold reason, if any.
+func (item *Item) guardHeldReason() string {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.guardHeld
+}
+
 // HeldReason returns the sticky non-runnable reason, if any.
 func (item *Item) HeldReason() string {
 	item.mu.Lock()
