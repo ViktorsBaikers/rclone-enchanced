@@ -1,9 +1,11 @@
 package vfscache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,10 +23,11 @@ import (
 // lookupOutageFs fails destination lookups while down is set.
 type lookupOutageFs struct {
 	fs.Fs
-	mu    sync.Mutex
-	down  bool
-	fails int
-	puts  int
+	mu      sync.Mutex
+	down    bool
+	fails   int
+	puts    int
+	lookups int
 }
 
 func (f *lookupOutageFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
@@ -37,6 +40,7 @@ func (f *lookupOutageFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInf
 func (f *lookupOutageFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 	f.mu.Lock()
 	down := f.down
+	f.lookups++
 	f.mu.Unlock()
 	if down {
 		f.mu.Lock()
@@ -167,4 +171,95 @@ func TestItemNewSparseFileUploads(t *testing.T) {
 	require.NoError(t, item.Close(nil))
 	require.Eventually(t, func() bool { return !item.IsDirty() }, 20*time.Second, 5*time.Millisecond)
 	checkObject(t, r, "new.txt", "ABCDE\x00\x00\x00\x00\x00")
+}
+
+// lockedLog collects log output for counting lines.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) count(s string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return bytes.Count(l.buf.Bytes(), []byte(s))
+}
+
+func captureErrors(t *testing.T) *lockedLog {
+	l := new(lockedLog)
+	fs.SetLogger(slog.NewTextHandler(l, &slog.HandlerOptions{Level: slog.LevelError}))
+	t.Cleanup(func() { fs.SetLogger(slog.Default().Handler()) })
+	return l
+}
+
+const incompleteMsg = "cannot complete partially cached file"
+
+func (f *lookupOutageFs) counts() (lookups, puts int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lookups, f.puts
+}
+
+// A partial dirty item renamed during a lookup outage has no remote object
+// at its new name: it is never sent with zeros, stays dirty and listed, and
+// logs once. Once the source appears at the new name it is completed.
+func TestItemPartialRenamedDuringOutageNotSentSparse(t *testing.T) {
+	logs := captureErrors(t)
+	r, c, f := newOutageCache(t)
+	ctx := context.Background()
+	modTime := time.Now()
+	r.WriteObject(ctx, "part.txt", "0123456789", modTime)
+	obj, err := r.Fremote.NewObject(ctx, "part.txt")
+	require.NoError(t, err)
+	fingerprint := fs.Fingerprint(ctx, obj, vfscommon.Opt.FastFingerprint)
+	writeDirtyEntry(t, c, "part.txt", "ABCDE", 10, 5, fingerprint)
+	require.NoError(t, c.reload(ctx))
+	require.NoError(t, c.Rename("part.txt", "moved.txt", nil))
+	item, _ := c.get("moved.txt")
+	f.restore()
+
+	before, _ := f.counts()
+	require.Eventually(t, func() bool {
+		lookups, _ := f.counts()
+		return lookups >= before+3 || !item.IsDirty()
+	}, 20*time.Second, time.Millisecond)
+	_, puts := f.counts()
+	assert.Zero(t, puts)
+	assert.True(t, item.IsDirty())
+	assert.Contains(t, avInfos, avInfo{Remote: "moved.txt", Size: 10})
+	assert.Equal(t, 1, logs.count(incompleteMsg))
+	_, err = r.Fremote.NewObject(ctx, "moved.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	r.WriteObject(ctx, "moved.txt", "0123456789", modTime)
+	require.Eventually(t, func() bool { return !item.IsDirty() }, 30*time.Second, 5*time.Millisecond)
+	checkObject(t, r, "moved.txt", "ABCDE56789")
+}
+
+// A partial dirty item whose remote object is confirmed absent is never
+// sent with zeros and is kept dirty with one log line.
+func TestItemPartialRemoteNotFoundKept(t *testing.T) {
+	logs := captureErrors(t)
+	_, c, f := newOutageCache(t)
+	f.restore()
+	writeDirtyEntry(t, c, "gone.txt", "ABCDE", 10, 5, "gone-fingerprint")
+	require.NoError(t, c.reload(context.Background()))
+	item, _ := c.get("gone.txt")
+	require.Eventually(t, func() bool {
+		lookups, _ := f.counts()
+		return lookups >= 4 || !item.IsDirty()
+	}, 20*time.Second, time.Millisecond)
+	_, puts := f.counts()
+	assert.Zero(t, puts)
+	assert.True(t, item.IsDirty())
+	assert.Equal(t, 1, logs.count(incompleteMsg))
+	got, err := os.ReadFile(c.toOSPath("gone.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "ABCDE\x00\x00\x00\x00\x00", string(got))
 }

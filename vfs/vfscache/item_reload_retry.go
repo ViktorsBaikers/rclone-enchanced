@@ -30,7 +30,6 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 	item.mu.Lock()
 	unknown := item.metaUnreadable
 	present := !unknown && item._present()
-	item.lookupPending = !present
 	item.mu.Unlock()
 	if present && !fs.IsUploadAdmissionError(lookupErr) {
 		fs.Errorf(item.name, "vfs cache: destination lookup failed, uploading cached file: %v", lookupErr)
@@ -113,4 +112,62 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) (done bool, err err
 	}
 	fs.Errorf(item.name, "vfs cache: unreadable metadata and no remote object, uploading the cached data")
 	return false, nil
+}
+
+// _completeFromRemote enforces, with guarded upload off: an item that came
+// from a remote object and is not fully present locally is never sent while
+// there is no remote object to complete it from, whatever the reason. The
+// missing ranges are fetched first from the item's object or, without one,
+// from an object with the item's fingerprint at its current name. Otherwise the store fails retryably and the item
+// stays dirty, listed and cached. done reports that a nested store already
+// finished the upload.
+//
+// Call with the lock held. It may unlock.
+func (item *Item) _completeFromRemote(ctx context.Context) (done bool, err error) {
+	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {
+		return false, nil
+	}
+	name, fingerprint, obj := item.name, item.info.Fingerprint, item.o
+	unlockMutexForCall(&item.mu, func() {
+		if obj == nil {
+			obj, _ = item.c.fremote.NewObject(ctx, name)
+			if obj == nil || fs.Fingerprint(ctx, obj, item.c.opt.FastFingerprint) != fingerprint {
+				obj = nil
+				return
+			}
+		}
+		if err = item.Open(obj); err == nil {
+			err = item.Close(nil)
+		}
+	})
+	if obj != nil && err == nil {
+		if !item.info.Dirty {
+			return true, nil
+		}
+		if item._presentFrom(obj) {
+			return false, nil
+		}
+	}
+	if !item.incompleteLogged {
+		item.incompleteLogged = true
+		fs.Errorf(item.name, "vfs cache: cannot complete partially cached file, its remote source is missing; keeping it locally")
+	}
+	if err != nil {
+		return false, fmt.Errorf("vfs cache: failed to complete partially cached file: %w", err)
+	}
+	return false, errors.New("vfs cache: partially cached file not sent, its remote source is missing")
+}
+
+// _presentFrom reports whether every byte that o could supply is cached. As
+// in _ensure, bytes beyond the end of o can only be local.
+//
+// Call with the lock held.
+func (item *Item) _presentFrom(o fs.Object) bool {
+	size := item.info.Size
+	if o != nil {
+		if remoteSize := o.Size(); remoteSize >= 0 && remoteSize < size {
+			size = remoteSize
+		}
+	}
+	return item.info.Rs.Present(ranges.Range{Pos: 0, Size: size})
 }
