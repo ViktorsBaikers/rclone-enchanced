@@ -1036,3 +1036,55 @@ func TestB3SSEReplayBarrier(t *testing.T) {
 		})
 	}
 }
+
+func b3EpochFixture(t *testing.T) (*Fs, b3StreamRequest, <-chan fs.ChangeScope) {
+	t.Helper()
+	f, requests := b3StreamFixture(t, "", nil)
+	_, stream, applied := b3StartScopes(t, f, requests)
+	f.dirCache.Put("left", b3Left)
+	f.dirCache.Put("right", b3Right)
+	return f, stream, applied
+}
+
+func TestFileEventDoesNotMoveGlobalEpoch(t *testing.T) {
+	f, stream, applied := b3EpochFixture(t)
+	global, left, right := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpoch(b3Left), f.dirCache.DirEpoch(b3Right)
+	stream.send(t, b3Data(11, "file.created", b3Resource, `"kind":"file","after":`+b3Location(b3Left, "new")))
+	require.Equal(t, fs.ChangeScope{Parents: []string{"left"}}, b3Receive(t, applied))
+	assert.Equal(t, global, f.dirCache.NamespaceEpoch())
+	assert.Equal(t, left+1, f.dirCache.DirEpoch(b3Left))
+	assert.Equal(t, right, f.dirCache.DirEpoch(b3Right))
+	id, ok := f.dirCache.Get("left")
+	assert.True(t, ok)
+	assert.Equal(t, b3Left, id)
+}
+
+func TestFileMoveBumpsBothParents(t *testing.T) {
+	f, stream, applied := b3EpochFixture(t)
+	global, left, mount := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpoch(b3Left), f.dirCache.DirEpoch(b3Mount)
+	right, other := f.dirCache.DirEpoch(b3Right), f.dirCache.DirEpoch(b3Child)
+	// b3Mount is not cached: the VFS scope widens, the fence still stays per directory.
+	stream.send(t, b3Move(11, b3Resource, "file", b3Location(b3Left, "old"), b3Location(b3Mount, "new")))
+	require.True(t, b3Receive(t, applied).All)
+	assert.Equal(t, global, f.dirCache.NamespaceEpoch())
+	assert.NotEqual(t, left, f.dirCache.DirEpoch(b3Left))
+	assert.NotEqual(t, mount, f.dirCache.DirEpoch(b3Mount))
+	assert.Equal(t, right, f.dirCache.DirEpoch(b3Right))
+	assert.Equal(t, other, f.dirCache.DirEpoch(b3Child))
+}
+
+func TestFolderEventMovesGlobalEpoch(t *testing.T) {
+	for _, tc := range []struct{ name, event, payload string }{
+		{"folder_created", "file.created", `"kind":"folder","after":` + b3Location(b3Left, "new")},
+		{"ambiguous_unknown_kind", "file.created", `"kind":"link","after":` + b3Location(b3Left, "new")},
+		{"ambiguous_missing_parent", "file.updated", `"kind":"file","before":{"name":"old"},"after":` + b3Location(b3Left, "new")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, stream, applied := b3EpochFixture(t)
+			global := f.dirCache.NamespaceEpoch()
+			stream.send(t, b3Data(11, tc.event, b3Resource, tc.payload))
+			b3Receive(t, applied)
+			assert.NotEqual(t, global, f.dirCache.NamespaceEpoch())
+		})
+	}
+}

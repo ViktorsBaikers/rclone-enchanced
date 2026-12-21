@@ -16,6 +16,7 @@
 package teldrive
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -255,6 +256,7 @@ type Fs struct {
 	userId   int64              // Authenticated user ID from session
 	dirCache *dircache.DirCache // Cached directory tree for fast path resolution
 	guarded  *guardedIncarnation
+	listWait func(context.Context, time.Duration) bool // nil waits on a timer; tests inject
 }
 
 // Object represents an teldrive object
@@ -637,17 +639,22 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 }
 
 // ListP lists one directory. Entries are delivered once the whole listing
-// was read within one namespace epoch; a listing crossed by a namespace event
-// is restarted, at most --low-level-retries times in all.
+// was read within one namespace epoch and one content epoch of dir; a listing
+// crossed by a change is restarted after a backoff, at most
+// --low-level-retries times in all.
 func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
 	attempts := max(fs.GetConfig(ctx).LowLevelRetries, 1)
+	wait := f.listWait
+	if wait == nil {
+		wait = waitSSE
+	}
 	for attempt := 1; ; attempt++ {
 		entries, err := f.listEpoch(ctx, dir)
 		if errors.Is(err, dircache.ErrNamespaceChanged) && attempt < attempts {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
 			fs.Debugf(f, "list %q crossed a namespace event, restarting", dir)
+			if !wait(ctx, min(listRestartBase<<min(attempt-1, 5), time.Second)) {
+				return cmp.Or(ctx.Err(), context.Canceled)
+			}
 			continue
 		}
 		if err != nil || len(entries) == 0 {
@@ -657,15 +664,27 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 	}
 }
 
+// listRestartBase is the first ListP restart delay; it doubles up to 1s.
+const listRestartBase = 50 * time.Millisecond
+
 // listEpoch reads every page of dir, failing with ErrNamespaceChanged if a
-// namespace event lands before the listing completes.
+// namespace event or a content change of dir lands before the listing completes.
 func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 	epoch := f.dirCache.NamespaceEpoch()
 	opts := &api.MetadataRequestOptions{Limit: f.opt.PageSize}
 	var all fs.DirEntries
+	var directoryID string
+	var dirEpoch uint64
 	for {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 			return nil, err
+		}
+		if directoryID == "" {
+			id, err := f.dirCache.FindDir(ctx, dir, false)
+			if err != nil {
+				return nil, err
+			}
+			directoryID, dirEpoch = id, f.dirCache.DirEpoch(id)
 		}
 		info, err := f.readMetaDataForPath(ctx, dir, opts)
 		if err != nil {
@@ -674,7 +693,7 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 			}
 			return nil, err
 		}
-		if err := f.dirCache.CheckNamespace(epoch); err != nil {
+		if err := f.dirCache.CheckDir(epoch, directoryID, dirEpoch); err != nil {
 			return nil, err
 		}
 		for _, item := range info.Files {
@@ -705,7 +724,7 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 			return nil, err
 		}
 	}
-	if err := f.dirCache.CheckNamespace(epoch); err != nil {
+	if err := f.dirCache.CheckDir(epoch, directoryID, dirEpoch); err != nil {
 		return nil, err
 	}
 	return all, nil
@@ -713,8 +732,9 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 
 // ListR lists all objects and directories recursively using the
 // server-side recursive listing. Remotes are rebuilt from parent links.
+// Every listed directory is fenced by its own content epoch from the start.
 func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) error {
-	epoch := f.dirCache.NamespaceEpoch()
+	epoch, mark := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpochMark()
 	if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 		return err
 	}
@@ -749,33 +769,52 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 		byID[items[i].Id] = &items[i]
 	}
 	var entries fs.DirEntries
-	flush := func() error {
+	// dirs holds the directories whose contents the pending batch reports;
+	// the last flush checks every listed directory.
+	dirs := []string{directoryID}
+	listed := []string{directoryID}
+	check := func(ids []string) error {
+		for _, id := range ids {
+			if err := f.dirCache.CheckDir(epoch, id, mark); err != nil {
+				return err
+			}
+		}
+		return f.dirCache.CheckNamespace(epoch)
+	}
+	flush := func(last bool) error {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 			return err
 		}
-		if err := f.dirCache.CheckNamespace(epoch); err != nil {
+		ids := dirs
+		if last {
+			ids = listed
+		}
+		if err := check(ids); err != nil {
 			return err
 		}
 		if len(entries) == 0 {
 			return nil
 		}
 		batch := entries
-		entries = nil
+		entries, dirs = nil, nil
 		if err := callback(batch); err != nil {
 			return err
 		}
-		return f.dirCache.CheckNamespace(epoch)
+		return check(ids)
 	}
 	for i := range items {
 		remote, ok := f.recursiveRemote(dir, directoryID, byID, &items[i])
 		if !ok {
 			continue
 		}
+		dirs = append(dirs, parentIDOrRoot(items[i].ParentId))
 		switch items[i].Kind {
 		case "folder":
 			if err := f.dirCache.PutAtEpoch(remote, items[i].Id, epoch); err != nil {
 				return err
 			}
+			dirs = append(dirs, items[i].Id)
+			listed = append(listed, items[i].Id)
 			entries = append(entries, fs.NewDir(remote, items[i].ModTime).
 				SetID(items[i].Id).
 				SetParentID(parentIDOrRoot(items[i].ParentId)).
@@ -787,12 +826,12 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 			}
 		}
 		if len(entries) >= 1000 {
-			if err := flush(); err != nil {
+			if err := flush(false); err != nil {
 				return err
 			}
 		}
 	}
-	return flush()
+	return flush(true)
 }
 
 // recursiveRemote rebuilds the remote path of an item from the recursive

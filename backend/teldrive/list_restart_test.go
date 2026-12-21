@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
@@ -39,18 +40,16 @@ func listRestartFixture(t *testing.T, hook func(f *Fs, r *http.Request, page, ca
 	_, stream, applied := b3StartScopes(t, f, requests)
 	f.dirCache.Put("left", b3Left)
 	f.dirCache.Put("right", b3Right)
+	f.listWait = func(context.Context, time.Duration) bool { return true }
 	return f, stream, applied, &first, &second
 }
 
-func bumpRight(f *Fs) {
-	f.dirCache.InvalidateNamespace(func(dircache.NamespaceView) fs.ChangeScope {
-		return fs.ChangeScope{Parents: []string{"right"}}
-	})
-}
+func bumpLeft(f *Fs) { f.dirCache.BumpDir(b3Left) }
 
-// A file event in another directory landing during page 2 restarts the
-// listing, which then returns every entry exactly once.
-func TestListPRestartsAfterUnrelatedEvent(t *testing.T) {
+// listPAcrossFileEvent sends a file.created in parent while page 2 is in
+// flight; the listing must deliver every entry exactly once.
+func listPAcrossFileEvent(t *testing.T, parent string) (first, second *atomic.Int32) {
+	t.Helper()
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	f, stream, applied, first, second := listRestartFixture(t, func(_ *Fs, r *http.Request, page, call int32) {
@@ -76,18 +75,78 @@ func TestListPRestartsAfterUnrelatedEvent(t *testing.T) {
 		})
 	}()
 	b3Receive(t, entered)
-	stream.send(t, b3Data(11, "file.created", "33333333-3333-4333-8333-000000000011", `"kind":"file","after":`+b3Location(b3Right, "new")))
+	stream.send(t, b3Data(11, "file.created", "33333333-3333-4333-8333-000000000011", `"kind":"file","after":`+b3Location(parent, "new")))
 	assert.False(t, b3Receive(t, applied).All)
 	close(release)
 	require.NoError(t, b3Receive(t, result))
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []string{"left/one", "left/two"}, got)
-	assert.EqualValues(t, 2, first.Load())
-	assert.EqualValues(t, 2, second.Load())
 	id, ok := f.dirCache.Get("left/two")
 	assert.True(t, ok)
 	assert.Equal(t, b3Resource, id)
+	return first, second
+}
+
+func TestListPIgnoresFileEventInOtherDirectory(t *testing.T) {
+	first, second := listPAcrossFileEvent(t, b3Right)
+	assert.EqualValues(t, 1, first.Load())
+	assert.EqualValues(t, 1, second.Load())
+}
+
+func TestListPRestartsOnFileEventInSameDirectory(t *testing.T) {
+	first, second := listPAcrossFileEvent(t, b3Left)
+	assert.EqualValues(t, 2, first.Load())
+	assert.EqualValues(t, 2, second.Load())
+}
+
+// Restarts back off 50, 100, 200 ms through the injected sleeper, and a
+// cancelled sleep ends the listing at once.
+func TestListPRestartBackoff(t *testing.T) {
+	f, _, _, first, second := listRestartFixture(t, func(f *Fs, _ *http.Request, page, call int32) {
+		if page == 2 && call <= 3 {
+			bumpLeft(f)
+		}
+	})
+	var waits []time.Duration
+	f.listWait = func(_ context.Context, d time.Duration) bool {
+		waits = append(waits, d)
+		return true
+	}
+	require.NoError(t, f.ListP(t.Context(), "left", func(fs.DirEntries) error { return nil }))
+	assert.Equal(t, []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}, waits)
+	assert.EqualValues(t, 4, first.Load())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	f.listWait = func(context.Context, time.Duration) bool {
+		cancel()
+		return false
+	}
+	first.Store(0)
+	second.Store(0)
+	err := f.ListP(ctx, "left", func(fs.DirEntries) error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	assert.EqualValues(t, 1, first.Load())
+}
+
+// ListR fences each listed directory by its own counter.
+func TestListRFencesEachListedDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		dir     string
+		wantErr bool
+	}{{b3Right, false}, {b3Child, true}, {b3Left, true}} {
+		f, _, _, _, _ := listRestartFixture(t, func(f *Fs, _ *http.Request, page, call int32) {
+			if page == 2 && call == 1 {
+				f.dirCache.BumpDir(tc.dir)
+			}
+		})
+		err := f.ListR(t.Context(), "left", func(fs.DirEntries) error { return nil })
+		if tc.wantErr {
+			require.ErrorIs(t, err, dircache.ErrNamespaceChanged, tc.dir)
+		} else {
+			require.NoError(t, err, tc.dir)
+		}
+	}
 }
 
 // An event on every attempt exhausts --low-level-retries and returns
@@ -95,7 +154,7 @@ func TestListPRestartsAfterUnrelatedEvent(t *testing.T) {
 func TestListPRestartBoundedUnderChurn(t *testing.T) {
 	f, _, _, first, second := listRestartFixture(t, func(f *Fs, _ *http.Request, page, _ int32) {
 		if page == 2 {
-			bumpRight(f)
+			bumpLeft(f)
 		}
 	})
 	ctx, ci := fs.AddConfig(t.Context())
@@ -118,7 +177,7 @@ func TestListPRestartCancelled(t *testing.T) {
 	f, _, _, first, _ := listRestartFixture(t, func(f *Fs, _ *http.Request, page, call int32) {
 		switch {
 		case page == 2:
-			bumpRight(f)
+			bumpLeft(f)
 		case call == 2:
 			cancel()
 		}

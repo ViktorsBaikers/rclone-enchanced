@@ -576,14 +576,20 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 		if mountRoot == "" || view.InRootLineage(resource) {
 			return fs.ChangeScope{All: true}
 		}
+		// global marks a change that may touch an alias or cannot be classified.
+		global := event.Payload.Kind != "file"
 		scope := fs.ChangeScope{All: event.Payload.Kind != "file" && event.Payload.Kind != "folder"}
+		var dirs []string
 		for i, loc := range locations {
 			if sides[i] == nil && (i == 0 && eventName == "file.created" || i == 1 && eventName == "file.purged") {
 				continue
 			}
 			if !loc.valid {
-				scope.All = true
+				scope.All, global = true, true
 				continue
+			}
+			if !slices.Contains(dirs, loc.parent) {
+				dirs = append(dirs, loc.parent)
 			}
 			// The account root itself cannot be a descendant of a mounted folder.
 			if loc.parent == rootID && mountRoot != rootID {
@@ -599,17 +605,20 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 			}
 			remote := path.Join(parent, loc.name)
 			if id, ok := view.ID(remote); ok && id != resource {
-				scope.All = true
+				scope.All, global = true, true
 			}
 			if !slices.Contains(change.paths, remote) {
 				change.paths = append(change.paths, remote)
 			}
 		}
 		if cached, ok := view.Path(resource); ok && !slices.Contains(change.paths, cached) {
-			scope.All = true
+			scope.All, global = true, true
 		}
 		if change.kind == fs.EntryDirectory {
 			scope.Subtrees = change.paths
+		}
+		if !global {
+			view.BumpDir(dirs...)
 		}
 		return scope
 	})

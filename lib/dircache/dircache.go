@@ -24,7 +24,10 @@ type DirCache struct {
 	epoch       uint64
 	mountRootID string
 	rootLineage map[string]bool
-	pinRoot     bool // immutable after construction
+	pinRoot     bool              // immutable after construction
+	dirEpochs   map[string]uint64 // per-directory content fences, bounded
+	dirSeq      uint64            // last value handed to a directory fence
+	dirFloor    uint64            // fence of every directory absent from dirEpochs
 
 	mu           sync.Mutex // protects the below
 	fs           DirCacher  // Interface to find and make directories
@@ -95,8 +98,105 @@ func (dc *DirCache) CheckNamespace(epoch uint64) error {
 	return nil
 }
 
+// dirEpochLimit bounds dirEpochs; overflow drops every entry.
+const dirEpochLimit = 4096
+
+// DirEpoch snapshots the content fence of one directory before listing it.
+// Fences only grow, so a dropped entry never repeats a captured value.
+func (dc *DirCache) DirEpoch(dirID string) uint64 {
+	if !dc.pinRoot {
+		return 0
+	}
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return dc.dirEpochLocked(dirID)
+}
+
+// DirEpochMark returns a fence no directory has moved past yet: passed to
+// CheckDir it rejects any directory bumped after the mark was taken.
+func (dc *DirCache) DirEpochMark() uint64 {
+	if !dc.pinRoot {
+		return 0
+	}
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return dc.dirSeq
+}
+
+// CheckDir rejects a listing of dirID taken before the last namespace barrier
+// or before the last content change of that directory.
+func (dc *DirCache) CheckDir(globalEpoch uint64, dirID string, dirEpoch uint64) error {
+	if !dc.pinRoot {
+		return nil
+	}
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	if dc.epoch != globalEpoch || dc.dirEpochLocked(dirID) > dirEpoch {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
+// BumpDir moves the content fences of dirIDs without touching aliases.
+func (dc *DirCache) BumpDir(dirIDs ...string) {
+	if !dc.pinRoot {
+		return
+	}
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	dc.bumpDirLocked(dirIDs)
+}
+
+func (dc *DirCache) dirEpochLocked(dirID string) uint64 {
+	if e, ok := dc.dirEpochs[dirID]; ok {
+		return e
+	}
+	return dc.dirFloor
+}
+
+func (dc *DirCache) bumpDirLocked(dirIDs []string) {
+	for _, id := range dirIDs {
+		if _, ok := dc.dirEpochs[id]; !ok && len(dc.dirEpochs) >= dirEpochLimit {
+			dc.dropDirEpochsLocked()
+		}
+		if dc.dirEpochs == nil {
+			dc.dirEpochs = make(map[string]uint64)
+		}
+		dc.dirSeq++
+		dc.dirEpochs[id] = dc.dirSeq
+	}
+}
+
+// dropDirEpochsLocked raises the floor so dropped fences only grow.
+func (dc *DirCache) dropDirEpochsLocked() {
+	dc.dirEpochs = nil
+	dc.dirFloor = dc.dirSeq
+}
+
+func (dc *DirCache) dropDirEpochLocked(id string) {
+	if _, ok := dc.dirEpochs[id]; ok {
+		delete(dc.dirEpochs, id)
+		dc.dirFloor = dc.dirSeq
+	}
+}
+
+func (dc *DirCache) bumpGlobalLocked() {
+	dc.epoch++
+	dc.dropDirEpochsLocked()
+}
+
 // NamespaceView is valid only during an InvalidateNamespace resolver call.
-type NamespaceView struct{ dc *DirCache }
+type NamespaceView struct {
+	dc          *DirCache
+	contentOnly *bool
+}
+
+// BumpDir declares the change content-only: only the fences of dirIDs move.
+// The global epoch and aliases stay, whatever scope the resolver returns.
+func (v NamespaceView) BumpDir(dirIDs ...string) {
+	*v.contentOnly = true
+	v.dc.bumpDirLocked(dirIDs)
+}
 
 // RootID returns the pinned mount root, or empty if not yet resolved.
 func (v NamespaceView) RootID() string { return v.dc.mountRootID }
@@ -125,11 +225,15 @@ func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeSco
 	dc.cacheMu.Lock()
 	defer dc.cacheMu.Unlock()
 	scope := fs.ChangeScope{All: true}
+	contentOnly := false
 	if resolve != nil {
-		scope = resolve(NamespaceView{dc})
+		scope = resolve(NamespaceView{dc, &contentOnly})
+	}
+	if contentOnly {
+		return scope
 	}
 	if scope.All {
-		dc.epoch++
+		dc.bumpGlobalLocked()
 		id := dc.mountRootID
 		if id == "" {
 			id = dc.trueRootID
@@ -137,7 +241,7 @@ func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeSco
 		dc.cache = map[string]string{"": id}
 		dc.invCache = map[string]string{id: ""}
 	} else if len(scope.Parents) != 0 || len(scope.Subtrees) != 0 {
-		dc.epoch++
+		dc.bumpGlobalLocked()
 		for _, subtree := range scope.Subtrees {
 			dc.flushDirLocked(subtree)
 		}
@@ -262,7 +366,7 @@ func (dc *DirCache) FlushDir(dir string) {
 	}
 	dc.cacheMu.Lock()
 	if dc.pinRoot {
-		dc.epoch++
+		dc.bumpGlobalLocked()
 	}
 	dc.flushDirLocked(dir)
 	dc.cacheMu.Unlock()
@@ -275,6 +379,7 @@ func (dc *DirCache) flushDirLocked(dir string) {
 	if ok {
 		delete(dc.cache, dir)
 		delete(dc.invCache, ID)
+		dc.dropDirEpochLocked(ID)
 	}
 
 	// And any sub directories
@@ -283,6 +388,7 @@ func (dc *DirCache) flushDirLocked(dir string) {
 		if strings.HasPrefix(key, dir) {
 			delete(dc.cache, key)
 			delete(dc.invCache, ID)
+			dc.dropDirEpochLocked(ID)
 		}
 	}
 }
