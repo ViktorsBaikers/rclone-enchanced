@@ -968,7 +968,7 @@ func (x *b2CacheOracle) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	allowSuccess := x.allowSuccess || x.mode == "completed_result_control" ||
 		(x.mode == "new_content_control" && x.restored && x.creates > 1) ||
-		(x.restored && (x.mode == "transient_selected_recovery" || x.mode == "lost_create_recovery" || x.mode == "result_replaced_restart"))
+		(x.restored && (x.mode == "legacy_dirty_unguarded_adopted" || x.mode == "transient_selected_recovery" || x.mode == "lost_create_recovery" || x.mode == "result_replaced_restart"))
 	refuse := func() {
 		if !x.restored && (x.mode == "transient_selected_recovery" || x.mode == "lost_create_recovery" || x.mode == "result_replaced_restart") {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -1154,7 +1154,10 @@ func b2OwnedCache(t *testing.T, root, endpoint string) (context.Context, *Cache)
 	require.NoError(t, err)
 	opt := vfscommon.Opt
 	opt.WriteBack, opt.CachePollInterval, opt.HandleCaching = fs.Duration(24*time.Hour), 0, 0
-	c, err := New(ctx, f, &opt, func(string, int64, bool) error { return nil })
+	c, err := New(ctx, f, &opt, func(remote string, size int64, isDir bool) error {
+		fmt.Printf("B2_VFS_VIRTUAL %s %d\n", remote, size)
+		return nil
+	})
 	require.NoError(t, err)
 	return ctx, c
 }
@@ -1224,7 +1227,7 @@ func b2CacheChild(t *testing.T) {
 		_, err := item.WriteAt([]byte("data"), 0)
 		require.NoError(t, err)
 		require.NoError(t, item.Close(nil))
-		if mode == "legacy_dirty_fail_closed" {
+		if mode == "legacy_dirty_unguarded_adopted" {
 			item.mu.Lock()
 			item.info.UploadGeneration, item.info.UploadAdmission = "", nil
 			require.NoError(t, item._save())
@@ -1348,12 +1351,12 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 		b2CacheChild(t)
 		return
 	}
-	for _, mode := range []string{"lost_create_ack_restart", "truncated_terminal_restart", "legacy_dirty_fail_closed",
+	for _, mode := range []string{"lost_create_ack_restart", "truncated_terminal_restart", "legacy_dirty_unguarded_adopted",
 		"metadata_save_failure", "stale_generation", "explicit_retry_reset", "new_content_control", "completed_result_control", "legacy_unknown_restart",
 		"discovery_equal_restored_restart", "discovery_unavailable_proof", "discovery_partial_cache", "transient_selected_recovery", "lost_create_recovery", "result_replaced_restart",
 		"existing_remote_write", "existing_remote_sparse_write", "existing_remote_truncate"} {
 		t.Run(mode, func(t *testing.T) {
-			if mode == "legacy_dirty_fail_closed" {
+			if mode == "legacy_dirty_unguarded_adopted" {
 				t.Run("opaque_invalid_retains_dirty", b2CacheOpaqueAdmission)
 			}
 			if mode == "explicit_retry_reset" {
@@ -1390,7 +1393,7 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 			}
 			server := httptest.NewServer(http.HandlerFunc(x.serve))
 			defer server.Close()
-			runChild := func(stage string) {
+			runChild := func(stage string) string {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestB2VFSAdmissionRestart$", "-test.timeout=12s")
@@ -1400,6 +1403,7 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 				out, err := cmd.CombinedOutput()
 				require.NoError(t, err, "%s", out)
 				require.Contains(t, string(out), "B2_VFS_CHILD_COMMITTED")
+				return string(out)
 			}
 			runChild("first")
 			readState := func() (Info, fs.UploadAdmissionState) {
@@ -1466,15 +1470,15 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 			if mode == "completed_result_control" {
 				stage = "completed"
 			}
-			if mode == "transient_selected_recovery" || mode == "lost_create_recovery" {
+			if mode == "transient_selected_recovery" || mode == "lost_create_recovery" || mode == "legacy_dirty_unguarded_adopted" {
 				stage = "recovered"
 			}
-			runChild(stage)
+			out := runChild(stage)
 			afterInfo, after := readState()
 			x.mu.Lock()
 			defer x.mu.Unlock()
 			require.Zero(t, x.folders)
-			if mode == "new_content_control" || mode == "completed_result_control" || mode == "transient_selected_recovery" || mode == "lost_create_recovery" || mode == "result_replaced_restart" {
+			if mode == "new_content_control" || mode == "completed_result_control" || mode == "transient_selected_recovery" || mode == "lost_create_recovery" || mode == "result_replaced_restart" || mode == "legacy_dirty_unguarded_adopted" {
 				require.Equal(t, 1, x.publications)
 				want := "data"
 				if mode == "new_content_control" {
@@ -1484,7 +1488,15 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 			} else {
 				require.Zero(t, x.publications)
 			}
-			if mode == "new_content_control" {
+			if mode == "legacy_dirty_unguarded_adopted" {
+				// Legacy metadata from an unguarded build is adopted: a fresh
+				// generation uploads the cached bytes and the file stays listed.
+				require.Empty(t, original.Generation)
+				require.NotEmpty(t, after.Generation)
+				require.Equal(t, created+1, x.creates)
+				require.Equal(t, []byte("data"), x.stored)
+				require.Contains(t, out, "B2_VFS_VIRTUAL file.txt 4")
+			} else if mode == "new_content_control" {
 				require.NotEqual(t, original.Generation, after.Generation)
 				require.NotEqual(t, original.RequestKey, after.RequestKey)
 				require.Equal(t, created+1, x.creates)
@@ -1505,7 +1517,7 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 					require.NotEmpty(t, after.UploadID)
 				}
 			}
-			require.Equal(t, mode != "completed_result_control" && mode != "new_content_control" && mode != "transient_selected_recovery" && mode != "lost_create_recovery", afterInfo.Dirty)
+			require.Equal(t, mode != "completed_result_control" && mode != "new_content_control" && mode != "transient_selected_recovery" && mode != "lost_create_recovery" && mode != "legacy_dirty_unguarded_adopted", afterInfo.Dirty)
 		})
 	}
 }

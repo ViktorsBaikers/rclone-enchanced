@@ -189,7 +189,13 @@ func newItem(c *Cache, name string) (item *Item) {
 	if statErr == nil {
 		item.info.Size = fi.Size()
 	}
-	if guard, ok := c.fremote.(fs.GuardedWriteFs); ok && guard.GuardedWriteEnabled() {
+	guard, ok := c.fremote.(fs.GuardedWriteFs)
+	guarded := ok && guard.GuardedWriteEnabled()
+	// Unguarded legacy dirty metadata (no upload generation) uploads as upstream would.
+	if !guarded && item.admissionErr == nil && item.info.Dirty && item.info.UploadGeneration == "" && len(item.info.UploadAdmission) == 0 {
+		item._newUploadGeneration()
+	}
+	if guarded {
 		item.guardActive = true
 		item._loadGuard()
 	}
