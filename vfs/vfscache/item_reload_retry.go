@@ -19,6 +19,7 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 	}
 	item.mu.Lock()
 	present := item._present()
+	item.lookupPending = !present
 	item.mu.Unlock()
 	if present && !fs.IsUploadAdmissionError(lookupErr) {
 		fs.Errorf(item.name, "vfs cache: destination lookup failed, uploading cached file: %v", lookupErr)

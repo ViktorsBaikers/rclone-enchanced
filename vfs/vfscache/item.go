@@ -76,6 +76,7 @@ type Item struct {
 	admissionErr      error                    // retain uncertain metadata instead of deleting data
 	admissionUnsaved  bool                     // retry only failed journal saves before admission
 	admissionFrozen   bool                     // a further write must not reuse admitted content
+	lookupPending     bool                     // the destination lookup failed and is being retried
 	writeWasDirty     bool
 	storeCancel       context.CancelFunc
 	storeDone         chan struct{}
@@ -727,6 +728,11 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	if item.storeCancel != nil {
 		return errors.New("vfs cache: writeback already active")
 	}
+	// An item that is not fully present locally is never sent while its
+	// missing ranges must come from a remote object whose lookup failed.
+	if item.lookupPending && item.info.Fingerprint != "" && !item._present() {
+		return errors.New("vfs cache: dirty file not fully cached, waiting for destination lookup")
+	}
 	if item.guardActive {
 		if item.mutationUncertain || item.guardHeld != "" {
 			return item._holdLocked(item.guardHeld)
@@ -1099,6 +1105,9 @@ func (item *Item) reload(ctx context.Context) error {
 			}
 			lookupErr = nil
 		}
+		item.mu.Lock()
+		item.lookupPending = false
+		item.mu.Unlock()
 	}
 	// Full local recovery queues a transfer; only its session/body proof may acknowledge success.
 	// open the file with the object (or nil)

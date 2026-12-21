@@ -3,6 +3,7 @@ package vfscache
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +24,14 @@ type lookupOutageFs struct {
 	mu    sync.Mutex
 	down  bool
 	fails int
+	puts  int
+}
+
+func (f *lookupOutageFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	f.mu.Lock()
+	f.puts++
+	f.mu.Unlock()
+	return f.Fs.Put(ctx, in, src, options...)
 }
 
 func (f *lookupOutageFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
@@ -110,4 +119,52 @@ func TestItemReloadLookupErrorPartialRetries(t *testing.T) {
 	f.restore()
 	require.Eventually(t, func() bool { return !item.IsDirty() }, 20*time.Second, 5*time.Millisecond)
 	checkObject(t, r, "part.txt", "ABCDE56789")
+}
+
+// An open and close during the lookup outage queues the main write-back
+// entry without a remote object. That store must not send the sparse file
+// or mark the item clean; it completes once the lookup recovers.
+func TestItemReloadLookupErrorPartialOpenCloseNotSentSparse(t *testing.T) {
+	r, c, f := newOutageCache(t)
+	ctx := context.Background()
+	r.WriteObject(ctx, "part.txt", "0123456789", time.Now())
+	obj, err := r.Fremote.NewObject(ctx, "part.txt")
+	require.NoError(t, err)
+	fingerprint := fs.Fingerprint(ctx, obj, vfscommon.Opt.FastFingerprint)
+	writeDirtyEntry(t, c, "part.txt", "ABCDE", 10, 5, fingerprint)
+	require.NoError(t, c.reload(ctx))
+	item, found := c.get("part.txt")
+	require.True(t, found)
+
+	require.NoError(t, item.Open(nil))
+	require.NoError(t, item.Close(nil))
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.fails >= 3 || f.puts > 0
+	}, 20*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	f.mu.Lock()
+	puts := f.puts
+	f.mu.Unlock()
+	assert.Zero(t, puts)
+	assert.True(t, item.IsDirty())
+	assert.Equal(t, []avInfo{{Remote: "part.txt", Size: 10}}, avInfos)
+	checkObject(t, r, "part.txt", "0123456789")
+
+	f.restore()
+	require.Eventually(t, func() bool { return !item.IsDirty() }, 20*time.Second, 5*time.Millisecond)
+	checkObject(t, r, "part.txt", "ABCDE56789")
+}
+
+// A new file (no remote fingerprint) with an application-written hole is
+// uploaded as is, as upstream does: the hole is legitimately zeros.
+func TestItemNewSparseFileUploads(t *testing.T) {
+	r, c, _ := newOutageCache(t)
+	writeDirtyEntry(t, c, "new.txt", "ABCDE", 10, 5, "")
+	item, _ := c.get("new.txt")
+	require.NoError(t, item.Open(nil))
+	require.NoError(t, item.Close(nil))
+	require.Eventually(t, func() bool { return !item.IsDirty() }, 20*time.Second, 5*time.Millisecond)
+	checkObject(t, r, "new.txt", "ABCDE\x00\x00\x00\x00\x00")
 }
