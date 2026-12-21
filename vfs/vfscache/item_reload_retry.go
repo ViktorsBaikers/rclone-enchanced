@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -16,8 +17,10 @@ import (
 type reloadRetryKey struct{}
 
 // unreadableMetaSuffix names a data file kept aside because its metadata
-// could not be read; the cache reload walk skips such files.
+// could not be read; the cache reload walk skips names keptUnreadableName matches.
 const unreadableMetaSuffix = ".#vfs-unreadable-meta-"
+
+var keptUnreadableName = regexp.MustCompile(regexp.QuoteMeta(unreadableMetaSuffix) + `[0-9]+$`)
 
 // lookupFailed handles a dirty item whose destination lookup failed at
 // reload. A fully cached item proceeds to upload as upstream does. Otherwise
@@ -68,50 +71,42 @@ func (item *Item) _unreadableMeta(loadErr error) {
 }
 
 // recoverUnreadableMeta resolves an unguarded item whose metadata could not
-// be read, so the file never stays unreadable. If a remote object exists the
-// local data is kept aside, as it may hold unsent changes, and the item is
-// dropped so the remote is served. Otherwise the local data is the only
-// copy: it is rebuilt as dirty and fully present and reload continues
-// (done=false) to list and upload it. A failed lookup decides nothing and
-// is retried; data of unknown completeness never replaces a remote object.
-func (item *Item) recoverUnreadableMeta(ctx context.Context) (done bool, err error) {
+// be read, so the file never stays unreadable. Which ranges are present is
+// unknowable, so the data is never sent: it is kept aside, as it may hold
+// unsent changes, and the item is dropped so a remote object, if any, is
+// served. A failed lookup decides nothing and is retried.
+func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 	_, lookupErr := item.c.fremote.NewObject(ctx, item.name)
 	if lookupErr != nil && (fs.IsUploadAdmissionError(lookupErr) || !errors.Is(lookupErr, fs.ErrorObjectNotFound)) {
-		_, err = item.lookupFailed(ctx, lookupErr)
-		return true, err
+		_, err := item.lookupFailed(ctx, lookupErr)
+		return err
 	}
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	osPath := item.c.toOSPath(item.name)
-	fi, statErr := os.Stat(osPath)
+	_, statErr := os.Stat(osPath)
 	if statErr != nil && !os.IsNotExist(statErr) {
-		return true, fmt.Errorf("reload: unreadable metadata: %w", statErr)
+		return fmt.Errorf("reload: unreadable metadata: %w", statErr)
 	}
-	if lookupErr == nil && statErr == nil {
+	if statErr == nil {
 		kept := osPath + unreadableMetaSuffix + strconv.FormatInt(time.Now().UnixNano(), 10)
 		if _, err := os.Lstat(kept); !os.IsNotExist(err) {
-			return true, fmt.Errorf("reload: cannot keep unreadable cache data aside: %q exists", filepath.Base(kept))
+			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %q exists", filepath.Base(kept))
 		}
 		if err := os.Rename(osPath, kept); err != nil {
-			return true, fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
+			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
 		}
-		fs.Errorf(item.name, "vfs cache: unreadable metadata, serving the remote object; kept the cached data, which may hold unsent changes, as %q", filepath.Base(kept))
+		if lookupErr == nil {
+			fs.Errorf(item.name, "vfs cache: unreadable metadata, serving the remote object; kept the cached data, which may hold unsent changes, as %q", filepath.Base(kept))
+		} else {
+			fs.Errorf(item.name, "vfs cache: unreadable metadata and no remote copy; kept the cached data, which may hold unsent changes, as %q", filepath.Base(kept))
+		}
 	}
 	item.metaUnreadable = false
 	item.admissionErr = nil
-	if lookupErr == nil || statErr != nil {
-		item.info.clean()
-		item._removeMeta("metadata is unreadable")
-		return true, nil
-	}
-	item.info = Info{ModTime: fi.ModTime(), ATime: time.Now(), Size: fi.Size(), Dirty: true}
-	item.info.Rs.Insert(ranges.Range{Pos: 0, Size: fi.Size()})
-	item._newUploadGeneration()
-	if err := item._save(); err != nil {
-		return true, err
-	}
-	fs.Errorf(item.name, "vfs cache: unreadable metadata and no remote object, uploading the cached data")
-	return false, nil
+	item.info.clean()
+	item._removeMeta("metadata is unreadable")
+	return nil
 }
 
 // _completeFromRemote enforces, with guarded upload off: an item that came

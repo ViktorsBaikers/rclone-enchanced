@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -63,18 +64,27 @@ func TestItemUnreadableMetaRemoteExists(t *testing.T) {
 	assert.Len(t, keptUnreadable(t, c, "rem.txt"), 1)
 }
 
-// Unreadable metadata without a remote object: the local data is the only
-// copy, so it is listed and uploaded complete.
-func TestItemUnreadableMetaNoRemoteUploads(t *testing.T) {
-	r, c, f := newOutageCache(t)
+// Unreadable metadata without a remote object: presence is unknowable, so
+// the sparse data file is preserved aside byte-identical and nothing is sent.
+func TestItemUnreadableMetaNoRemotePreserved(t *testing.T) {
+	_, c, f := newOutageCache(t)
 	f.restore()
-	writeUnreadableEntry(t, c, "only.txt", "only local")
+	writeUnreadableEntry(t, c, "only.txt", "ABCDE")
+	require.NoError(t, os.Truncate(c.toOSPath("only.txt"), 10))
 	require.NoError(t, c.reload(context.Background()))
-	assert.Equal(t, []avInfo{{Remote: "only.txt", Size: 10}}, avInfos)
+	assert.Empty(t, avInfos)
 	item, _ := c.get("only.txt")
-	require.Eventually(t, func() bool { return !item.IsDirty() }, 20*time.Second, 5*time.Millisecond)
-	checkObject(t, r, "only.txt", "only local")
-	assert.Empty(t, keptUnreadable(t, c, "only.txt"))
+	assert.False(t, item.IsDirty())
+	assert.False(t, c.Exists("only.txt"))
+	_, err := os.Stat(c.toOSPathMeta("only.txt"))
+	assert.True(t, os.IsNotExist(err))
+	kept := keptUnreadable(t, c, "only.txt")
+	require.Len(t, kept, 1)
+	got, err := os.ReadFile(kept[0])
+	require.NoError(t, err)
+	assert.Equal(t, "ABCDE\x00\x00\x00\x00\x00", string(got))
+	time.Sleep(50 * time.Millisecond)
+	assert.Zero(t, f.puts)
 }
 
 // Unreadable metadata whose lookup fails: nothing is decided or sent, the
@@ -99,5 +109,14 @@ func TestItemUnreadableMetaLookupErrorRetained(t *testing.T) {
 
 	f.restore()
 	require.Eventually(t, func() bool { return !item.IsDirty() }, 20*time.Second, 5*time.Millisecond)
-	checkObject(t, r, "wait.txt", "local bytes")
+	kept := keptUnreadable(t, c, "wait.txt")
+	require.Len(t, kept, 1)
+	got, err = os.ReadFile(kept[0])
+	require.NoError(t, err)
+	assert.Equal(t, "local bytes", string(got))
+	f.mu.Lock()
+	assert.Zero(t, f.puts)
+	f.mu.Unlock()
+	_, err = r.Fremote.NewObject(context.Background(), "wait.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }

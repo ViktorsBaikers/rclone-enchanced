@@ -1079,9 +1079,7 @@ func (item *Item) reload(ctx context.Context) error {
 	unreadable := item.metaUnreadable
 	item.mu.Unlock()
 	if unreadable {
-		if done, err := item.recoverUnreadableMeta(ctx); done {
-			return err
-		}
+		return item.recoverUnreadableMeta(ctx)
 	}
 	store := item.admissionStore()
 	ctx = fs.WithUploadAdmissionStore(ctx, store)

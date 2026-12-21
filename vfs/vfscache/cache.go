@@ -713,7 +713,7 @@ func (c *Cache) walk(dir string, fn func(osPath string, fi os.FileInfo, name str
 func (c *Cache) reload(ctx context.Context) error {
 	for _, dir := range []string{c.root, c.metaRoot} {
 		err := c.walk(dir, func(osPath string, fi os.FileInfo, name string) error {
-			if fi.IsDir() || (dir == c.root && strings.Contains(fi.Name(), unreadableMetaSuffix)) {
+			if fi.IsDir() || (dir == c.root && keptUnreadableName.MatchString(fi.Name())) {
 				return nil
 			}
 			// A temp-named metadata file without a data file is an interrupted save of an older fork build.

@@ -1626,19 +1626,26 @@ func b2CacheOpaqueAdmission(t *testing.T) {
 			_, recovered := b2OwnedCache(t, root, server.URL)
 			loaded, _ := recovered.get("file.txt")
 			storeErr := loaded.store(ctx, nil)
-			got, err := os.ReadFile(recovered.toOSPath("file.txt"))
+			dataPath := recovered.toOSPath("file.txt")
+			if unreadable {
+				kept, err := filepath.Glob(dataPath + unreadableMetaSuffix + "*")
+				require.NoError(t, err)
+				require.Len(t, kept, 1)
+				dataPath = kept[0]
+			} else {
+				_, err := os.Stat(meta)
+				require.NoError(t, err)
+			}
+			got, err := os.ReadFile(dataPath)
 			require.NoError(t, err)
 			require.Equal(t, sha256.Sum256([]byte("data")), sha256.Sum256(got))
-			raw, err := os.ReadFile(meta)
-			require.NoError(t, err)
 			x.mu.Lock()
 			defer x.mu.Unlock()
 			require.Zero(t, x.folders)
 			if unreadable {
-				// Unreadable metadata with no remote object is rebuilt as
-				// dirty and fully present, and is uploaded as the only copy.
-				require.True(t, json.Valid(raw))
-				require.Equal(t, 1, x.creates)
+				// Unreadable metadata: presence is unknowable, so the data is
+				// kept aside unchanged and nothing is sent.
+				require.Zero(t, x.creates)
 				return
 			}
 			// A readable but opaque admission is evidence: it stays held.
