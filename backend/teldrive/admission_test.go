@@ -421,7 +421,7 @@ func TestB2SelectedUploadProof(t *testing.T) {
 // The SSE event for the client's own just-completed upload can land while the
 // post-upload lookup is in flight. The acknowledged upload must be adopted.
 func TestB2OwnCompletionNamespaceChange(t *testing.T) {
-	for _, mode := range []string{"own_event_during_lookup", "foreign_replacement"} {
+	for _, mode := range []string{"own_event_during_lookup", "event_churn_every_lookup", "foreign_replacement"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := b2CommandContext(t)
 			x := newB2AdmissionFixture(t, ctx)
@@ -430,7 +430,7 @@ func TestB2OwnCompletionNamespaceChange(t *testing.T) {
 			require.NoError(t, f.dirCache.FindRoot(ctx, false))
 			bumps := 0
 			x.onFileList = func() {
-				if bumps > 0 {
+				if bumps > 0 && mode != "event_churn_every_lookup" {
 					return
 				}
 				bumps++
@@ -451,7 +451,7 @@ func TestB2OwnCompletionNamespaceChange(t *testing.T) {
 				require.Equal(t, "winner", obj.(*Object).id)
 				require.Equal(t, int64(4), obj.Size())
 			}
-			assert.Equal(t, 1, bumps)
+			assert.GreaterOrEqual(t, bumps, 1)
 			assert.Equal(t, 1, x.creates, "no second create")
 			assert.Equal(t, 1, x.completes, "no second completion")
 		})

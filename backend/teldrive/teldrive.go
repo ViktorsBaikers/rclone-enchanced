@@ -66,7 +66,7 @@ const (
 	minChunkSize = 64 * fs.Mebi
 
 	// postUploadLookupAttempts bounds re-reads of an acknowledged upload whose
-	// lookup crossed a namespace barrier, such as the upload's own SSE event.
+	// parent alias kept changing during the post-upload lookup.
 	postUploadLookupAttempts = 3
 
 	// maxPageSize is the server's upper bound for a file listing page.
@@ -1011,15 +1011,9 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	if !ok || original.id == "" {
 		return uploaded, errAdmissionUnresolved
 	}
-	// The server has acknowledged the upload, so its own ordered event may
-	// cross this lookup. A barrier only makes the answer stale: look again at
-	// a fresh epoch, and let the identity check below reject a foreign change.
-	var resolved fs.Object
-	for attempt := 0; ; attempt++ {
-		resolved, err = f.NewObject(ctx, src.Remote())
-		if !errors.Is(err, dircache.ErrNamespaceChanged) || attempt == postUploadLookupAttempts-1 {
-			break
-		}
+	resolved, err := f.NewObject(ctx, src.Remote())
+	if errors.Is(err, dircache.ErrNamespaceChanged) {
+		resolved, err = f.lookupAcknowledgedUpload(ctx, src.Remote())
 	}
 	if err != nil {
 		return uploaded, err
@@ -1034,6 +1028,39 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	current.generation = original.generation
 	current.guardedEpoch = original.guardedEpoch
 	return resolved, nil
+}
+
+// lookupAcknowledgedUpload re-reads an upload the server has acknowledged
+// after its lookup crossed a namespace barrier. Ordered events for any file,
+// including this upload's own, move the epoch without changing a directory
+// alias, so the answer is trusted when the parent alias is unchanged across
+// the read. The caller's identity check rejects a foreign replacement.
+func (f *Fs) lookupAcknowledgedUpload(ctx context.Context, remote string) (fs.Object, error) {
+	directory, _ := dircache.SplitPath(remote)
+	for range postUploadLookupAttempts {
+		leaf, directoryID, err := f.dirCache.FindPath(ctx, remote, false)
+		if err != nil {
+			if err == fs.ErrorDirNotFound {
+				return nil, fs.ErrorObjectNotFound
+			}
+			return nil, err
+		}
+		res, err := f.findObject(ctx, directoryID, leaf)
+		if err != nil {
+			return nil, err
+		}
+		if id, ok := f.dirCache.Get(directory); !ok || id != directoryID {
+			continue
+		}
+		if len(res) == 0 {
+			return nil, fs.ErrorObjectNotFound
+		}
+		if res[0].Kind == "folder" {
+			return nil, fs.ErrorIsDir
+		}
+		return f.newObjectWithInfo(ctx, remote, &res[0])
+	}
+	return nil, dircache.ErrNamespaceChanged
 }
 
 // GuardedWriteResult returns the exact guarded publication of this object.
