@@ -315,6 +315,7 @@ type b3ReconcileFixture struct {
 	failLists    bool
 	statusHook   func()
 	completeHook func(*b3Upload)
+	failGets     int // answer this many by-id metadata reads with 503
 	creates      int
 	parts        int
 	completes    int
@@ -434,7 +435,16 @@ func (f *b3ReconcileFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/files/"):
 		f.mu.Lock()
 		entry, ok := f.entries[strings.TrimPrefix(r.URL.Path, "/api/v1/files/")]
+		fail := f.failGets > 0
+		if fail {
+			f.failGets--
+		}
 		f.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":"fixture_unavailable","message":"metadata unavailable"}}`)
+			return
+		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -1175,4 +1185,48 @@ func legacyContentPath(p string) string {
 		return before + "/content"
 	}
 	return p
+}
+
+// A by-id parent read that fails transiently on every reconciling fence check
+// never drops the restarted generation: it ends held, listed and readable.
+func TestB3GuardedRestartTransientFenceHolds(t *testing.T) {
+	const payload = "pending bytes behind a failing fence lookup"
+	m := b3NewRestartMount(t)
+	fixture := newB3ReconcileFixture()
+	fixture.addFolder("folder-1", "folder", "")
+	fixture.failComplete = true
+	v := m.start(t, fixture)
+	t.Cleanup(v.Shutdown)
+
+	const name = "folder/pending.txt"
+	b3WritePending(t, v, name, payload)
+	forceWriteback(t, v, name)
+	require.Eventually(t, func() bool {
+		_, _, completes, _, _ := fixture.counts()
+		return completes > 0
+	}, 5*time.Second, time.Millisecond)
+	session := fixture.uploadID(t)
+	b3WaitAttempt(t, m, session)
+	v.Shutdown()
+
+	m.remote.(fs.DirCacheFlusher).DirCacheFlush()
+	fixture.mu.Lock()
+	fixture.uploads[session].segments = []string{"folder"}
+	fixture.mu.Unlock()
+	fixture.reveal()
+	// The first status moves the fence; from then on every by-id parent read
+	// fails transiently, starting with the fence's own re-verification.
+	fixture.statusHook = func() {
+		m.remote.(fs.DirCacheFlusher).DirCacheFlush()
+		fixture.mu.Lock()
+		fixture.failGets = 1 << 20
+		fixture.mu.Unlock()
+	}
+
+	v = m.restartClient(t)
+	t.Cleanup(v.Shutdown)
+
+	require.Contains(t, v.cache.HeldItem(name), "reconcile did not settle")
+	require.NotNil(t, v.cache.DirtyItem(name))
+	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
 }

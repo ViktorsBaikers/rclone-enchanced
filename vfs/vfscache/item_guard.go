@@ -415,13 +415,17 @@ func (item *Item) _fenceGuardLocked(ctx context.Context, intent fs.GuardedWriteI
 			continue
 		}
 		if alias != name {
-			return item._holdLocked("vfs cache: " + guardedParentMoved)
+			// Only a definitive parent answer holds; a transient one is retried.
+			if err != nil && !guardedDefinitive(err) {
+				return err
+			}
+			return item._holdLocked(guardedMismatchReason(err, "vfs cache: guarded parent resolves elsewhere"))
 		}
 		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
 			return err
 		}
 		if current, ok := obj.(fs.IDer); err != nil || !ok || current.ID() != resultID {
-			return item._holdLocked("vfs cache: " + guardedNameReplaced)
+			return item._holdLocked("vfs cache: guarded name does not hold the result")
 		}
 		*epoch = mark
 		return nil
@@ -429,11 +433,12 @@ func (item *Item) _fenceGuardLocked(ctx context.Context, intent fs.GuardedWriteI
 	return errGuardNamespaceMoved
 }
 
-// Mismatch names shared with the backend's GuardedHoldReason.
-const (
-	guardedParentMoved  = "guarded parent moved or is gone"
-	guardedNameReplaced = "guarded name no longer holds the result"
-)
+// guardedDefinitive reports whether a destination lookup failed with a
+// definitive answer, which holds, rather than a transient one, which retries.
+func guardedDefinitive(err error) bool {
+	return errors.Is(err, fs.ErrGuardedConflict) || errors.Is(err, fs.ErrorObjectNotFound) ||
+		errors.Is(err, fs.ErrorDirNotFound)
+}
 
 // guardedMismatchReason returns the hold reason a backend names for a
 // mismatch, or fallback.
@@ -455,16 +460,41 @@ func guardedMismatchReason(err error, fallback string) string {
 // under the new epoch is safe; a namespace that never settles still holds.
 func (item *Item) reconcileGuard(ctx context.Context) (bool, error) {
 	const attempts = 5
-	for attempt := 0; ; attempt++ {
+	var cause error
+	for range attempts {
 		adopted, err := item.reconcileGuardAttempt(ctx)
-		if !errors.Is(err, errGuardNamespaceMoved) {
+		if err == nil || errors.Is(err, writeback.ErrHeld) {
 			return adopted, err
 		}
-		if attempt+1 >= attempts {
-			item.mu.Lock()
-			defer item.mu.Unlock()
-			return false, item._holdLocked("vfs cache: namespace changed during reconciliation")
-		}
+		// Nothing queues a restarted guarded item, so any other outcome is
+		// retried here and ends in a visible hold, never a silent drop.
+		cause = err
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return false, item._holdLocked(reconcileUnsettledReason(cause))
+}
+
+// reconcileUnsettledReason classifies why reconciliation did not settle
+// without carrying the cause's text into the durable reason.
+func reconcileUnsettledReason(cause error) string {
+	class := "transient error"
+	switch {
+	case cause == nil:
+		class = "no outcome"
+	case errors.Is(cause, errGuardNamespaceMoved):
+		class = "namespace moved"
+	case errors.Is(cause, context.Canceled), errors.Is(cause, context.DeadlineExceeded):
+		class = "canceled"
+	}
+	return "vfs cache: reconcile did not settle: " + class
+}
+
+// _holdUnresolvedLocked holds a dirty guarded generation that reconciliation
+// left neither held nor adopted. Call with item.mu held.
+func (item *Item) _holdUnresolvedLocked(cause error) {
+	if item.guardActive && item.info.Dirty && item.guardHeld == "" {
+		_ = item._holdLocked(reconcileUnsettledReason(cause))
 	}
 }
 
@@ -513,9 +543,12 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 	}
 	alias, err := resolver.ResolveGuardedAlias(ctx, journal.Intent)
 	if err != nil {
+		if !guardedDefinitive(err) {
+			return false, err
+		}
 		item.mu.Lock()
 		defer item.mu.Unlock()
-		return false, item._holdLocked("vfs cache: guarded destination is not current")
+		return false, item._holdLocked(guardedMismatchReason(err, "vfs cache: guarded destination is not current"))
 	}
 
 	var receipt fs.GuardedCommit

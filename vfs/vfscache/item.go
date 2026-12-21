@@ -846,14 +846,18 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		}
 		item.mu.Unlock()
 		alias, aliasErr := resolver.ResolveGuardedAlias(ctx, intent)
-		if aliasErr != nil {
-			alias = ""
-		} else {
-			aliasErr = item.c.AdoptAlias(item, alias)
+		if aliasErr == nil {
+			if aliasErr = item.c.AdoptAlias(item, alias); aliasErr != nil {
+				aliasErr = errors.Join(aliasErr, fs.ErrGuardedConflict)
+			}
 		}
 		item.mu.Lock()
 		if aliasErr != nil {
-			return item._holdLocked("vfs cache: guarded result could not be placed")
+			// Only a definitive answer holds; a transient lookup is retried.
+			if !guardedDefinitive(aliasErr) {
+				return aliasErr
+			}
+			return item._holdLocked(guardedMismatchReason(aliasErr, "vfs cache: guarded result could not be placed"))
 		}
 		if err := item._fenceGuardLocked(ctx, intent, resultID, &epoch); err != nil {
 			return err

@@ -231,6 +231,9 @@ func (f *Fs) ResolveGuardedParent(ctx context.Context, intent fs.GuardedWriteInt
 	}
 	destination := api.GuardedUploadDestination{MountRoot: intent.MountRoot, ParentID: intent.ParentID}
 	if err := f.verifyGuardedParent(ctx, destination); err != nil {
+		if errors.Is(err, errUploadDestinationChanged) {
+			err = errors.Join(errGuardedParentMoved, fs.ErrGuardedConflict, err)
+		}
 		return parent, err
 	}
 	if intent.ParentID == nil {

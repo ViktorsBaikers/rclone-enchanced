@@ -451,6 +451,9 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 			fs.Infof(item.name, "vfs cache: guarded generation stays held: %v", err)
 		}
 		item.mu.Lock()
+		if !adopted {
+			item._holdUnresolvedLocked(err)
+		}
 		name, size, held := item.name, item.info.Size, item.guardHeld
 		item.mu.Unlock()
 		if adopted {
