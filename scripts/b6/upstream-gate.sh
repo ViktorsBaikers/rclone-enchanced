@@ -33,7 +33,7 @@ DEFAULT_REPO=$(cd "$SCRIPT_DIR/../.." && pwd)
 REPO=${UPSTREAM_GATE_REPO:-$DEFAULT_REPO}
 TELDRIVE_REPO=${TELDRIVE_REPO:-$(cd "$REPO/../teldrive-enchanced" 2>/dev/null && pwd || true)}
 
-BASE=v1.76.0
+BASE=v1.76.1
 MODE=classify
 TMP_ROOT=
 RECEIPT=
@@ -57,7 +57,7 @@ usage() {
     "  --classify-only  check commit path groups (default)" \
     "  --full           classify and run the contract gate" \
     "  --self-test      prove the classifier on synthetic histories" \
-    "  --base <ref>     upstream base commit or tag (default: v1.76.0)" \
+    "  --base <ref>     upstream base commit or tag (default: v1.76.1)" \
     "  --windows-evidence PATH" \
     "                   sanitized Windows CI proof; --full fails closed without it" \
     "                   flat JSON: {\"conclusion\":\"success\",\"run_id\":\"...\",\"head_sha\":\"...\"}" \
