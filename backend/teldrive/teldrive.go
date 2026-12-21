@@ -65,6 +65,10 @@ const (
 	// Telegram message capacity.
 	minChunkSize = 64 * fs.Mebi
 
+	// postUploadLookupAttempts bounds re-reads of an acknowledged upload whose
+	// lookup crossed a namespace barrier, such as the upload's own SSE event.
+	postUploadLookupAttempts = 3
+
 	// maxPageSize is the server's upper bound for a file listing page.
 	maxPageSize = 2000
 
@@ -1007,7 +1011,16 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	if !ok || original.id == "" {
 		return uploaded, errAdmissionUnresolved
 	}
-	resolved, err := f.NewObject(ctx, src.Remote())
+	// The server has acknowledged the upload, so its own ordered event may
+	// cross this lookup. A barrier only makes the answer stale: look again at
+	// a fresh epoch, and let the identity check below reject a foreign change.
+	var resolved fs.Object
+	for attempt := 0; ; attempt++ {
+		resolved, err = f.NewObject(ctx, src.Remote())
+		if !errors.Is(err, dircache.ErrNamespaceChanged) || attempt == postUploadLookupAttempts-1 {
+			break
+		}
+	}
 	if err != nil {
 		return uploaded, err
 	}

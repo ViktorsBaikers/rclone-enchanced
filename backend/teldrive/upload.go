@@ -45,6 +45,7 @@ type uploadInfo struct {
 	sourceSize      int64
 	completed       bool
 	completedFileID string
+	completedHash   string // published content hash reported by a completed session
 	guarded         *guardedIntent
 	guardedReceipt  *api.GuardedCompletedReceipt
 	guardedResult   *api.GuardedFileEntry
@@ -369,6 +370,9 @@ func (o *Object) selectedUploadInfo(ctx context.Context, uploadID string, reques
 	info.completed = session.State == "completed"
 	if info.completed {
 		info.completedFileID = session.FileId
+		if session.ExpectedHash != nil {
+			info.completedHash = strings.ToLower(session.ExpectedHash.Value)
+		}
 	}
 	if info.completed && info.expectedSize >= 0 && int64(len(stored)) != info.totalChunks {
 		return nil, errAdmissionUnresolved
@@ -428,12 +432,17 @@ func uploadSessionMatches(session api.UploadSession, request api.UploadCreateReq
 }
 
 func uploadSessionRequestMatches(session api.UploadSession, request api.UploadCreateRequest) bool {
-	// A completed session may have lost its old parent FK. Only its actual
-	// currently authorized result and read-only part proof can authorize replay.
-	return session.ExpectedHash == nil &&
-		(session.State == "completed" || session.ParentId == request.ParentId) && session.Name == request.Name &&
+	// A completed session is the server's receipt: it may have lost its old
+	// parent FK, reports a synthesized "fail" policy and carries the published
+	// file's hash. Only its currently authorized result, read-only part proof
+	// and an equal completion manifest hash can authorize replay.
+	completed := session.State == "completed"
+	return (completed || session.ExpectedHash == nil && session.ParentId == request.ParentId &&
+		session.ConflictPolicy == request.ConflictPolicy) &&
+		(!completed || session.ExpectedHash == nil || session.ExpectedHash.Algorithm == "blake3") &&
+		session.Name == request.Name &&
 		session.ExpectedSize == request.Size && session.MimeType == request.MimeType &&
-		session.Encryption == request.Encryption && session.ConflictPolicy == request.ConflictPolicy &&
+		session.Encryption == request.Encryption &&
 		session.ModTime.UTC().Truncate(time.Microsecond).Equal(request.ModTime.UTC().Truncate(time.Microsecond))
 }
 
@@ -752,6 +761,9 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (*api.Fil
 		}
 	} else if err := info.verifyLocalSource(ctx, manifest); err != nil {
 		return nil, err
+	}
+	if info.completedHash != "" && (manifest.Hash == nil || !strings.EqualFold(info.completedHash, manifest.Hash.Value)) {
+		return nil, errAdmissionConflict
 	}
 	opts := rest.Opts{
 		Method:       "POST",

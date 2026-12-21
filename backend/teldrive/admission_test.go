@@ -54,6 +54,7 @@ type b2AdmissionFixture struct {
 	sessionID                                                            string
 	genericUnknown                                                       bool
 	file                                                                 *api.FileInfo
+	onFileList                                                           func()
 }
 
 func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixture {
@@ -86,6 +87,9 @@ func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixtur
 			page := api.ReadMetadataResponse{}
 			if x.file != nil {
 				page.Files = []api.FileInfo{*x.file}
+				if x.onFileList != nil {
+					x.onFileList()
+				}
 			}
 			_ = json.NewEncoder(w).Encode(page)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/uploads":
@@ -146,7 +150,10 @@ func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixtur
 			}
 			session := x.session
 			if x.completed {
-				session.State, session.FileId = "completed", "winner"
+				// The server answers a completed session with its receipt: the
+				// published file's hash and a synthesized "fail" conflict policy.
+				session.State, session.FileId, session.ConflictPolicy = "completed", "winner", "fail"
+				session.ExpectedHash = &api.FileHash{Algorithm: "blake3", Value: tdhash.SumString([]byte("data"))}
 			}
 			_ = json.NewEncoder(w).Encode(session)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/uploads/"+x.session.ID+"/parts":
@@ -407,6 +414,46 @@ func TestB2SelectedUploadProof(t *testing.T) {
 			}
 			assert.Equal(t, 1, x.creates)
 			assert.Equal(t, 1, x.lists)
+		})
+	}
+}
+
+// The SSE event for the client's own just-completed upload can land while the
+// post-upload lookup is in flight. The acknowledged upload must be adopted.
+func TestB2OwnCompletionNamespaceChange(t *testing.T) {
+	for _, mode := range []string{"own_event_during_lookup", "foreign_replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := b2CommandContext(t)
+			x := newB2AdmissionFixture(t, ctx)
+			f := x.o.fs
+			f.dirCache = dircache.NewPinned("", rootID, f)
+			require.NoError(t, f.dirCache.FindRoot(ctx, false))
+			bumps := 0
+			x.onFileList = func() {
+				if bumps > 0 {
+					return
+				}
+				bumps++
+				f.dirCache.InvalidateNamespace(func(dircache.NamespaceView) fs.ChangeScope {
+					return fs.ChangeScope{Parents: []string{""}}
+				})
+				if mode == "foreign_replacement" {
+					replaced := *x.file
+					replaced.Id = "foreign"
+					x.file = &replaced
+				}
+			}
+			obj, err := f.PutUnchecked(ctx, strings.NewReader("data"), b2AdmissionSource())
+			if mode == "foreign_replacement" {
+				require.ErrorIs(t, err, errAdmissionConflict)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "winner", obj.(*Object).id)
+				require.Equal(t, int64(4), obj.Size())
+			}
+			assert.Equal(t, 1, bumps)
+			assert.Equal(t, 1, x.creates, "no second create")
+			assert.Equal(t, 1, x.completes, "no second completion")
 		})
 	}
 }
