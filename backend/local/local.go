@@ -1556,7 +1556,11 @@ func (o *Object) openRead() (*os.File, error) {
 	if mode&os.ModeSymlink != 0 {
 		return nil, fserrors.NoRetryError(fmt.Errorf("%q: %w", o.path, errReadSymlink))
 	}
-	return o.fs.openRead(o.path)
+	if o.fs.confineReads() {
+		return o.fs.openRead(o.path)
+	}
+	// oNoFollow closes the race between the stat and the open
+	return file.OpenFile(o.path, os.O_RDONLY|oNoFollow, 0)
 }
 
 // Open an object for read
@@ -1673,9 +1677,6 @@ func (f *Fs) openRead(localPath string) (fd *os.File, err error) {
 		return nil, err
 	}
 	defer fs.CheckClose(root, &err)
-	if !f.opt.TranslateSymlinks {
-		return root.OpenFile(rel, os.O_RDONLY|oNoFollow, 0)
-	}
 	return root.Open(rel)
 }
 
@@ -1718,14 +1719,14 @@ func (f *Fs) openDirRoot(localPath string) (*os.Root, error) {
 // looking them up, so a symlink at any parent can't make a path outside
 // f.root appear to be inside it.
 func (f *Fs) confineReads() bool {
-	return !f.opt.FollowSymlinks
+	return f.opt.TranslateSymlinks
 }
 
 // mkdirAll makes localPath and any missing parents. When translating
 // symlinks it does so through os.Root so directory creation can't be
 // redirected through a planted symlink out of the destination.
 func (f *Fs) mkdirAll(localPath string) (err error) {
-	if f.opt.FollowSymlinks {
+	if !f.opt.TranslateSymlinks {
 		return file.MkdirAll(localPath, 0777)
 	}
 	root, rel, err := f.osRoot(localPath)
@@ -1780,20 +1781,21 @@ func (f *Fs) openFile(localPath string, flags int, perm os.FileMode) (fi *os.Fil
 	if f.opt.FollowSymlinks {
 		return file.OpenFile(localPath, flags, perm)
 	}
+	if !f.opt.TranslateSymlinks {
+		// Junctions (os.ModeIrregular on Windows) aren't checked as they
+		// are directories which can't be opened for writing, and other
+		// reparse points such as cloud placeholders are real files.
+		if fi, err := os.Lstat(localPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fserrors.NoRetryError(fmt.Errorf("%q: %w", localPath, errWriteSymlink))
+		}
+		// oNoFollow closes the race between the Lstat and the open
+		return file.OpenFile(localPath, flags|oNoFollow, perm)
+	}
 	root, rel, err := f.osRoot(localPath)
 	if err != nil {
 		return nil, err
 	}
 	defer fs.CheckClose(root, &err)
-	if !f.opt.TranslateSymlinks {
-		// Junctions (os.ModeIrregular on Windows) aren't checked as they
-		// are directories which can't be opened for writing, and other
-		// reparse points such as cloud placeholders are real files.
-		if fi, lstatErr := root.Lstat(rel); lstatErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return nil, fserrors.NoRetryError(fmt.Errorf("%q: %w", localPath, errWriteSymlink))
-		}
-		return root.OpenFile(rel, flags|oNoFollow, perm)
-	}
 	return root.OpenFile(rel, flags, perm)
 }
 

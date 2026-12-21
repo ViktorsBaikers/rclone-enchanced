@@ -42,7 +42,7 @@ type Dir struct {
 	local   map[string]struct{} // local-only entries which shadow the remote
 	listing *dirRead
 
-	modTimeMu sync.Mutex // protects the following
+	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime   time.Time
 
 	_virtuals atomic.Int32 // number of virtual directory entries in this directory and children
@@ -507,8 +507,9 @@ func (d *Dir) renameTree(dirPath string) {
 func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
 	d.ForgetAll()
 
+	modTime := fsDir.ModTime(d.vfs.ctx)
 	d.modTimeMu.Lock()
-	d.modTime = fsDir.ModTime(d.vfs.ctx)
+	d.modTime = modTime
 	d.modTimeMu.Unlock()
 	d.mu.Lock()
 	oldPath := d.path
@@ -946,8 +947,8 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 				node = newDir(d.vfs, d.f, d, item)
 			}
 			dir := node.(*Dir)
-			dir.mu.Lock()
 			modTime := item.ModTime(d.vfs.ctx)
+			dir.mu.Lock()
 			dir.modTimeMu.Lock()
 			dir.modTime = modTime
 			dir.modTimeMu.Unlock()

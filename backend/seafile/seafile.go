@@ -277,6 +277,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			}
 			// And remove the public link feature
 			f.features.PublicLink = nil
+			// Encrypted libraries ignore Range so every chunk
+			// would download the file from the start
+			f.features.NoMultiThreading = true
 
 			// renew the library password every 45 minutes
 			f.renew = NewRenew(45*time.Minute, func() error {
@@ -362,7 +365,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		m.Set(configPassword, obscure.MustObscure(password))
 		return fs.ConfigGoto("2fa")
 	case "2fa":
-		return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: please enter your 2FA code")
+		return fs.ConfigInputSensitive("2fa_do", "config_2fa", "Two-factor authentication: please enter your 2FA code")
 	case "2fa_do":
 		code := config.Result
 		if code == "" {

@@ -1329,11 +1329,30 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if err != nil {
 		return nil, err
 	}
-	if err := rest.CheckContentRange(resp, options, o.size); err != nil {
+	var requestRange string
+	for _, option := range options {
+		if key, value := option.Header(); strings.EqualFold(key, "Range") {
+			requestRange = value
+		}
+	}
+	if err := validateRangeResponse(resp, requestRange, o.size); err != nil {
 		_ = resp.Body.Close()
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// validateRangeResponse checks that resp carries exactly the requested bytes.
+// Unlike rest.CheckContentRange it rejects a 206 without Content-Range, so a
+// partial body can never be read as if it started at the requested offset.
+func validateRangeResponse(resp *http.Response, requestRange string, size int64) error {
+	if requestRange == "" {
+		return nil
+	}
+	if resp.StatusCode == http.StatusPartialContent && resp.Header.Get("Content-Range") == "" {
+		return fmt.Errorf("partial response to range request %q has no Content-Range", requestRange)
+	}
+	return rest.CheckContentRange(resp, []fs.OpenOption{&fs.HTTPOption{Key: "Range", Value: requestRange}}, size)
 }
 
 // Copy src to this remote using server-side copy operations.
