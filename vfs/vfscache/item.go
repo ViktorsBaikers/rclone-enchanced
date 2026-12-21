@@ -1142,7 +1142,7 @@ func (item *Item) reload(ctx context.Context) error {
 		return err
 	}
 	// put the file into the directory listings
-	size, err := item._getSize()
+	size, err := item.GetSize()
 	if err != nil {
 		return fmt.Errorf("reload: failed to read size: %w", err)
 	}
