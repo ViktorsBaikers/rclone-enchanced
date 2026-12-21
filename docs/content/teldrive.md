@@ -199,6 +199,16 @@ rclone backend restore remote: FILE_ID
 rclone backend purge remote: FILE_ID
 ```
 
+### Option notes
+
+- `page_size` accepts 1 to 2000 and defaults to 200. A value below 1 uses
+  100; a value above 2000, the server maximum, is reduced to 2000.
+- `no_pool` is accepted for compatibility with the upstream TelDrive rclone
+  build and has no effect.
+- `guarded_upload` is off by default and experimental. With
+  `--vfs-write-back` greater than zero, a restart or a rename while a file
+  is pending leaves it held until an operator intervenes.
+
 ## Configuration
 
 Here is an example of making a remote for TelDrive.
@@ -295,7 +305,7 @@ hash block size) for optimal hashing performance.
 
 Larger chunk sizes reduce the number of API calls but use more memory
 during uploads (one chunk is buffered per concurrent upload stream).
-Minimum: 64 MiB, Maximum: 2000 MiB.
+Minimum: 64 MiB, Maximum: 1984 MiB.
 
 
 Properties:
@@ -327,6 +337,7 @@ Number of items to return per page when listing files.
 Controls the page size for directory listing API calls. Larger values
 reduce the number of API requests needed for directories with many files,
 but may increase response time and memory usage for each request.
+Values above 2000 (the server maximum) are reduced to 2000.
 
 
 Properties:
@@ -428,6 +439,43 @@ Properties:
 - Env Var:     RCLONE_TELDRIVE_CHANNEL_ID
 - Type:        int
 - Default:     0
+
+#### --teldrive-no-pool
+
+Accepted for compatibility with the upstream TelDrive rclone build.
+
+It has no effect: this build does not use the server-side download
+pool switch and never adds d=1 to content requests.
+
+
+Properties:
+
+- Config:      no_pool
+- Env Var:     RCLONE_TELDRIVE_NO_POOL
+- Type:        bool
+- Default:     false
+
+#### --teldrive-guarded-upload
+
+Use the guarded upload protocol.
+
+When enabled, uploads use the owner-only guarded create, status, part
+and complete routes with the server's recovery incarnation and an
+immutable destination. The server must support guarded uploads; the
+backend refuses rather than falling back to unguarded mutation.
+
+Known limitation: with --vfs-write-back greater than zero, a restart or
+a rename while a file is pending leaves it held until an operator
+intervenes, and the hold persists across later restarts; not recommended
+until fixed.
+
+
+Properties:
+
+- Config:      guarded_upload
+- Env Var:     RCLONE_TELDRIVE_GUARDED_UPLOAD
+- Type:        bool
+- Default:     false
 
 #### --teldrive-encoding
 
