@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -359,4 +360,70 @@ func TestNewObjectWithInfoKeepsGeneration(t *testing.T) {
 	obj, err := (&Fs{}).newObjectWithInfo(context.Background(), "f", &api.FileInfo{Id: "x", Generation: 7})
 	require.NoError(t, err)
 	assert.Equal(t, int64(7), obj.(*Object).generation)
+}
+
+func TestOpenRetriesOn5xxThenSucceeds(t *testing.T) {
+	var requests atomic.Int32
+	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) <= 2 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 3-6/10")
+		w.Header().Set("Content-Length", "4")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, "defg")
+	})
+	o.id, o.size = "file-id", 10
+	rc, err := o.Open(context.Background(), &fs.RangeOption{Start: 3, End: 6})
+	require.NoError(t, err)
+	body, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, "defg", string(body))
+	assert.Equal(t, int32(3), requests.Load())
+}
+
+func TestOpenStopsOnCancel(t *testing.T) {
+	var requests atomic.Int32
+	entered := make(chan struct{}, 1)
+	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		entered <- struct{}{}
+		<-r.Context().Done()
+	})
+	o.id, o.size = "file-id", 10
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		rc, err := o.Open(ctx)
+		if rc != nil {
+			_ = rc.Close()
+		}
+		result <- err
+	}()
+	<-entered
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Open did not return after cancel")
+	}
+	assert.Equal(t, int32(1), requests.Load())
+}
+
+func TestOpenShortBodyIsAnError(t *testing.T) {
+	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, strings.Repeat("x", 40))
+	})
+	o.id, o.size = "file-id", 100
+	rc, err := o.Open(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = rc.Close() }()
+	body, err := io.ReadAll(rc)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Len(t, body, 40)
 }
