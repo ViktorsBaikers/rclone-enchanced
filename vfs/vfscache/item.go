@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -244,7 +243,10 @@ func (item *Item) _save() (err error) {
 		return item.admissionErr
 	}
 	osPathMeta := item.c.toOSPathMeta(item.name) // No locking in Cache
-	out, err := os.CreateTemp(filepath.Dir(osPathMeta), ".admission-*")
+	if err = createDir(item.c.metaTmp); err != nil {
+		return fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
+	}
+	out, err := os.CreateTemp(item.c.metaTmp, ".admission-*")
 	if err != nil {
 		return fmt.Errorf("vfs cache item: failed to write metadata: %w", err)
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -48,6 +49,7 @@ type Cache struct {
 	opt        *vfscommon.Options                    // vfs Options
 	root       string                                // root of the cache directory
 	metaRoot   string                                // root of the cache metadata directory
+	metaTmp    string                                // fork-owned temporary directory for atomic metadata saves
 	dedicated  string                                // parent holding vfs/ and vfsMeta/ for this cache
 	hashType   hash.Type                             // hash to use locally and remotely
 	hashOption *fs.HashesOption                      // corresponding OpenOption
@@ -109,6 +111,11 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	}
 	fs.Debugf(fremote, "vfs cache: data root is %q", dataOSPath)
 	fs.Debugf(fremote, "vfs cache: metadata root is %q", metaOSPath)
+	metaTmpOSPath := file.UNCPath(filepath.Join(parentOSPath, "vfsMeta", metaTmpDir, relativeDirOSPath))
+	// Leftovers are interrupted saves whose target was never replaced.
+	if err = os.RemoveAll(metaTmpOSPath); err != nil {
+		return nil, fmt.Errorf("failed to clear metadata temporary directory: %w", err)
+	}
 
 	// Get (create) cache backends
 	var fdata, fmeta fs.Fs
@@ -126,6 +133,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		opt:        opt,
 		root:       dataOSPath,
 		metaRoot:   metaOSPath,
+		metaTmp:    metaTmpOSPath,
 		dedicated:  parentOSPath,
 		item:       make(map[string]*Item),
 		errItems:   make(map[string]error),
@@ -190,6 +198,13 @@ func (c *Cache) Queue() (out rc.Params) {
 func (c *Cache) QueueSetExpiry(id writeback.Handle, expiry time.Time, relative time.Duration) error {
 	return c.writeback.SetExpiry(id, expiry, relative)
 }
+
+// metaTmpDir holds temporary metadata files outside every mirrored metadata
+// tree. '#' cannot occur in a remote name, so it never collides with one.
+const metaTmpDir = "#vfsMetaTmp"
+
+// metaTempName matches the names os.CreateTemp gives metadata saves.
+var metaTempName = regexp.MustCompile(`^\.admission-[0-9]+$`)
 
 // createDir creates a directory path, along with any necessary parents
 func createDir(dir string) error {
@@ -696,6 +711,15 @@ func (c *Cache) reload(ctx context.Context) error {
 		err := c.walk(dir, func(osPath string, fi os.FileInfo, name string) error {
 			if fi.IsDir() {
 				return nil
+			}
+			// A temp-named metadata file without a data file is an interrupted save of an older fork build.
+			if dir == c.metaRoot && metaTempName.MatchString(fi.Name()) {
+				if _, err := os.Stat(c.toOSPath(name)); os.IsNotExist(err) {
+					if err := os.Remove(osPath); err != nil {
+						fs.Errorf(name, "vfs cache: failed to remove interrupted metadata save: %v", err)
+					}
+					return nil
+				}
 			}
 			item, found := c.get(name)
 			if !found {
