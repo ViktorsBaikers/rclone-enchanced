@@ -368,6 +368,8 @@ func (o *Object) selectedUploadInfo(ctx context.Context, uploadID string, reques
 		return nil, err
 	}
 	info.completed = session.State == "completed"
+	// A completed session is accepted only because completeUpload enforces the
+	// content-hash bar (completedHash) before any adoption; keep that call.
 	if info.completed {
 		info.completedFileID = session.FileId
 		if session.ExpectedHash != nil {

@@ -48,13 +48,14 @@ type b2AdmissionFixture struct {
 	key                                                                  string
 	session                                                              api.UploadSession
 	sessions                                                             map[string]api.UploadSession
-	creates, lists, gets, parts, folders, completes                      int
+	creates, lists, gets, parts, puts, folders, completes                int
 	terminal, truncate, loseCreate, unknown, missing, expired, completed bool
-	denied                                                               bool
+	denied, inactive, noFile                                             bool
 	sessionID                                                            string
 	genericUnknown                                                       bool
 	file                                                                 *api.FileInfo
-	onFileList                                                           func()
+	folder                                                               *api.FileInfo
+	onFileList                                                           func(parentID string)
 }
 
 func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixture {
@@ -85,11 +86,14 @@ func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixtur
 			_ = json.NewEncoder(w).Encode(page)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files":
 			page := api.ReadMetadataResponse{}
-			if x.file != nil {
+			parentID := r.URL.Query().Get("parentId")
+			if x.file != nil && x.onFileList != nil {
+				x.onFileList(parentID)
+			}
+			if x.folder != nil && parentID == "" {
+				page.Files = []api.FileInfo{*x.folder}
+			} else if x.file != nil && (x.folder == nil || parentID == x.folder.Id) {
 				page.Files = []api.FileInfo{*x.file}
-				if x.onFileList != nil {
-					x.onFileList()
-				}
 			}
 			_ = json.NewEncoder(w).Encode(page)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/uploads":
@@ -153,6 +157,9 @@ func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixtur
 				// The server answers a completed session with its receipt: the
 				// published file's hash and a synthesized "fail" conflict policy.
 				session.State, session.FileId, session.ConflictPolicy = "completed", "winner", "fail"
+				if x.noFile {
+					session.FileId = ""
+				}
 				session.ExpectedHash = &api.FileHash{Algorithm: "blake3", Value: tdhash.SumString([]byte("data"))}
 			}
 			_ = json.NewEncoder(w).Encode(session)
@@ -167,6 +174,12 @@ func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixtur
 			x.completes++
 			var manifest api.UploadCompleteRequest
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&manifest))
+			if x.inactive {
+				// Server replay of a receipt whose file was trashed: uploads.ErrNotFound.
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"resource was not found"}}`)
+				return
+			}
 			require.NotNil(t, manifest.Hash)
 			assert.Equal(t, int64(4), manifest.Size)
 			assert.Equal(t, tdhash.SumString([]byte("data")), manifest.Hash.Value)
@@ -174,6 +187,7 @@ func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixtur
 				ModTime: x.request.ModTime, Size: manifest.Size, Hash: manifest.Hash}
 			_ = json.NewEncoder(w).Encode(x.file)
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/parts/"):
+			x.puts++
 			if x.terminal || x.unknown {
 				unavailable()
 				return
@@ -363,7 +377,7 @@ func TestB2CommandAdmission(t *testing.T) {
 }
 
 func TestB2SelectedUploadProof(t *testing.T) {
-	for _, mode := range []string{"missing", "expired", "completed_equal", "completed_relocated", "completed_denied", "completed_different", "completed_short", "completed_long", "independent_rc", "independent_source"} {
+	for _, mode := range []string{"missing", "expired", "completed_equal", "completed_relocated", "completed_denied", "completed_inactive", "completed_no_file", "completed_different", "completed_short", "completed_long", "independent_rc", "independent_source"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := b2CommandContext(t)
 			x := newB2AdmissionFixture(t, ctx)
@@ -378,6 +392,7 @@ func TestB2SelectedUploadProof(t *testing.T) {
 			require.NoError(t, err)
 			x.missing, x.expired, x.completed = mode == "missing", mode == "expired", strings.HasPrefix(mode, "completed")
 			x.denied = mode == "completed_denied"
+			x.inactive, x.noFile = mode == "completed_inactive", mode == "completed_no_file"
 			if mode == "completed_relocated" {
 				x.session.ParentId = ""
 			}
@@ -404,8 +419,21 @@ func TestB2SelectedUploadProof(t *testing.T) {
 				body += "x"
 			}
 			info, err := x.o.uploadMultipart(ctx, remote, strings.NewReader(body), source)
-			if mode != "completed_equal" && mode != "completed_relocated" {
+			if mode == "completed_inactive" {
+				require.NoError(t, err)
+				file, err := x.o.completeUpload(ctx, info)
+				require.ErrorIs(t, err, fs.ErrorObjectNotFound, "a trashed receipt must not be adopted")
+				assert.Nil(t, file)
+				assert.Empty(t, x.o.id, "item stays dirty: nothing was adopted")
+				assert.Equal(t, 1, x.completes)
+				assert.Zero(t, x.puts)
+			} else if mode != "completed_equal" && mode != "completed_relocated" {
 				require.Error(t, err)
+				if mode == "completed_no_file" {
+					assert.ErrorIs(t, err, errAdmissionConflict)
+					assert.Zero(t, x.puts)
+					assert.Zero(t, x.completes)
+				}
 			} else {
 				require.NoError(t, err)
 				_, err = x.o.completeUpload(ctx, info)
@@ -429,7 +457,7 @@ func TestB2OwnCompletionNamespaceChange(t *testing.T) {
 			f.dirCache = dircache.NewPinned("", rootID, f)
 			require.NoError(t, f.dirCache.FindRoot(ctx, false))
 			bumps := 0
-			x.onFileList = func() {
+			x.onFileList = func(string) {
 				if bumps > 0 && mode != "event_churn_every_lookup" {
 					return
 				}
@@ -452,6 +480,54 @@ func TestB2OwnCompletionNamespaceChange(t *testing.T) {
 				require.Equal(t, int64(4), obj.Size())
 			}
 			assert.GreaterOrEqual(t, bumps, 1)
+			assert.Equal(t, 1, x.creates, "no second create")
+			assert.Equal(t, 1, x.completes, "no second completion")
+		})
+	}
+}
+
+// An event during the acknowledged-upload lookup can drop the parent alias, so
+// the lookup re-resolves the parent while further events land.
+func TestB2AcknowledgedLookupParentAlias(t *testing.T) {
+	for _, mode := range []string{"event_during_find_leaf", "parent_recreated_once", "parent_recreated_every_lookup"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := b2CommandContext(t)
+			x := newB2AdmissionFixture(t, ctx)
+			f := x.o.fs
+			f.dirCache = dircache.NewPinned("", rootID, f)
+			require.NoError(t, f.dirCache.FindRoot(ctx, false))
+			x.folder = &api.FileInfo{Id: "parent-1", Kind: "folder", Name: "parent"}
+			bump := func(scope fs.ChangeScope) {
+				f.dirCache.InvalidateNamespace(func(dircache.NamespaceView) fs.ChangeScope { return scope })
+			}
+			folderLists, fileLists := 0, 0
+			x.onFileList = func(parentID string) {
+				if parentID == "" {
+					folderLists++
+					if mode == "event_during_find_leaf" && folderLists == 1 {
+						bump(fs.ChangeScope{Parents: []string{"elsewhere"}})
+					}
+					return
+				}
+				fileLists++
+				switch {
+				case fileLists == 1:
+					bump(fs.ChangeScope{All: true})
+				case mode == "parent_recreated_every_lookup", mode == "parent_recreated_once" && fileLists == 2:
+					x.folder.Id += "x"
+					bump(fs.ChangeScope{Subtrees: []string{"parent"}})
+				}
+			}
+			source := object.NewStaticObjectInfo("parent/file.txt", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), 4, true, nil, nil).WithMimeType("text/plain")
+			obj, err := f.PutUnchecked(ctx, strings.NewReader("data"), source)
+			if mode == "parent_recreated_every_lookup" {
+				require.ErrorIs(t, err, dircache.ErrNamespaceChanged)
+				assert.Equal(t, 1+postUploadLookupAttempts, fileLists)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "winner", obj.(*Object).id)
+			}
+			assert.GreaterOrEqual(t, folderLists, 1)
 			assert.Equal(t, 1, x.creates, "no second create")
 			assert.Equal(t, 1, x.completes, "no second completion")
 		})

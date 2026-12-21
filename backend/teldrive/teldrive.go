@@ -1039,6 +1039,10 @@ func (f *Fs) lookupAcknowledgedUpload(ctx context.Context, remote string) (fs.Ob
 	directory, _ := dircache.SplitPath(remote)
 	for range postUploadLookupAttempts {
 		leaf, directoryID, err := f.dirCache.FindPath(ctx, remote, false)
+		if errors.Is(err, dircache.ErrNamespaceChanged) {
+			// Re-resolving a dropped parent alias crossed another event.
+			continue
+		}
 		if err != nil {
 			if err == fs.ErrorDirNotFound {
 				return nil, fs.ErrorObjectNotFound
