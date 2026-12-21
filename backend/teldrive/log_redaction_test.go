@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -61,7 +65,9 @@ func TestMoveTypeMismatchLogHidesPath(t *testing.T) {
 	})
 
 	sink := &b4LogCapture{}
+	previous := slog.Default().Handler()
 	fs.SetLogger(sink)
+	t.Cleanup(func() { fs.SetLogger(previous) })
 	cfg := fs.GetConfig(context.Background())
 	oldLevel := cfg.LogLevel
 	cfg.LogLevel = fs.LogLevelDebug
@@ -134,7 +140,9 @@ func TestUploadAndOpenLogsHideNames(t *testing.T) {
 	require.NotContains(t, o.fs.String(), "secret")
 
 	sink := &b4LogCapture{}
+	previous := slog.Default().Handler()
 	fs.SetLogger(sink)
+	t.Cleanup(func() { fs.SetLogger(previous) })
 	cfg := fs.GetConfig(context.Background())
 	oldLevel := cfg.LogLevel
 	cfg.LogLevel = fs.LogLevelDebug
@@ -168,11 +176,36 @@ func TestUploadAndOpenLogsHideNames(t *testing.T) {
 	}
 	sink.mu.Unlock()
 	joined := strings.Join(lines, "\n")
-	for _, stage := range []string{"upload session created", "upload part 1", "upload part 2", "upload complete", "upload finished", "open range"} {
+	for _, stage := range []string{
+		"upload session created: session upload,",
+		"upload part 1 sent: session upload, size 16777216, attempt 1, status 503, cause TelDrive API error 503",
+		"upload part 1 sent: session upload, size 16777216, attempt 2, status 200, cause none",
+		"upload part 2 sent: session upload, size 4, attempt 1, status 200, cause none",
+		"upload complete: session upload, file file-id",
+		"upload finished: file file-id,",
+		`open range: file file-id, range "bytes=3-6", status 206, cause none`,
+	} {
 		assert.Contains(t, joined, stage)
 	}
 	for _, secret := range []string{"secret-name", "secret-dir", apiKey, "token-planted"} {
 		assert.NotContains(t, joined, secret)
 	}
 	t.Log(joined)
+}
+
+// TestLogCauseWhitelist proves logCause never renders raw error text that can
+// carry a local path, a request URL or a server message.
+func TestLogCauseWhitelist(t *testing.T) {
+	pathErr := &iofs.PathError{Op: "open", Path: "/home/u/secret-dir/secret-name.mkv", Err: syscall.ENOENT}
+	for err, want := range map[error]string{
+		pathErr: "open: " + syscall.ENOENT.Error(),
+		&url.Error{Op: "Put", URL: "http://h/api/v1/files/id/content/secret-name.mkv?channelId=7", Err: pathErr}: "open: " + syscall.ENOENT.Error(),
+		&apiError{StatusCode: 409, Code: "conflict", Message: "secret-name.mkv exists"}:                          "TelDrive API error 409 (conflict)",
+		fmt.Errorf("read secret-name.mkv: %w", context.Canceled):                                                 "context canceled",
+		fmt.Errorf("read secret-name.mkv: %w", errors.New("secret-dir gone")):                                    "*errors.errorString",
+	} {
+		got := logCause(err)
+		assert.Equal(t, want, got)
+		assert.NotContains(t, got, "secret")
+	}
 }

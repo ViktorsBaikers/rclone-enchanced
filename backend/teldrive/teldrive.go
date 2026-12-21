@@ -1449,6 +1449,9 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		opts.ExtraHeaders = map[string]string{"If-Range": expected}
 	}
 	defer func() {
+		if fs.GetConfig(ctx).LogLevel < fs.LogLevelDebug {
+			return
+		}
 		status := 0
 		if resp != nil {
 			status = resp.StatusCode

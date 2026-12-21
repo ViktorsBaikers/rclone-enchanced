@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -531,28 +534,45 @@ func (f *Fs) logUploadComplete(info *uploadInfo, file *api.FileInfo, err error) 
 		fs.Debugf(f, "upload complete failed: session %s, cause %s", info.uploadID, logCause(err))
 		return
 	}
+	if file == nil {
+		fs.Debugf(f, "upload complete: session %s, no file", info.uploadID)
+		return
+	}
 	fs.Debugf(f, "upload complete: session %s, file %s", info.uploadID, file.Id)
 	fs.Infof(f, "upload finished: file %s, size %d, parts %d, duration %s", file.Id, file.Size, info.totalChunks, time.Since(info.started).Round(time.Millisecond))
 }
 
-// logCause renders err for a stage log. Request URLs can carry file names and
-// channel ids, and server messages can quote names, so both are dropped.
+// logCause renders err for a stage log from a whitelist, never raw error text:
+// URLs, local paths and server messages can all carry names or channel ids.
 func logCause(err error) string {
 	if err == nil {
 		return "none"
 	}
 	var apiErr *apiError
-	if errors.As(err, &apiErr) {
+	var netErr net.Error
+	var pathErr *iofs.PathError
+	var errno syscall.Errno
+	switch {
+	case errors.As(err, &apiErr):
 		if apiErr.Code == "" {
 			return fmt.Sprintf("TelDrive API error %d", apiErr.StatusCode)
 		}
 		return fmt.Sprintf("TelDrive API error %d (%s)", apiErr.StatusCode, apiErr.Code)
+	case errors.Is(err, context.Canceled):
+		return "context canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context deadline exceeded"
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.As(err, &pathErr):
+		return pathErr.Op + ": " + logCause(pathErr.Err)
+	case errors.As(err, &errno):
+		return errno.Error()
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err.Error()
+	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(err) {
+		err = inner
 	}
-	return err.Error()
+	return fmt.Sprintf("%T", err)
 }
 func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reader, src fs.ObjectInfo) (*uploadInfo, error) {
 	info, err := o.prepareUpload(ctx, remote, src)
@@ -722,6 +742,9 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		opts.Body = tracked
 		attempt++
 		defer func() {
+			if fs.GetConfig(ctx).LogLevel < fs.LogLevelDebug {
+				return
+			}
 			status := 0
 			if resp != nil {
 				status = resp.StatusCode
