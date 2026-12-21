@@ -375,6 +375,36 @@ func (dc *DirCache) FlushDir(dir string) {
 	dc.cacheMu.Unlock()
 }
 
+// ForgetPath drops every alias at or below p, a path from the true root. If p
+// is the cache's root or one of its parents the root is resolved again on next
+// use, even when it is pinned. It must not be called from a DirCacher method.
+func (dc *DirCache) ForgetPath(p string) {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	aboveRoot := dc.root == p || strings.HasPrefix(dc.root, p+"/")
+	// Before the root is found the aliases are relative to the true root.
+	if !aboveRoot && dc.foundRoot && dc.root != "" {
+		var inside bool
+		if p, inside = strings.CutPrefix(p, dc.root+"/"); !inside {
+			return
+		}
+	}
+	if dc.pinRoot {
+		dc.bumpGlobalLocked()
+	}
+	if !aboveRoot {
+		dc.flushDirLocked(p)
+		return
+	}
+	dc.foundRoot = false
+	dc.rootID, dc.rootParentID = dc.trueRootID, ""
+	dc.mountRootID, dc.rootLineage = "", nil
+	dc.cache = map[string]string{"": dc.trueRootID}
+	dc.invCache = map[string]string{dc.trueRootID: ""}
+}
+
 func (dc *DirCache) flushDirLocked(dir string) {
 
 	// Delete the root dir

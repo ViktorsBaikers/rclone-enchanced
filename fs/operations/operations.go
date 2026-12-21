@@ -379,19 +379,30 @@ func CommonHash(ctx context.Context, fa, fb fs.Info) (hash.Type, *fs.HashesOptio
 
 // SameObject returns true if src and dst could be pointing to the
 // same object.
+//
+// Two paths of one remote with the same object ID are the same object: one of
+// them is stale, or the object has two parents. Deleting either deletes both.
 func SameObject(src, dst fs.Object) bool {
+	return samePath(src, dst) || (SameRemoteType(src.Fs(), dst.Fs()) && sameID(src, dst))
+}
+
+// sameID returns true if src and dst both have the same known ID.
+func sameID(src, dst fs.Object) bool {
+	doSrcID, srcIDOK := src.(fs.IDer)
+	doDstID, dstIDOK := dst.(fs.IDer)
+	if !srcIDOK || !dstIDOK {
+		return false
+	}
+	srcID := doSrcID.ID()
+	return srcID != "" && srcID == doDstID.ID()
+}
+
+// samePath is SameObject without the ID check between two paths of one remote.
+func samePath(src, dst fs.Object) bool {
 	srcFs, dstFs := src.Fs(), dst.Fs()
 	if !SameConfig(srcFs, dstFs) {
 		// If same remote type then check ID of objects if available
-		doSrcID, srcIDOK := src.(fs.IDer)
-		doDstID, dstIDOK := dst.(fs.IDer)
-		if srcIDOK && dstIDOK && SameRemoteType(srcFs, dstFs) {
-			srcID, dstID := doSrcID.ID(), doDstID.ID()
-			if srcID != "" && srcID == dstID {
-				return true
-			}
-		}
-		return false
+		return SameRemoteType(srcFs, dstFs) && sameID(src, dst)
 	}
 	srcPath := path.Join(srcFs.Root(), src.Remote())
 	dstPath := path.Join(dstFs.Root(), dst.Remote())
@@ -557,6 +568,9 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 	}
 	if origRemote != remote {
 		dst = nil
+	}
+	if dst != nil && SameObject(src, dst) {
+		return dst, nil // deleting the source would delete the destination
 	}
 	newDst, err = Copy(ctx, fdst, dst, origRemote, src)
 	if err != nil {
@@ -1920,7 +1934,7 @@ func NeedTransfer(ctx context.Context, dst, src fs.Object) bool {
 		if ok {
 			return !equalFn(ctx, src, dst)
 		}
-		if Equal(ctx, src, dst) && !SameObject(src, dst) {
+		if Equal(ctx, src, dst) && !samePath(src, dst) {
 			fs.DebugfCtx(ctx, src, "Unchanged skipping")
 			return false
 		}

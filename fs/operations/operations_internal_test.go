@@ -12,6 +12,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest/mockfs"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -77,6 +78,23 @@ func TestDedupeDeleteIdenticalKeepsObjectsWithoutID(t *testing.T) {
 		objectWithID{Object: object.NewMemoryObject("one", when, isOne), id: "same"},
 	}
 	assert.Len(t, dedupeDeleteIdentical(ctx, hash.None, "one", sameID), 0)
+}
+
+func TestSameObjectID(t *testing.T) {
+	ctx := context.Background()
+	f, err := mockfs.NewFs(ctx, "mock", "", nil)
+	require.NoError(t, err)
+	withID := func(remote, id string) fs.Object {
+		o := mockobject.New(remote).WithContent(nil, mockobject.SeekModeNone)
+		o.SetFs(f)
+		return objectWithID{Object: o, id: id}
+	}
+	assert.True(t, SameObject(withID("a", "1"), withID("b", "1")))
+	assert.False(t, SameObject(withID("a", "1"), withID("b", "2")))
+	assert.False(t, SameObject(withID("a", ""), withID("b", "")))
+	assert.True(t, SameObject(withID("a", "1"), withID("a", "2")))
+	// An unchanged copy onto itself still needs no transfer.
+	assert.False(t, samePath(withID("a", "1"), withID("b", "1")))
 }
 
 func TestDirTransferEntry(t *testing.T) {

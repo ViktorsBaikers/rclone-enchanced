@@ -1,6 +1,8 @@
 package dircache
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -116,4 +118,66 @@ func TestDirEpochNeverMissesBump(t *testing.T) {
 			}
 		}
 	}
+}
+
+type fixedDirs map[string]string
+
+func (d fixedDirs) FindLeaf(_ context.Context, pathID, leaf string) (string, bool, error) {
+	id, ok := d[pathID+"/"+leaf]
+	return id, ok, nil
+}
+
+func (d fixedDirs) CreateDir(context.Context, string, string) (string, error) {
+	return "", errors.New("unexpected create")
+}
+
+func TestForgetPath(t *testing.T) {
+	for _, tc := range []struct {
+		forget        string
+		dropped, kept []string
+		rootID        string
+	}{
+		{"a/b", []string{"c", "c/d"}, nil, "B2"},
+		{"a", []string{"c", "c/d"}, nil, "B2"},
+		{"a/b/c", []string{"c", "c/d"}, []string{"cc"}, "B"},
+		{"a/bb", nil, []string{"c", "c/d", "cc"}, "B"},
+		{"c", nil, []string{"c", "c/d", "cc"}, "B"},
+	} {
+		t.Run(tc.forget, func(t *testing.T) {
+			dirs := fixedDirs{"root/a": "A", "A/b": "B", "B/c": "C", "C/d": "D", "B/cc": "CC"}
+			dc := NewPinned("a/b", "root", dirs)
+			for _, dir := range []string{"c/d", "cc"} {
+				_, err := dc.FindDir(t.Context(), dir, false)
+				require.NoError(t, err)
+			}
+			epoch := dc.NamespaceEpoch()
+			dc.ForgetPath(tc.forget)
+			assert.Equal(t, len(tc.dropped) == 0, dc.CheckNamespace(epoch) == nil)
+			for _, dir := range tc.dropped {
+				_, ok := dc.Get(dir)
+				assert.False(t, ok, dir)
+			}
+			for _, dir := range tc.kept {
+				_, ok := dc.Get(dir)
+				assert.True(t, ok, dir)
+			}
+			dirs["A/b"] = "B2"
+			id, err := dc.FindDir(t.Context(), "", false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.rootID, id)
+		})
+	}
+	t.Run("root not found yet", func(t *testing.T) {
+		dc := NewPinned("a/b", "root", fixedDirs{"root/a": "A"})
+		_, err := dc.FindDir(t.Context(), "", false)
+		require.ErrorIs(t, err, fs.ErrorDirNotFound)
+		_, ok := dc.Get("a")
+		require.True(t, ok)
+		dc.ForgetPath("b")
+		_, ok = dc.Get("a")
+		assert.True(t, ok)
+		dc.ForgetPath("a/b")
+		_, ok = dc.Get("a")
+		assert.False(t, ok)
+	})
 }

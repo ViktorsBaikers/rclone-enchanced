@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -257,6 +258,7 @@ type Fs struct {
 	userId   int64              // Authenticated user ID from session
 	dirCache *dircache.DirCache // Cached directory tree for fast path resolution
 	guarded  *guardedIncarnation
+	dirMove  *atomic.Pointer[unknownDirMove]           // last DirMove to this remote that failed
 	listWait func(context.Context, time.Duration) bool // nil waits on a timer; tests inject
 
 	// Separate pacers, so a slow or throttled metadata call cannot stall
@@ -500,6 +502,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		pacer:     fs.NewPacer(ctx, pacer.NewDefault()),
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		partPacer: fs.NewPacer(ctx, pacer.NewDefault()),
+		dirMove:   new(atomic.Pointer[unknownDirMove]),
 	}
 
 	f.root = strings.Trim(root, "/")
@@ -1481,6 +1484,46 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	return newObj, nil
 }
 
+// unknownDirMove is a DirMove that returned an error although the server may
+// have applied all or part of it.
+type unknownDirMove struct {
+	srcPath, dstPath string // paths from the account root
+	id               string // the folder being moved
+	srcDirectoryID   string
+	srcLeaf          string
+	dstDirectoryID   string
+	dstLeaf          string
+}
+
+// partLocation returns the parent and leaf of the folder if it is still where
+// a step of this move or its rollback can have left it.
+func (m *unknownDirMove) partLocation(ctx context.Context, f *Fs) (directoryID, leaf string, ok bool, err error) {
+	info, err := f.getFileByID(ctx, m.id)
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	directoryID, leaf = parentIDOrRoot(info.ParentId), f.opt.Enc.ToStandardName(info.Name)
+	ok = info.Status == "active" &&
+		(directoryID == m.srcDirectoryID || directoryID == m.dstDirectoryID) &&
+		(leaf == m.srcLeaf || leaf == m.dstLeaf)
+	return directoryID, leaf, ok, nil
+}
+
+// findDirID returns the ID of dir, or "" if there is no such directory.
+func (f *Fs) findDirID(ctx context.Context, dir string) (id string, err error) {
+	err = f.retryNamespace(ctx, func() (err error) {
+		id, err = f.dirCache.FindDir(ctx, dir, false)
+		return err
+	})
+	if errors.Is(err, fs.ErrorDirNotFound) {
+		return "", nil
+	}
+	return id, err
+}
+
 // DirMove moves src, srcRemote to this remote at dstRemote
 // using server-side move operations.
 //
@@ -1498,19 +1541,73 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if err := f.reconcileAdmissions(ctx, srcFs, srcRemote, dstRemote, true); err != nil {
 		return &fs.UploadAdmissionError{Err: err}
 	}
-	var srcID, srcDirectoryID, srcLeaf, dstDirectoryID, dstLeaf string
-	err := f.retryNamespace(ctx, func() (err error) {
-		srcID, srcDirectoryID, srcLeaf, dstDirectoryID, dstLeaf, err = f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
-		return err
-	})
+	srcPath, dstPath := path.Join(srcFs.root, srcRemote), path.Join(f.root, dstRemote)
+	forget := func() {
+		for _, dc := range []*dircache.DirCache{srcFs.dirCache, f.dirCache} {
+			dc.ForgetPath(srcPath)
+			dc.ForgetPath(dstPath)
+		}
+	}
+	last := f.dirMove.Load()
+	if last == nil || last.srcPath != srcPath || last.dstPath != dstPath {
+		last = new(unknownDirMove)
+	}
+	move := unknownDirMove{srcPath: srcPath, dstPath: dstPath}
+	var err error
+	for fresh := false; ; fresh = true {
+		err = f.retryNamespace(ctx, func() (err error) {
+			move.id, move.srcDirectoryID, move.srcLeaf, move.dstDirectoryID, move.dstLeaf, err = f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
+			return err
+		})
+		if err != fs.ErrorDirExists {
+			break
+		}
+		// ErrorDirExists makes the caller move the files one by one and delete
+		// the source files, so never return it for one folder with two paths.
+		srcID, err := srcFs.findDirID(ctx, srcRemote)
+		if err != nil {
+			return err
+		}
+		dstID, err := f.findDirID(ctx, dstRemote)
+		if err != nil {
+			return err
+		}
+		if srcID == "" && dstID != "" && dstID == last.id {
+			f.dirMove.CompareAndSwap(last, nil)
+			return nil // an earlier attempt moved it
+		}
+		if srcID == "" || srcID != dstID {
+			return fs.ErrorDirExists
+		}
+		if fresh {
+			return nil
+		}
+		// One of the two paths is stale.
+		f.dirMove.CompareAndSwap(last, nil)
+		last = &unknownDirMove{id: srcID}
+		forget()
+	}
+	if errors.Is(err, fs.ErrorDirNotFound) && last.id != "" {
+		directoryID, leaf, ok, locateErr := last.partLocation(ctx, f)
+		if locateErr != nil {
+			return fmt.Errorf("dirmove: failed to find a partly moved directory: %w", locateErr)
+		}
+		if ok {
+			move.id, move.srcDirectoryID, move.srcLeaf, err = last.id, directoryID, leaf, nil
+		}
+	}
 	if err != nil {
 		return err
 	}
-	err = f.moveTo(ctx, srcID, srcLeaf, dstLeaf, srcDirectoryID, dstDirectoryID)
+	err = f.moveTo(ctx, move.id, move.srcLeaf, move.dstLeaf, move.srcDirectoryID, move.dstDirectoryID)
+	// A failed move may still have been applied, so neither remote may go on
+	// using what it knew about either path.
+	forget()
 	if err != nil {
+		f.dirMove.Store(&move)
 		return fmt.Errorf("dirmove: failed to move: %w", err)
 	}
-	srcFs.dirCache.FlushDir(srcRemote)
+	f.dirMove.CompareAndSwap(last, nil)
 	return nil
 }
 
