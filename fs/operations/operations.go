@@ -379,11 +379,19 @@ func CommonHash(ctx context.Context, fa, fb fs.Info) (hash.Type, *fs.HashesOptio
 
 // SameObject returns true if src and dst could be pointing to the
 // same object.
-//
-// Two paths of one remote with the same object ID are the same object: one of
-// them is stale, or the object has two parents. Deleting either deletes both.
 func SameObject(src, dst fs.Object) bool {
-	return samePath(src, dst) || (SameRemoteType(src.Fs(), dst.Fs()) && sameID(src, dst))
+	return samePath(src, dst) || sameUniqueID(src, dst)
+}
+
+// sameUniqueID returns true if src and dst are two paths of one remote and
+// their base objects are one file, because the base backend sets UniqueIDs.
+// One of the paths is stale and deleting either deletes the only copy.
+func sameUniqueID(src, dst fs.Object) bool {
+	if !SameConfig(src.Fs(), dst.Fs()) {
+		return false
+	}
+	src, dst = fs.UnWrapObject(src), fs.UnWrapObject(dst)
+	return SameConfig(src.Fs(), dst.Fs()) && src.Fs().Features().UniqueIDs && sameID(src, dst)
 }
 
 // sameID returns true if src and dst both have the same known ID.
@@ -397,7 +405,7 @@ func sameID(src, dst fs.Object) bool {
 	return srcID != "" && srcID == doDstID.ID()
 }
 
-// samePath is SameObject without the ID check between two paths of one remote.
+// samePath is SameObject without the check for UniqueIDs.
 func samePath(src, dst fs.Object) bool {
 	srcFs, dstFs := src.Fs(), dst.Fs()
 	if !SameConfig(srcFs, dstFs) {
@@ -524,6 +532,7 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 					return newDst, err
 				}
 			} else if src.Remote() == remote {
+				fs.LogfCtx(ctx, src, "Not moving file as it is the same file as the destination")
 				return newDst, nil
 			} else if needsMoveCaseInsensitive(fdst, fdst, remote, src.Remote(), false) {
 				doMove = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
@@ -566,11 +575,13 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 	if SameConfig(src.Fs(), fdst) && needsMoveCaseInsensitive(fdst, fdst, remote, src.Remote(), false) {
 		return MoveCaseInsensitive(ctx, fdst, fdst, origRemote, src.Remote(), false, src)
 	}
+	if dst != nil && sameUniqueID(src, dst) {
+		// Deleting the source would delete the destination
+		fs.LogfCtx(ctx, src, "Not removing source file as it is the same file as the destination")
+		return dst, nil
+	}
 	if origRemote != remote {
 		dst = nil
-	}
-	if dst != nil && SameObject(src, dst) {
-		return dst, nil // deleting the source would delete the destination
 	}
 	newDst, err = Copy(ctx, fdst, dst, origRemote, src)
 	if err != nil {

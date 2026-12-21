@@ -80,21 +80,47 @@ func TestDedupeDeleteIdenticalKeepsObjectsWithoutID(t *testing.T) {
 	assert.Len(t, dedupeDeleteIdentical(ctx, hash.None, "one", sameID), 0)
 }
 
+// wrappedObject is an object of a wrapping backend
+type wrappedObject struct {
+	fs.Object
+	base fs.Object
+}
+
+func (o wrappedObject) UnWrap() fs.Object { return o.base }
+
 func TestSameObjectID(t *testing.T) {
 	ctx := context.Background()
-	f, err := mockfs.NewFs(ctx, "mock", "", nil)
-	require.NoError(t, err)
-	withID := func(remote, id string) fs.Object {
+	newFs := func(name string, uniqueIDs bool) fs.Fs {
+		f, err := mockfs.NewFs(ctx, name, "", nil)
+		require.NoError(t, err)
+		f.Features().UniqueIDs = uniqueIDs
+		return f
+	}
+	withID := func(f fs.Fs, remote, id string) fs.Object {
 		o := mockobject.New(remote).WithContent(nil, mockobject.SeekModeNone)
 		o.SetFs(f)
 		return objectWithID{Object: o, id: id}
 	}
-	assert.True(t, SameObject(withID("a", "1"), withID("b", "1")))
-	assert.False(t, SameObject(withID("a", "1"), withID("b", "2")))
-	assert.False(t, SameObject(withID("a", ""), withID("b", "")))
-	assert.True(t, SameObject(withID("a", "1"), withID("a", "2")))
+	unique, other, plain := newFs("unique", true), newFs("other", true), newFs("plain", false)
+	assert.True(t, SameObject(withID(unique, "a", "1"), withID(unique, "b", "1")))
+	assert.False(t, SameObject(withID(unique, "a", "1"), withID(unique, "b", "2")))
+	assert.False(t, SameObject(withID(unique, "a", ""), withID(unique, "b", "")))
+	assert.True(t, SameObject(withID(unique, "a", "1"), withID(unique, "a", "2")))
 	// An unchanged copy onto itself still needs no transfer.
-	assert.False(t, samePath(withID("a", "1"), withID("b", "1")))
+	assert.False(t, samePath(withID(unique, "a", "1"), withID(unique, "b", "1")))
+
+	// Without the declaration two paths of one remote are two files, and one
+	// ID on two remotes of one type is one file, as upstream.
+	assert.False(t, SameObject(withID(plain, "a", "1"), withID(plain, "b", "1")))
+	assert.True(t, SameObject(withID(plain, "a", "1"), withID(other, "b", "1")))
+
+	// The declaration of the base backend counts, for one base remote.
+	wrapped := func(remote string, base fs.Object) fs.Object {
+		return wrappedObject{Object: withID(plain, remote, base.(fs.IDer).ID()), base: base}
+	}
+	assert.True(t, SameObject(wrapped("a", withID(unique, "a", "1")), wrapped("b", withID(unique, "b", "1"))))
+	assert.False(t, SameObject(wrapped("a", withID(unique, "a", "1")), wrapped("b", withID(other, "b", "1"))))
+	assert.False(t, SameObject(wrapped("a", withID(plain, "a", "1")), wrapped("b", withID(plain, "b", "1"))))
 }
 
 func TestDirTransferEntry(t *testing.T) {

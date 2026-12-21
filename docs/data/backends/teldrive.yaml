@@ -29,6 +29,7 @@ features:
 - PutStream
 - PutUnchecked
 - ReadMimeType
+- UniqueIDs
 - WriteMimeType
 hashes:
 - teldrive
