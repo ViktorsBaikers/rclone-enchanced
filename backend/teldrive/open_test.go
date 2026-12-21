@@ -15,6 +15,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -384,34 +385,61 @@ func TestOpenRetriesOn5xxThenSucceeds(t *testing.T) {
 	assert.Equal(t, int32(3), requests.Load())
 }
 
+type countingTransport struct {
+	attempts atomic.Int32
+	reply    func(*http.Request) (*http.Response, error)
+}
+
+func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.attempts.Add(1)
+	return c.reply(r)
+}
+
+// The context is cancelled while the request is in flight. Whether the
+// transport then fails with the context error or a retryable 502 races the
+// cancel, Open must return after exactly one attempt.
 func TestOpenStopsOnCancel(t *testing.T) {
-	var requests atomic.Int32
-	entered := make(chan struct{}, 1)
-	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		entered <- struct{}{}
-		<-r.Context().Done()
-	})
-	o.id, o.size = "file-id", 10
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	result := make(chan error, 1)
-	go func() {
-		rc, err := o.Open(ctx)
-		if rc != nil {
-			_ = rc.Close()
-		}
-		result <- err
-	}()
-	<-entered
-	cancel()
-	select {
-	case err := <-result:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Open did not return after cancel")
+	for name, raced := range map[string]*http.Response{"held": nil, "502 races cancel": {StatusCode: http.StatusBadGateway}} {
+		t.Run(name, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			transport := &countingTransport{reply: func(r *http.Request) (*http.Response, error) {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				if raced == nil {
+					return nil, r.Context().Err()
+				}
+				return &http.Response{StatusCode: raced.StatusCode, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			}}
+			o := newUploadTestObject(t, nil)
+			o.fs.srv = rest.NewClient(&http.Client{Transport: transport}).SetRoot("http://teldrive.invalid").SetErrorHandler(errorHandler)
+			o.id, o.size = "file-id", 10
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				rc, err := o.Open(ctx)
+				if rc != nil {
+					_ = rc.Close()
+				}
+				result <- err
+			}()
+			<-entered
+			cancel()
+			select {
+			case err := <-result:
+				require.Error(t, err)
+				if raced == nil {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Open did not return after cancel")
+			}
+			assert.Equal(t, int32(1), transport.attempts.Load())
+		})
 	}
-	assert.Equal(t, int32(1), requests.Load())
 }
 
 func TestOpenShortBodyIsAnError(t *testing.T) {

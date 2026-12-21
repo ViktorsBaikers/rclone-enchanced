@@ -22,8 +22,8 @@ const (
 
 // trashFixture serves a root with one trashed file and one active folder that
 // holds one trashed folder. Listing pages split at the cursor; trashMissing
-// answers 404 on restore and purge.
-func trashFixture(t *testing.T) (*Fs, func() []string) {
+// answers 404 on restore and purge. listing404 makes every listing page 404.
+func trashFixture(t *testing.T, listing404 bool) (*Fs, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []string
@@ -36,6 +36,10 @@ func trashFixture(t *testing.T) (*Fs, func() []string) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files":
 			assert.Equal(t, "200", q.Get("limit"))
 			calls = append(calls, "list:"+q.Get("parentId")+":"+q.Get("status")+":"+q.Get("cursor"))
+			if listing404 {
+				apiErrorReply(w, http.StatusNotFound, "not_found")
+				return
+			}
 			var page api.ReadMetadataResponse
 			switch q.Get("parentId") + "/" + q.Get("status") + "/" + q.Get("cursor") {
 			case "/trashed/":
@@ -76,13 +80,13 @@ func trashFixture(t *testing.T) (*Fs, func() []string) {
 
 func TestTrashCommands(t *testing.T) {
 	ctx := context.Background()
-	f, calls := trashFixture(t)
 	listing := []string{
 		"list::trashed:", "list::active:", "list::active:next",
 		"list:" + trashActiveDir + ":trashed:", "list:" + trashActiveDir + ":active:",
 	}
 
 	t.Run("trash-list", func(t *testing.T) {
+		f, calls := trashFixture(t, false)
 		out, err := f.Command(ctx, "trash-list", nil, nil)
 		require.NoError(t, err)
 		var ids []string
@@ -93,14 +97,26 @@ func TestTrashCommands(t *testing.T) {
 		assert.Equal(t, listing, calls())
 		_, err = f.Command(ctx, "trash-list", []string{"x"}, nil)
 		assert.Error(t, err)
+		assert.Empty(t, calls())
 	})
 
 	t.Run("CleanUp", func(t *testing.T) {
+		f, calls := trashFixture(t, false)
 		require.NoError(t, f.CleanUp(ctx))
 		assert.Equal(t, append(listing, "purge:"+trashRootItem, "purge:"+trashNested), calls())
 	})
 
+	t.Run("listing 404", func(t *testing.T) {
+		f, calls := trashFixture(t, true)
+		_, err := f.Command(ctx, "trash-list", nil, nil)
+		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		assert.Equal(t, []string{"list::trashed:"}, calls())
+		assert.ErrorIs(t, f.CleanUp(ctx), fs.ErrorObjectNotFound)
+		assert.Equal(t, []string{"list::trashed:"}, calls())
+	})
+
 	t.Run("restore", func(t *testing.T) {
+		f, calls := trashFixture(t, false)
 		out, err := f.Command(ctx, "restore", []string{trashRootItem}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, trashRootItem, out.(*api.FileInfo).Id)
@@ -110,6 +126,7 @@ func TestTrashCommands(t *testing.T) {
 	})
 
 	t.Run("purge", func(t *testing.T) {
+		f, calls := trashFixture(t, false)
 		_, err := f.Command(ctx, "purge", []string{trashRootItem}, nil)
 		require.NoError(t, err)
 		_, err = f.Command(ctx, "purge", []string{trashMissing}, nil)
@@ -117,13 +134,8 @@ func TestTrashCommands(t *testing.T) {
 		assert.Equal(t, []string{"purge:" + trashRootItem, "DELETE:/api/v1/files/" + trashMissing + "/purge"}, calls())
 	})
 
-	t.Run("listing 404", func(t *testing.T) {
-		_, err := f.listFilesByParent(ctx, trashMissing, "trashed")
-		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
-		calls()
-	})
-
 	t.Run("argument validation", func(t *testing.T) {
+		f, calls := trashFixture(t, false)
 		for _, args := range [][]string{nil, {"a", "b"}, {"../x"}} {
 			_, err := f.Command(ctx, "restore", args, nil)
 			assert.Error(t, err)

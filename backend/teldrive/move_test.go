@@ -3,6 +3,7 @@ package teldrive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -73,43 +74,61 @@ func moveFixture(t *testing.T, collision bool, failPatch, failMove func(n int) b
 	}
 }
 
-func never(int) bool  { return false }
-func always(int) bool { return true }
+func failNever(int) bool  { return false }
+func failAlways(int) bool { return true }
+
+// apiErrorCodes collects the code of every apiError in err's tree.
+func apiErrorCodes(err error) []string {
+	var codes []string
+	var walk func(error)
+	walk = func(err error) {
+		var apiErr *apiError
+		switch e := err.(type) {
+		case nil:
+		case interface{ Unwrap() []error }:
+			for _, inner := range e.Unwrap() {
+				walk(inner)
+			}
+		default:
+			if errors.As(err, &apiErr) {
+				codes = append(codes, apiErr.Code)
+			}
+		}
+	}
+	walk(err)
+	return codes
+}
 
 func TestMoveToRollsBackAfterSecondStepFails(t *testing.T) {
 	t.Run("rename then move", func(t *testing.T) {
-		f, calls := moveFixture(t, true, never, always)
+		f, calls := moveFixture(t, true, failNever, failAlways)
 		err := f.moveTo(context.Background(), "file-id", "old", "new", moveSrcDir, moveDstDir)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "move_failed")
-		assert.NotContains(t, err.Error(), "rename_failed")
+		assert.Equal(t, []string{"move_failed"}, apiErrorCodes(err))
 		assert.Equal(t, []string{"rename:new", "move:" + moveDstDir, "rename:old"}, calls())
 	})
 	t.Run("move then rename", func(t *testing.T) {
-		f, calls := moveFixture(t, false, always, never)
+		f, calls := moveFixture(t, false, failAlways, failNever)
 		err := f.moveTo(context.Background(), "file-id", "old", "new", moveSrcDir, moveDstDir)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "rename_failed")
-		assert.NotContains(t, err.Error(), "move_failed")
+		assert.Equal(t, []string{"rename_failed"}, apiErrorCodes(err))
 		assert.Equal(t, []string{"move:" + moveDstDir, "rename:new", "move:" + moveSrcDir}, calls())
 	})
 }
 
 func TestMoveToReportsRollbackFailure(t *testing.T) {
 	t.Run("rename then move", func(t *testing.T) {
-		f, calls := moveFixture(t, true, func(n int) bool { return n == 2 }, always)
+		f, calls := moveFixture(t, true, func(n int) bool { return n == 2 }, failAlways)
 		err := f.moveTo(context.Background(), "file-id", "old", "new", moveSrcDir, moveDstDir)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "move_failed")
-		assert.Contains(t, err.Error(), "rename_failed")
+		assert.Equal(t, []string{"move_failed", "rename_failed"}, apiErrorCodes(err))
 		assert.Equal(t, []string{"rename:new", "move:" + moveDstDir, "rename:old"}, calls())
 	})
 	t.Run("move then rename", func(t *testing.T) {
-		f, calls := moveFixture(t, false, always, func(n int) bool { return n == 2 })
+		f, calls := moveFixture(t, false, failAlways, func(n int) bool { return n == 2 })
 		err := f.moveTo(context.Background(), "file-id", "old", "new", moveSrcDir, moveDstDir)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "rename_failed")
-		assert.Contains(t, err.Error(), "move_failed")
+		assert.Equal(t, []string{"rename_failed", "move_failed"}, apiErrorCodes(err))
 		assert.Equal(t, []string{"move:" + moveDstDir, "rename:new", "move:" + moveSrcDir}, calls())
 	})
 }
