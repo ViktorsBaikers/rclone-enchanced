@@ -1383,9 +1383,27 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) (err error) {
 	return err
 }
 
-// findPathID resolves p, a path from the account root, without the cache.
-func (f *Fs) findPathID(ctx context.Context, p string) (string, error) {
-	id := rootID
+// forgetFromTop forgets p, a path from the account root, and its parents, as
+// far as this remote knows them. The root folder itself is resolved again only
+// if it is p or lies in p: a mount stays on it whatever happens below it.
+func (f *Fs) forgetFromTop(p string) {
+	if p == f.root || strings.HasPrefix(f.root, p+"/") {
+		f.dirCache.ForgetPath(p)
+		return
+	}
+	below := p
+	if f.root != "" {
+		var inside bool
+		if below, inside = strings.CutPrefix(p, f.root+"/"); !inside {
+			return
+		}
+	}
+	first, _, _ := strings.Cut(below, "/")
+	f.dirCache.ForgetPath(path.Join(f.root, first))
+}
+
+// findPathID resolves p, a path below the folder id, without the cache.
+func (f *Fs) findPathID(ctx context.Context, id, p string) (string, error) {
 	for leaf := range strings.SplitSeq(p, "/") {
 		var found bool
 		var err error
@@ -1404,13 +1422,22 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		return errors.New("can't purge root directory")
 	}
 	// The cached ID may belong to a folder that another client moved away.
-	directoryID, err := f.findPathID(ctx, root)
+	// A mount follows its root folder by ID, so only the root itself is looked
+	// up from the account root.
+	startID, p := rootID, root
+	if dir != "" {
+		var err error
+		if startID, err = f.dirCache.RootID(ctx, false); err != nil {
+			return err
+		}
+		p = dir
+	}
+	directoryID, err := f.findPathID(ctx, startID, p)
 	if err != nil && err != fs.ErrorDirNotFound {
 		return err
 	}
 	if cached, ok := f.dirCache.Get(dir); ok && cached != directoryID {
-		first, _, _ := strings.Cut(dir, "/")
-		f.dirCache.ForgetPath(path.Join(f.root, first))
+		f.forgetFromTop(root)
 	}
 	if err != nil {
 		return err
@@ -1591,12 +1618,6 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		return &fs.UploadAdmissionError{Err: err}
 	}
 	srcPath, dstPath := path.Join(srcFs.root, srcRemote), path.Join(f.root, dstRemote)
-	forget := func(srcPath, dstPath string) {
-		for _, dc := range []*dircache.DirCache{srcFs.dirCache, f.dirCache} {
-			dc.ForgetPath(srcPath)
-			dc.ForgetPath(dstPath)
-		}
-	}
 	last := f.dirMove.Load()
 	if last == nil || last.srcPath != srcPath || last.dstPath != dstPath ||
 		time.Since(last.failedAt) > unknownDirMoveMaxAge+time.Duration(fs.GetConfig(ctx).RetriesInterval) {
@@ -1642,9 +1663,10 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		if srcID != "" {
 			last = &unknownDirMove{id: srcID}
 		}
-		srcTop, _, _ := strings.Cut(srcPath, "/")
-		dstTop, _, _ := strings.Cut(dstPath, "/")
-		forget(srcTop, dstTop)
+		for _, remote := range []*Fs{srcFs, f} {
+			remote.forgetFromTop(srcPath)
+			remote.forgetFromTop(dstPath)
+		}
 	}
 	if errors.Is(err, fs.ErrorDirNotFound) && last.id != "" {
 		directoryID, leaf, ok, locateErr := last.partLocation(ctx, f)
@@ -1661,7 +1683,10 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	err = f.moveTo(ctx, move.id, move.srcLeaf, move.dstLeaf, move.srcDirectoryID, move.dstDirectoryID)
 	// A failed move may still have been applied, so neither remote may go on
 	// using what it knew about either path.
-	forget(srcPath, dstPath)
+	for _, dc := range []*dircache.DirCache{srcFs.dirCache, f.dirCache} {
+		dc.ForgetPath(srcPath)
+		dc.ForgetPath(dstPath)
+	}
 	if err != nil {
 		move.failedAt = time.Now()
 		f.dirMove.Store(&move)

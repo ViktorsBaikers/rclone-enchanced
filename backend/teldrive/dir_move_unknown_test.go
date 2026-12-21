@@ -673,3 +673,89 @@ func TestDirMoveFailureExpires(t *testing.T) {
 	require.NoError(t, f.DirMove(ctx, f, "top/x", "other/y"))
 	s.requireFiles("other/y/one")
 }
+
+// A mount stays on its root folder, which another client renamed, when a
+// folder rename in it is retried after a lost answer.
+func TestMountKeepsRootAfterUnknownMove(t *testing.T) {
+	ctx := moveContext(t)
+	s := newMoveServer(t, "mnt/old/one", "mnt/keep/two")
+	f := s.remote(ctx, "mnt")
+	opt := vfscommon.Opt
+	opt.PollInterval = 0
+	v := vfs.New(ctx, f, &opt)
+	t.Cleanup(v.Shutdown)
+	_, err := v.Stat("old/one")
+	require.NoError(t, err)
+	s.relocate(s.child("", "mnt").Id, "", "mnt2")
+	s.setOutcome(loseChanges(1, 2))
+	require.Error(t, v.Rename("old", "new"))
+	require.NoError(t, v.Rename("old", "new"))
+	s.requireFiles("mnt2/new/one", "mnt2/keep/two")
+	require.Nil(t, s.child("", "mnt"))
+	_, err = f.NewObject(ctx, "keep/two")
+	require.NoError(t, err)
+}
+
+// The same when the folder comes from a remote with another root.
+func TestRemoteKeepsRootAfterUnknownMoveFromOtherRemote(t *testing.T) {
+	for _, tc := range []struct{ name, root, src, file string }{
+		{"outside the root", "", "in/x", "in/x/one"},
+		{"inside the root", "", "mnt2/x", "mnt/x/one"},
+		{"beside the root", "in", "x", "in/x/one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := moveContext(t)
+			s := newMoveServer(t, tc.file, "mnt/keep/two")
+			dst := s.remote(ctx, "mnt")
+			s.relocate(s.child("", "mnt").Id, "", "mnt2")
+			src := s.remote(ctx, tc.root)
+			s.setOutcome(loseChanges(1, 2))
+			require.Error(t, dst.DirMove(ctx, src, tc.src, "new/x"))
+			err := dst.DirMove(ctx, src, tc.src, "new/x")
+			s.requireFiles("mnt2/new/x/one", "mnt2/keep/two")
+			require.NoError(t, err)
+			require.Nil(t, s.child("", "mnt"))
+			_, err = dst.NewObject(ctx, "keep/two")
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestPurgeInMountWithRenamedRoot(t *testing.T) {
+	newMount := func(t *testing.T) (context.Context, *moveServer, *Fs) {
+		ctx := moveContext(t)
+		s := newMoveServer(t, "mnt/dir/one", "mnt/keep/two")
+		f := s.remote(ctx, "mnt")
+		_, err := f.List(ctx, "dir")
+		require.NoError(t, err)
+		s.relocate(s.child("", "mnt").Id, "", "mnt2")
+		return ctx, s, f
+	}
+	t.Run("new subfolder", func(t *testing.T) {
+		ctx, s, f := newMount(t)
+		for _, remove := range []func(context.Context, string) error{f.Rmdir, f.Purge} {
+			require.NoError(t, f.Mkdir(ctx, "new/sub"))
+			require.NoError(t, remove(ctx, "new/sub"))
+			require.NoError(t, remove(ctx, "new"))
+		}
+		require.Equal(t, 4, s.deletes)
+		s.deletes = 0
+		s.requireFiles("mnt2/dir/one", "mnt2/keep/two")
+		require.Nil(t, s.child(s.child("", "mnt2").Id, "new"))
+	})
+	t.Run("rename file by file", func(t *testing.T) {
+		ctx, s, f := newMount(t)
+		f.features.DirMove = nil
+		require.NoError(t, operations.DirMove(ctx, f, "dir", "renamed"))
+		require.Equal(t, 1, s.deletes)
+		s.deletes = 0
+		s.requireFiles("mnt2/renamed/one", "mnt2/keep/two")
+	})
+	t.Run("stale subfolder", func(t *testing.T) {
+		ctx, s, f := newMount(t)
+		root := s.child("", "mnt2").Id
+		s.relocate(s.child(root, "dir").Id, root, "moved")
+		require.ErrorIs(t, f.Purge(ctx, "dir"), fs.ErrorDirNotFound)
+		s.requireFiles("mnt2/moved/one", "mnt2/keep/two")
+	})
+}
