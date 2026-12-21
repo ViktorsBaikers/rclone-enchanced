@@ -33,8 +33,10 @@ func newGuardedTestObject(t *testing.T, handler http.HandlerFunc) *Object {
 	t.Cleanup(server.Close)
 	ctx := context.Background()
 	f := &Fs{
-		opt:   Options{HashEnabled: true, ChunkSize: defaultChunkSize, GuardedUpload: true},
-		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
+		opt:       Options{HashEnabled: true, ChunkSize: defaultChunkSize, GuardedUpload: true},
+		pacer:     fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
+		openPacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
+		partPacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
 	}
 	f.srv = rest.NewClient(server.Client()).SetRoot(server.URL).SetErrorHandler(errorHandler)
 	f.dirCache = dircache.New("", rootID, f)

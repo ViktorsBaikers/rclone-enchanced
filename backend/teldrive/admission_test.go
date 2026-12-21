@@ -1093,7 +1093,7 @@ func TestB2MixedSourceDiscoveryAdmission(t *testing.T) {
 	ci.MultiThreadStreams, ci.LowLevelRetries = 0, 1
 	x := newB2DiscoveryOracle(t, ctx)
 	x.truncate, x.failNextOpenDiscovery = true, true
-	x.f.pacer.SetRetries(1)
+	setPacerRetries(x.f, 1)
 	root := t.TempDir()
 	modTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	originalBytes := []byte("data")
@@ -1522,7 +1522,7 @@ func b2DiscoveryCase(t *testing.T, mode string) {
 	ci.NoUpdateDirModTime = true
 	x := newB2DiscoveryOracle(t, ctx)
 	x.truncate = mode != "copy_dest_first_present_parent_loss"
-	x.f.pacer.SetRetries(1)
+	setPacerRetries(x.f, 1)
 	root := t.TempDir()
 	sourceName, target := "source.txt", "b"
 	directory := strings.HasPrefix(mode, "directory_")
@@ -1625,7 +1625,7 @@ func b2DiscoveryCase(t *testing.T, mode string) {
 		x.complete = true
 	}
 	if mode == "ordinary_unchanged_transient_controls" {
-		x.f.pacer.SetRetries(2)
+		setPacerRetries(x.f, 2)
 		ci.LowLevelRetries = 2
 	}
 	if mode == "ordinary_unchanged_transient_controls" {
@@ -2018,7 +2018,7 @@ func b2RawDiscoveryCase(t *testing.T, mode string) {
 	ctx, ci := fs.AddConfig(cancelCtx)
 	ci.CommandRunID, ci.LowLevelRetries, ci.MultiThreadStreams, ci.StreamingUploadCutoff = 0, 3, 0, 64
 	x := newB2DiscoveryOracle(t, ctx)
-	x.f.pacer.SetRetries(1)
+	setPacerRetries(x.f, 1)
 	x.truncate = true
 	f := &b2RawDiscoveryFs{Fs: x.f}
 	data := bytes.Repeat([]byte("owned Rcat bytes\n"), 16)
@@ -2116,7 +2116,7 @@ func b2UnscopedCopyFailure(t *testing.T) {
 	ci.CommandRunID, ci.LowLevelRetries, ci.MultiThreadStreams = 0, 2, 0
 	ctx = accounting.WithStatsGroup(ctx, t.Name())
 	x := newB2DiscoveryOracle(t, ctx)
-	x.f.pacer.SetRetries(1)
+	setPacerRetries(x.f, 1)
 	root := t.TempDir()
 	file := filepath.Join(root, "original.txt")
 	require.NoError(t, os.WriteFile(file, []byte("data"), 0600))
@@ -2165,7 +2165,7 @@ func b2UnscopedUploadFailure(t *testing.T) {
 	ctx = accounting.WithStatsGroup(ctx, t.Name())
 	x := newB2DiscoveryOracle(t, ctx)
 	x.truncate = true
-	x.f.pacer.SetRetries(1)
+	setPacerRetries(x.f, 1)
 	root := t.TempDir()
 	file := filepath.Join(root, "source.txt")
 	require.NoError(t, os.WriteFile(file, []byte("data"), 0600))
@@ -2200,7 +2200,7 @@ func b2UnscopedStreamControl(t *testing.T, stream bool) {
 	ctx = accounting.WithStatsGroup(ctx, t.Name())
 	x := newB2DiscoveryOracle(t, ctx)
 	x.complete = true
-	x.f.pacer.SetRetries(1)
+	setPacerRetries(x.f, 1)
 	if !stream {
 		x.f.features.PutStream = nil
 	}

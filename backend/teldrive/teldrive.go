@@ -250,13 +250,18 @@ type Fs struct {
 	opt      Options      // Backend configuration
 	features *fs.Features // Optional feature flags for this backend
 	srv      *rest.Client // HTTP client for API calls
-	pacer    *fs.Pacer    // Rate limiter for API requests
+	pacer    *fs.Pacer    // Rate limiter for metadata API requests
 	sseSrv   *rest.Client // Ordered event stream has its own deadlines
 	sseClock sseClock
 	userId   int64              // Authenticated user ID from session
 	dirCache *dircache.DirCache // Cached directory tree for fast path resolution
 	guarded  *guardedIncarnation
 	listWait func(context.Context, time.Duration) bool // nil waits on a timer; tests inject
+
+	// Separate pacers, so a slow or throttled metadata call cannot stall
+	// reads or part uploads. --max-connections applies to each pacer.
+	openPacer *fs.Pacer // Rate limiter for content opens
+	partPacer *fs.Pacer // Rate limiter for upload part bodies and their origin probe
 }
 
 // Object represents an teldrive object
@@ -456,10 +461,12 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	}
 
 	f := &Fs{
-		name:  name,
-		root:  root,
-		opt:   *opt,
-		pacer: fs.NewPacer(ctx, pacer.NewDefault()),
+		name:      name,
+		root:      root,
+		opt:       *opt,
+		pacer:     fs.NewPacer(ctx, pacer.NewDefault()),
+		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
+		partPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 	}
 
 	f.root = strings.Trim(root, "/")
@@ -1552,7 +1559,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		fs.Debugf(o.fs, "open range: file %s, range %q, status %d, cause %s", o.id, requestRange, status, logCause(err))
 	}()
 
-	err = o.fs.pacer.Call(func() (bool, error) {
+	err = o.fs.openPacer.Call(func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)
 		return shouldRetry(ctx, resp, err)
 	})

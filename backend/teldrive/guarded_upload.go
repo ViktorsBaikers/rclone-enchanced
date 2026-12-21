@@ -353,7 +353,7 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 	}
 	intent := &guardedIntent{incarnation: proof.RecoveryIncarnation, createKey: proof.AdmissionKey}
 	object := &Object{fs: f}
-	session, err := object.getGuardedUploadSession(ctx, proof.SessionID, intent, true)
+	session, err := object.getGuardedUploadSession(ctx, f.pacer, proof.SessionID, intent, true)
 	if err != nil {
 		return result, f.noteGuardedError(err)
 	}
@@ -692,7 +692,7 @@ func (f *Fs) getFileByID(ctx context.Context, id string) (*api.FileInfo, error) 
 
 func (o *Object) selectedGuardedUploadInfo(ctx context.Context, uploadID string, intent *guardedIntent, request api.UploadCreateRequest, leaf, directoryID string, admission *uploadAdmission) (*uploadInfo, error) {
 	version := admission.selectionVersion()
-	session, err := o.getGuardedUploadSession(ctx, uploadID, intent, false)
+	session, err := o.getGuardedUploadSession(ctx, o.fs.pacer, uploadID, intent, false)
 	if err != nil {
 		return nil, err
 	}
@@ -708,11 +708,11 @@ func (o *Object) selectedGuardedUploadInfo(ctx context.Context, uploadID string,
 
 // getGuardedUploadSession probes the guarded status route. uploadOrigin makes
 // the request against the alternate upload host that will receive part bodies.
-func (o *Object) getGuardedUploadSession(ctx context.Context, uploadID string, intent *guardedIntent, uploadOrigin bool) (*api.UploadSession, error) {
+func (o *Object) getGuardedUploadSession(ctx context.Context, pacer *fs.Pacer, uploadID string, intent *guardedIntent, uploadOrigin bool) (*api.UploadSession, error) {
 	opts := o.guardedStatusOpts(uploadID, intent, uploadOrigin)
 	var session api.UploadSession
 	var resp *http.Response
-	err := o.fs.pacer.Call(func() (bool, error) {
+	err := pacer.Call(func() (bool, error) {
 		var callErr error
 		var response uploadSessionResponse
 		response, resp, callErr = callUploadResponse[uploadSessionResponse](ctx, o.fs.srv, &opts, nil)
@@ -745,9 +745,9 @@ func (o *Object) guardedStatusOpts(uploadID string, intent *guardedIntent, uploa
 }
 
 // probeGuardedPartOrigin rechecks the guard at the origin that will receive
-// the part body.
+// the part body. It is paced with the part, not with metadata calls.
 func (o *Object) probeGuardedPartOrigin(ctx context.Context, uploadID string, intent *guardedIntent) error {
-	session, err := o.getGuardedUploadSession(ctx, uploadID, intent, true)
+	session, err := o.getGuardedUploadSession(ctx, o.fs.partPacer, uploadID, intent, true)
 	if err != nil {
 		return err
 	}

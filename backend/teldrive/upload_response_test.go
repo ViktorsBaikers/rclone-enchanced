@@ -81,7 +81,7 @@ func TestB2LegacyResumeHint(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 				}
 			})
-			o.fs.pacer.SetRetries(1)
+			setPacerRetries(o.fs, 1)
 			source := noHashSource{object.NewStaticObjectInfo("file.txt", modTime, 0, true, nil, nil)}
 			info, err := o.prepareUpload(ctx, "file.txt", source)
 			if mode == "listing_failure" || mode == "adoption_store_failure" {
@@ -289,7 +289,7 @@ func TestB2UploadResponseBoundary(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 				}
 			})
-			o.fs.pacer.SetRetries(2)
+			setPacerRetries(o.fs, 2)
 			source := noHashSource{object.NewStaticObjectInfo("file.txt", modTime, 0, true, nil, nil)}
 			completionCase := strings.Contains(mode, "result_") || strings.Contains(mode, "completion")
 			if completionCase {

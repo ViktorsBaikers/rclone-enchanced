@@ -160,7 +160,7 @@ func newB2SyncOracle(t *testing.T, ctx context.Context) *b2SyncOracle {
 	t.Cleanup(server.Close)
 	t.Cleanup(func() { x.releaseOnce.Do(func() { close(x.release) }) })
 	x.f.srv = rest.NewClient(server.Client()).SetRoot(server.URL).SetErrorHandler(errorHandler)
-	x.f.pacer.SetRetries(1)
+	setPacerRetries(x.f, 1)
 	return x
 }
 

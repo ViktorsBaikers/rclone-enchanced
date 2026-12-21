@@ -725,7 +725,7 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		Reset()
 		BlockHashes() []byte
 	})
-	err := o.fs.pacer.Call(func() (bool, error) {
+	err := o.fs.partPacer.Call(func() (bool, error) {
 		if attempt > 0 {
 			seeker, ok := reader.(io.Seeker)
 			if !ok {
