@@ -667,6 +667,27 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 // listRestartBase is the first ListP restart delay; it doubles up to 1s.
 const listRestartBase = 50 * time.Millisecond
 
+// retryNamespace reruns lookup when a namespace event crossed it, at most
+// postUploadLookupAttempts times in all. lookup must not mutate the remote.
+func (f *Fs) retryNamespace(ctx context.Context, lookup func() error) error {
+	wait := f.listWait
+	if wait == nil {
+		wait = waitSSE
+	}
+	for attempt := 1; ; attempt++ {
+		err := lookup()
+		if !errors.Is(err, dircache.ErrNamespaceChanged) || attempt >= postUploadLookupAttempts {
+			return err
+		}
+		if fserrors.ContextError(ctx, &err) {
+			return err
+		}
+		if !wait(ctx, listRestartBase<<(attempt-1)) {
+			return cmp.Or(ctx.Err(), context.Canceled)
+		}
+	}
+}
+
 // listEpoch reads every page of dir, failing with ErrNamespaceChanged if a
 // namespace event or a content change of dir lands before the listing completes.
 func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
@@ -879,7 +900,15 @@ func (f *Fs) newObjectWithInfo(_ context.Context, remote string, info *api.FileI
 
 // NewObject finds the Object at remote.  If it can't be found it
 // returns the error fs.ErrorObjectNotFound.
-func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+func (f *Fs) NewObject(ctx context.Context, remote string) (o fs.Object, err error) {
+	err = f.retryNamespace(ctx, func() (err error) {
+		o, err = f.newObject(ctx, remote)
+		return err
+	})
+	return o, err
+}
+
+func (f *Fs) newObject(ctx context.Context, remote string) (fs.Object, error) {
 	epoch := f.dirCache.NamespaceEpoch()
 	if err := f.reconcileDiscovery(ctx, remote, false); err != nil {
 		return nil, err
@@ -1100,7 +1129,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	if !ok || original.id == "" {
 		return uploaded, errAdmissionUnresolved
 	}
-	resolved, err := f.NewObject(ctx, src.Remote())
+	resolved, err := f.newObject(ctx, src.Remote()) // lookupAcknowledgedUpload owns the retry
 	if errors.Is(err, dircache.ErrNamespaceChanged) {
 		resolved, err = f.lookupAcknowledgedUpload(ctx, src.Remote())
 	}
@@ -1352,16 +1381,17 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			return nil, &fs.UploadAdmissionError{Err: err}
 		}
 	}
-	if err := f.reconcileAdmissions(ctx, srcObj.fs, src.Remote(), remote, false); err != nil {
-		return nil, &fs.UploadAdmissionError{Err: err}
-	}
-
-	srcLeaf, srcParentID, err := srcObj.fs.dirCache.FindPath(ctx, src.Remote(), false)
-	if err != nil {
-		return nil, err
-	}
-
-	dstLeaf, directoryID, err := f.dirCache.FindPath(ctx, remote, true)
+	var srcLeaf, srcParentID, dstLeaf, directoryID string
+	err := f.retryNamespace(ctx, func() (err error) {
+		if err := f.reconcileAdmissions(ctx, srcObj.fs, src.Remote(), remote, false); err != nil {
+			return &fs.UploadAdmissionError{Err: err}
+		}
+		if srcLeaf, srcParentID, err = srcObj.fs.dirCache.FindPath(ctx, src.Remote(), false); err != nil {
+			return err
+		}
+		dstLeaf, directoryID, err = f.dirCache.FindPath(ctx, remote, true)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1370,7 +1400,8 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, err
 	}
-	f.dirCache.FlushDir(src.Remote())
+	// A file move changes no directory alias; only both parents' fences move.
+	f.dirCache.BumpDir(srcParentID, directoryID)
 	newObj := *srcObj
 	newObj.remote = remote
 	newObj.fs = f
@@ -1394,7 +1425,11 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if err := f.reconcileAdmissions(ctx, srcFs, srcRemote, dstRemote, true); err != nil {
 		return &fs.UploadAdmissionError{Err: err}
 	}
-	srcID, srcDirectoryID, srcLeaf, dstDirectoryID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
+	var srcID, srcDirectoryID, srcLeaf, dstDirectoryID, dstLeaf string
+	err := f.retryNamespace(ctx, func() (err error) {
+		srcID, srcDirectoryID, srcLeaf, dstDirectoryID, dstLeaf, err = f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
+		return err
+	})
 	if err != nil {
 		return err
 	}

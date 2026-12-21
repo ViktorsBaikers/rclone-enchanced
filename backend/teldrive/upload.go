@@ -187,16 +187,18 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	if selected.request == nil {
 		// Inspect an existing parent before adoption; create a missing path only
 		// when no compatible session can already identify that destination.
-		leaf, directoryID, pathErr := o.fs.dirCache.FindPath(ctx, remote, false)
-		existingParent := pathErr == nil
+		var leaf, directoryID string
+		var existingParent bool
+		pathErr := o.fs.retryNamespace(ctx, func() (err error) {
+			leaf, directoryID, err = o.fs.dirCache.FindPath(ctx, remote, false)
+			existingParent = err == nil
+			if errors.Is(err, fs.ErrorDirNotFound) {
+				leaf, directoryID, err = o.fs.dirCache.FindPath(ctx, remote, true)
+			}
+			return err
+		})
 		if pathErr != nil {
-			if !errors.Is(pathErr, fs.ErrorDirNotFound) {
-				return nil, pathErr
-			}
-			leaf, directoryID, pathErr = o.fs.dirCache.FindPath(ctx, remote, true)
-			if pathErr != nil {
-				return nil, pathErr
-			}
+			return nil, pathErr
 		}
 		request := api.UploadCreateRequest{
 			ParentId: requestParentID(directoryID), Name: o.fs.opt.Enc.FromStandardName(leaf),

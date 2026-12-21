@@ -103,7 +103,7 @@ func b3StreamFixture(t *testing.T, root string, catalog http.HandlerFunc) (*Fs, 
 			return
 		case "/api/v1/events":
 		default:
-			if catalog != nil && (r.URL.Path == "/api/v1/files" || strings.HasPrefix(r.URL.Path, "/api/v1/uploads/guarded/")) {
+			if catalog != nil && (r.URL.Path == "/api/v1/files" || strings.HasPrefix(r.URL.Path, "/api/v1/files/") || strings.HasPrefix(r.URL.Path, "/api/v1/uploads/guarded/")) {
 				catalog(w, r)
 			} else {
 				w.WriteHeader(http.StatusNotFound)
