@@ -569,7 +569,10 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 		change.kind = fs.EntryDirectory
 	}
 	resource := strings.ToLower(event.ResourceID)
-	sides := [2]json.RawMessage{event.Payload.Before, event.Payload.After}
+	sides := [2]json.RawMessage{event.Before, event.After}
+	if sides[0] == nil && sides[1] == nil {
+		sides = [2]json.RawMessage{event.Payload.Before, event.Payload.After}
+	}
 	locations := [2]orderedLocation{f.orderedLocation(sides[0]), f.orderedLocation(sides[1])}
 	change.scope = f.dirCache.InvalidateNamespace(func(view dircache.NamespaceView) fs.ChangeScope {
 		mountRoot := view.RootID()

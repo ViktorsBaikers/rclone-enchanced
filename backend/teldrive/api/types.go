@@ -220,4 +220,8 @@ type EventEnvelope struct {
 	ResourceID   string       `json:"resourceId,omitempty"`
 	Generation   *int64       `json:"generation,omitempty"`
 	Payload      EventPayload `json:"payload"`
+	// Before and After are where the server sends the location sides;
+	// Payload.Before/After are read only for older frames.
+	Before json.RawMessage `json:"before,omitempty"`
+	After  json.RawMessage `json:"after,omitempty"`
 }

@@ -55,6 +55,12 @@ func b3Data(position int, event, resource, payload string) string {
 	return fmt.Sprintf("id: %s\nevent: %s\ndata: {\"version\":1,\"occurredAt\":\"2026-01-01T00:00:00Z\",\"resourceType\":\"file\",\"resourceId\":%q,\"payload\":{%s}}\n\n", b3Cursor(position), event, resource, payload)
 }
 
+// b3ServerData is a frame in the exact shape teldrive orderedEventFrame writes:
+// the location sides sit at the envelope top level, the payload holds only the row.
+func b3ServerData(position int, event, resource, kind, parentID, name, sides string) string {
+	return fmt.Sprintf("id: %s\nevent: %s\ndata: {\"version\":1,\"occurredAt\":\"2026-01-01T00:00:00Z\",\"resourceType\":\"file\",\"resourceId\":%q,\"generation\":1,\"payload\":{\"kind\":%q,\"name\":%q,\"status\":\"active\",\"parentId\":%q}%s}\n\n", b3Cursor(position), event, resource, kind, name, parentID, sides)
+}
+
 func b3Event(position int, name string) string {
 	resource := fmt.Sprintf("33333333-3333-4333-8333-%012d", position)
 	return b3Data(position, "file.created", resource, `"kind":"folder","after":`+b3Location("", name))
@@ -1059,6 +1065,16 @@ func TestFileEventDoesNotMoveGlobalEpoch(t *testing.T) {
 	assert.Equal(t, b3Left, id)
 }
 
+func TestServerFrameFileEventBumpsOnlyParent(t *testing.T) {
+	f, stream, applied := b3EpochFixture(t)
+	global, left, right := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpoch(b3Left), f.dirCache.DirEpoch(b3Right)
+	stream.send(t, b3ServerData(11, "file.created", b3Resource, "file", b3Left, "new", `,"after":`+b3Location(b3Left, "new")))
+	require.Equal(t, fs.ChangeScope{Parents: []string{"left"}}, b3Receive(t, applied))
+	assert.Equal(t, global, f.dirCache.NamespaceEpoch())
+	assert.Equal(t, left+1, f.dirCache.DirEpoch(b3Left))
+	assert.Equal(t, right, f.dirCache.DirEpoch(b3Right))
+}
+
 func TestFileMoveBumpsBothParents(t *testing.T) {
 	f, stream, applied := b3EpochFixture(t)
 	global, left, mount := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpoch(b3Left), f.dirCache.DirEpoch(b3Mount)
@@ -1076,13 +1092,18 @@ func TestFileMoveBumpsBothParents(t *testing.T) {
 func TestFolderEventMovesGlobalEpoch(t *testing.T) {
 	for _, tc := range []struct{ name, event, payload string }{
 		{"folder_created", "file.created", `"kind":"folder","after":` + b3Location(b3Left, "new")},
+		{"server_folder_created", "", b3ServerData(11, "file.created", b3Resource, "folder", b3Left, "new", `,"after":`+b3Location(b3Left, "new"))},
 		{"ambiguous_unknown_kind", "file.created", `"kind":"link","after":` + b3Location(b3Left, "new")},
 		{"ambiguous_missing_parent", "file.updated", `"kind":"file","before":{"name":"old"},"after":` + b3Location(b3Left, "new")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, stream, applied := b3EpochFixture(t)
 			global := f.dirCache.NamespaceEpoch()
-			stream.send(t, b3Data(11, tc.event, b3Resource, tc.payload))
+			frame := tc.payload
+			if tc.event != "" {
+				frame = b3Data(11, tc.event, b3Resource, tc.payload)
+			}
+			stream.send(t, frame)
 			b3Receive(t, applied)
 			assert.NotEqual(t, global, f.dirCache.NamespaceEpoch())
 		})
