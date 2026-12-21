@@ -51,8 +51,8 @@ func (f *Fs) ScopedChangeNotify(ctx context.Context, notify func(fs.ChangeScope)
 
 func (f *Fs) changeNotifyLoop(ctx context.Context, notify func(orderedChange) error, poll <-chan time.Duration) {
 	var cancel context.CancelFunc
-	var done <-chan bool
-	var enabled, denied bool
+	var done <-chan struct{}
+	var enabled bool
 	defer func() {
 		if cancel != nil {
 			cancel()
@@ -70,15 +70,15 @@ func (f *Fs) changeNotifyLoop(ctx context.Context, notify func(orderedChange) er
 			if !enabled && cancel != nil {
 				cancel()
 			}
-		case denied = <-done:
+		case <-done:
 			cancel()
 			cancel, done = nil, nil
 		}
-		if ctx.Err() == nil && done == nil && enabled && !denied {
+		if ctx.Err() == nil && done == nil && enabled {
 			workerCtx, stop := context.WithCancel(ctx)
-			finished := make(chan bool, 1)
+			finished := make(chan struct{})
 			cancel, done = stop, finished
-			go func() { finished <- f.runOrderedSSE(workerCtx, notify) }()
+			go func() { f.runOrderedSSE(workerCtx, notify); close(finished) }()
 		}
 	}
 }
@@ -183,18 +183,8 @@ func sseRetryDelay(failures int, attempt sseAttemptResult) time.Duration {
 	return min(max(local, attempt.retryAfter), sseRetryCap)
 }
 
-func sseRetryAfter(value string) time.Duration {
-	if seconds, ok := decimal(value); ok {
-		return time.Duration(min(seconds, int64(sseRetryCap/time.Second))) * time.Second
-	}
-	if date, err := http.ParseTime(value); err == nil {
-		return min(max(time.Until(date), 0), sseRetryCap)
-	}
-	return 0
-}
-
 // runOrderedSSE retries ordered SSE connections until ctx is canceled.
-func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error) bool {
+func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error) {
 	var cursor sseCursor
 	var outage sseOutage
 	failures := 0
@@ -212,7 +202,7 @@ func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error
 		hadCursor := cursor.token != ""
 		attempt := f.readOrderedSSE(ctx, notify, &cursor, proof)
 		if ctx.Err() != nil {
-			return false
+			return
 		}
 		switch attempt.outcome {
 		case sseAuth:
@@ -231,10 +221,9 @@ func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error
 		failures = min(failures+1, 5)
 		fs.LogPrintfCtx(ctx, fs.LogLevelDebug, nil, "TelDrive SSE retry: %s (HTTP %d), delay %s", attempt.outcome, attempt.status, delay)
 		if !wait(ctx, delay) {
-			return false
+			return
 		}
 	}
-	return false
 }
 
 type sseCursor struct {
@@ -300,7 +289,7 @@ func (f *Fs) readOrderedSSE(ctx context.Context, notify func(orderedChange) erro
 		return result
 	}
 	result.status = resp.StatusCode
-	result.retryAfter = sseRetryAfter(resp.Header.Get("Retry-After"))
+	result.retryAfter, _ = retryAfter(resp)
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		result.outcome = sseAuth

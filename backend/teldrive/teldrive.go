@@ -384,13 +384,35 @@ var retryErrorCodes = []int{
 	509, // Bandwidth Limit Exceeded
 }
 
+const retryAfterCap = 30 * time.Second
+
 // shouldRetry returns a boolean as to whether this resp and err
 // deserve to be retried.  It returns the err as a convenience
 func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, error) {
 	if fserrors.ContextError(ctx, &err) {
 		return false, err
 	}
+	if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+		if delay, ok := retryAfter(resp); ok {
+			return true, pacer.RetryAfterError(err, delay)
+		}
+	}
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
+}
+
+// retryAfter parses Retry-After as seconds or an HTTP-date, capped at retryAfterCap.
+func retryAfter(resp *http.Response) (time.Duration, bool) {
+	if resp == nil {
+		return 0, false
+	}
+	value := resp.Header.Get("Retry-After")
+	if seconds, ok := decimal(value); ok {
+		return time.Duration(min(seconds, int64(retryAfterCap/time.Second))) * time.Second, true
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return min(max(time.Until(date), 0), retryAfterCap), true
+	}
+	return 0, false
 }
 
 // alignChunkSize rounds the chunk size to the nearest 16MB multiple
@@ -403,10 +425,6 @@ func alignChunkSize(cs fs.SizeSuffix) fs.SizeSuffix {
 	alignedSize := min(((chunkSizeBytes+blockSize/2)/blockSize)*blockSize, int64(maxChunkSize))
 
 	return fs.SizeSuffix(alignedSize)
-}
-
-func Ptr[T any](t T) *T {
-	return &t
 }
 
 // NewFs makes a new Fs object from the path
@@ -448,7 +466,8 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		CanHaveEmptyDirectories: true,
 		ReadMimeType:            true,
 		WriteMimeType:           true,
-		ChunkWriterDoesntSeek:   true,
+		// Upload hashes the body in one pass; the seek only measures size and rewinds on retry.
+		ChunkWriterDoesntSeek: true,
 	}).Fill(ctx, f)
 
 	client := fshttp.NewClient(ctx)
@@ -1626,7 +1645,7 @@ func (o *Object) Storable() bool {
 func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	modTime = modTime.UTC().Truncate(o.fs.Precision())
 	updateInfo := &api.UpdateFileInformation{
-		ModTime: Ptr(modTime),
+		ModTime: &modTime,
 	}
 	err := o.fs.updateFileInformation(ctx, updateInfo, o.id)
 	if err != nil {

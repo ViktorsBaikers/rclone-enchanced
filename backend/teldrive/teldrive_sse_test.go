@@ -600,13 +600,14 @@ func b3WireWorker(t *testing.T, notify func(orderedChange) error) (<-chan b3Wire
 	t.Cleanup(cancel)
 	applied, done := make(chan fs.ChangeScope, 16), make(chan bool, 1)
 	go func() {
-		done <- f.runOrderedSSE(ctx, func(change orderedChange) error {
+		f.runOrderedSSE(ctx, func(change orderedChange) error {
 			applied <- change.scope
 			if notify != nil {
 				return notify(change)
 			}
 			return nil
 		})
+		done <- false
 	}()
 	return attempts, applied, done, cancel, clock
 }
