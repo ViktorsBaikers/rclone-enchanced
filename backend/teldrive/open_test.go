@@ -259,7 +259,7 @@ func newVersionedObject(t *testing.T, hash string, replies []versionedReply, ifR
 		if reply.etag != "" {
 			w.Header().Set("ETag", reply.etag)
 		}
-		if reply.status == http.StatusOK {
+		if reply.status == http.StatusOK || r.Header.Get("Range") == "" {
 			w.Header().Set("Content-Length", "10")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, "0123456789")
@@ -415,15 +415,28 @@ func TestOpenStopsOnCancel(t *testing.T) {
 }
 
 func TestOpenShortBodyIsAnError(t *testing.T) {
-	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "100")
-		_, _ = io.WriteString(w, strings.Repeat("x", 40))
-	})
-	o.id, o.size = "file-id", 100
-	rc, err := o.Open(context.Background())
-	require.NoError(t, err)
-	defer func() { _ = rc.Close() }()
-	body, err := io.ReadAll(rc)
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	assert.Len(t, body, 40)
+	for name, test := range map[string]struct {
+		status       int
+		contentRange string
+		body         string
+		options      []fs.OpenOption
+	}{
+		"full read":  {status: http.StatusOK, body: strings.Repeat("x", 40)},
+		"range read": {status: http.StatusPartialContent, contentRange: "bytes 10-59/100", body: strings.Repeat("x", 20), options: []fs.OpenOption{&fs.RangeOption{Start: 10, End: 59}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+				if test.contentRange != "" {
+					w.Header().Set("Content-Range", test.contentRange)
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(test.body)))
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			})
+			o.id, o.size = "file-id", 100
+			rc, err := o.Open(context.Background(), test.options...)
+			require.Error(t, err)
+			assert.Nil(t, rc)
+		})
+	}
 }

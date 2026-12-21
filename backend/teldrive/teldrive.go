@@ -1489,6 +1489,10 @@ func checkContentVersion(resp *http.Response, expected, requestRange string) err
 // partial body can never be read as if it started at the requested offset.
 func validateRangeResponse(resp *http.Response, requestRange string, size int64) error {
 	if requestRange == "" {
+		// A truthful but short Content-Length would otherwise end in a clean EOF.
+		if size >= 0 && resp.ContentLength >= 0 && resp.ContentLength != size {
+			return fmt.Errorf("Content-Length %d does not match object size %d", resp.ContentLength, size)
+		}
 		return nil
 	}
 	if resp.StatusCode == http.StatusPartialContent && resp.Header.Get("Content-Range") == "" {
