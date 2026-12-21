@@ -25,7 +25,6 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -272,11 +271,6 @@ type Object struct {
 	generation    int64  // authoritative file generation
 	guardedResult *api.GuardedFileEntry
 	guardedEpoch  uint64 // namespace epoch captured before the completing request
-
-	// contentETag holds the first content ETag (string) served for this
-	// object; later reads must match it so range reads never mix content
-	// versions. atomic.Value, not atomic.Pointer: Update and Move copy Object.
-	contentETag atomic.Value
 }
 
 type apiError struct {
@@ -1441,7 +1435,12 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 			requestRange = value
 		}
 	}
-	expected, _ := o.contentETag.Load().(string)
+	// The server's content ETag is the quoted content hash; generation ETags
+	// of hash-less files also move on metadata edits, so those stay unbound.
+	var expected string
+	if o.hash != "" {
+		expected = `"` + o.hash + `"`
+	}
 	if requestRange != "" && expected != "" {
 		opts.ExtraHeaders = map[string]string{"If-Range": expected}
 	}
@@ -1454,7 +1453,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if err != nil {
 		return nil, err
 	}
-	if err := o.checkContentVersion(resp, expected, requestRange); err != nil {
+	if err := checkContentVersion(resp, expected, requestRange); err != nil {
 		_ = resp.Body.Close()
 		return nil, err
 	}
@@ -1465,23 +1464,17 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	return resp.Body, nil
 }
 
-// checkContentVersion binds the object to the first ETag it is served and
-// rejects any later response from another content version. A 200 to a range
-// request that carried If-Range means the server saw a different version.
-func (o *Object) checkContentVersion(resp *http.Response, expected, requestRange string) error {
-	etag := resp.Header.Get("ETag")
-	if expected == "" && etag != "" && o.contentETag.CompareAndSwap(nil, etag) {
+// checkContentVersion rejects a response from a content version other than
+// expected. A 200 to a range request that carried If-Range means the server
+// saw a different version. A missing ETag is accepted.
+func checkContentVersion(resp *http.Response, expected, requestRange string) error {
+	if expected == "" {
 		return nil
 	}
-	if expected == "" {
-		expected, _ = o.contentETag.Load().(string)
-		if expected == "" {
-			return nil
-		}
-	} else if requestRange != "" && resp.StatusCode == http.StatusOK {
+	if requestRange != "" && resp.StatusCode == http.StatusOK {
 		return fserrors.NoRetryError(errContentChanged)
 	}
-	if etag != expected {
+	if etag := resp.Header.Get("ETag"); etag != "" && etag != expected {
 		return fserrors.NoRetryError(errContentChanged)
 	}
 	return nil
@@ -1715,7 +1708,6 @@ func (o *Object) applyFileInfo(info *api.FileInfo) {
 	o.mimeType = info.MimeType
 	o.hash = fileHashValue(info.Hash)
 	o.generation = info.Generation
-	o.contentETag = atomic.Value{}
 }
 
 func setParentParameter(values url.Values, parentID string) {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
@@ -243,10 +244,14 @@ type versionedReply struct {
 	status int
 }
 
-func newVersionedObject(t *testing.T, replies []versionedReply, ifRanges *[]string) *Object {
+func newVersionedObject(t *testing.T, hash string, replies []versionedReply, ifRanges *[]string) *Object {
 	t.Helper()
 	var calls int
 	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		*ifRanges = append(*ifRanges, r.Header.Get("If-Range"))
 		reply := replies[min(calls, len(replies)-1)]
 		calls++
@@ -266,6 +271,7 @@ func newVersionedObject(t *testing.T, replies []versionedReply, ifRanges *[]stri
 	})
 	o.id = "file-id"
 	o.size = 10
+	o.hash = hash
 	return o
 }
 
@@ -273,30 +279,32 @@ func openRange(o *Object) (io.ReadCloser, error) {
 	return o.Open(context.Background(), &fs.RangeOption{Start: 3, End: 6})
 }
 
-func TestOpenSendsIfRangeAfterFirstResponse(t *testing.T) {
+func requireOpenRange(t *testing.T, o *Object) {
+	t.Helper()
+	rc, err := openRange(o)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+}
+
+func TestOpenSendsIfRangeWithContentHash(t *testing.T) {
 	var ifRanges []string
-	o := newVersionedObject(t, []versionedReply{{etag: `"A"`}}, &ifRanges)
-	for range 2 {
-		rc, err := openRange(o)
-		require.NoError(t, err)
-		require.NoError(t, rc.Close())
-	}
-	assert.Equal(t, []string{"", `"A"`}, ifRanges)
+	o := newVersionedObject(t, "h1", []versionedReply{{etag: `"h1"`}}, &ifRanges)
+	requireOpenRange(t, o)
+	rc, err := o.Open(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, []string{`"h1"`, ""}, ifRanges)
 }
 
 func TestOpenRejectsChangedContentVersion(t *testing.T) {
-	for name, second := range map[string]versionedReply{
-		"partial with new etag":           {etag: `"B"`, status: http.StatusPartialContent},
-		"full body when if-range differs": {etag: `"B"`, status: http.StatusOK},
-		"etag dropped":                    {status: http.StatusPartialContent},
+	for name, reply := range map[string]versionedReply{
+		"partial with other hash":   {etag: `"h2"`, status: http.StatusPartialContent},
+		"full body with other hash": {etag: `"h2"`, status: http.StatusOK},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var ifRanges []string
-			o := newVersionedObject(t, []versionedReply{{etag: `"A"`}, second}, &ifRanges)
+			o := newVersionedObject(t, "h1", []versionedReply{reply}, &ifRanges)
 			rc, err := openRange(o)
-			require.NoError(t, err)
-			require.NoError(t, rc.Close())
-			rc, err = openRange(o)
 			assert.ErrorIs(t, err, errContentChanged)
 			assert.False(t, fserrors.IsRetryError(err))
 			assert.Nil(t, rc)
@@ -306,40 +314,45 @@ func TestOpenRejectsChangedContentVersion(t *testing.T) {
 
 func TestOpenRejectsFullBodyWhenIfRangeMismatched(t *testing.T) {
 	var ifRanges []string
-	o := newVersionedObject(t, []versionedReply{{etag: `"A"`}, {etag: `"A"`, status: http.StatusOK}}, &ifRanges)
+	o := newVersionedObject(t, "h1", []versionedReply{{etag: `"h1"`, status: http.StatusOK}}, &ifRanges)
 	rc, err := openRange(o)
-	require.NoError(t, err)
-	require.NoError(t, rc.Close())
-	rc, err = openRange(o)
 	assert.ErrorIs(t, err, errContentChanged)
 	assert.Nil(t, rc)
 }
 
 func TestOpenAcceptsMissingETag(t *testing.T) {
 	var ifRanges []string
-	o := newVersionedObject(t, []versionedReply{{}}, &ifRanges)
-	for range 2 {
-		rc, err := openRange(o)
-		require.NoError(t, err)
-		require.NoError(t, rc.Close())
-	}
+	o := newVersionedObject(t, "h1", []versionedReply{{}}, &ifRanges)
+	requireOpenRange(t, o)
+	requireOpenRange(t, o)
+}
+
+func TestOpenHashlessObjectIgnoresGenerationChange(t *testing.T) {
+	var ifRanges []string
+	o := newVersionedObject(t, "", []versionedReply{{etag: `"1"`}, {etag: `"2"`}}, &ifRanges)
+	requireOpenRange(t, o)
+	requireOpenRange(t, o)
 	assert.Equal(t, []string{"", ""}, ifRanges)
+}
+
+func TestOpenAfterMoveAndSetModTimeSucceeds(t *testing.T) {
+	var ifRanges []string
+	o := newVersionedObject(t, "h1", []versionedReply{{etag: `"h1"`}}, &ifRanges)
+	requireOpenRange(t, o)
+	moved, err := o.fs.Move(context.Background(), o, "renamed.txt")
+	require.NoError(t, err)
+	requireOpenRange(t, moved.(*Object))
+	require.NoError(t, o.SetModTime(context.Background(), time.Now()))
+	requireOpenRange(t, o)
+	assert.Equal(t, []string{`"h1"`, `"h1"`, `"h1"`}, ifRanges)
 }
 
 func TestOpenNewObjectAfterChangeSucceeds(t *testing.T) {
 	var ifRanges []string
-	o := newVersionedObject(t, []versionedReply{{etag: `"A"`}, {etag: `"B"`}}, &ifRanges)
-	rc, err := openRange(o)
-	require.NoError(t, err)
-	require.NoError(t, rc.Close())
-	fresh := &Object{fs: o.fs, remote: o.remote, id: o.id, size: o.size}
-	rc, err = openRange(fresh)
-	require.NoError(t, err)
-	require.NoError(t, rc.Close())
-	o.applyFileInfo(&api.FileInfo{Id: o.id, Size: o.size})
-	rc, err = openRange(o)
-	require.NoError(t, err, "a re-published object starts a new content version")
-	require.NoError(t, rc.Close())
+	o := newVersionedObject(t, "h1", []versionedReply{{etag: `"h2"`}}, &ifRanges)
+	_, err := openRange(o)
+	require.ErrorIs(t, err, errContentChanged)
+	requireOpenRange(t, &Object{fs: o.fs, remote: o.remote, id: o.id, size: o.size, hash: "h2"})
 }
 
 func TestNewObjectWithInfoKeepsGeneration(t *testing.T) {

@@ -994,6 +994,7 @@ func (x *b2CacheOracle) serve(w http.ResponseWriter, r *http.Request) {
 			body = x.stored
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("ETag", `"`+tdhash.SumString(body)+`"`)
 		http.ServeContent(w, r, "file.txt", time.Unix(1700000000, 0), bytes.NewReader(body))
 	case r.Method == "GET" && r.URL.Path == "/api/v1/files":
 		if x.completed && x.mode != "discovery_equal_restored_restart" {
