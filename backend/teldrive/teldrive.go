@@ -1448,6 +1448,13 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if requestRange != "" && expected != "" {
 		opts.ExtraHeaders = map[string]string{"If-Range": expected}
 	}
+	defer func() {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		fs.Debugf(o.fs, "open range: file %s, range %q, status %d, cause %s", o.id, requestRange, status, logCause(err))
+	}()
 
 	err = o.fs.pacer.Call(func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)

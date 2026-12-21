@@ -55,6 +55,7 @@ type uploadInfo struct {
 	blockHashes     map[int][]byte
 	chunkSizes      map[int]int64
 	hashInvalid     bool
+	started         time.Time
 }
 
 type objectChunkWriter struct {
@@ -206,6 +207,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 			}
 			if resumed != nil {
 				resumed.source, resumed.sourceSize, resumed.sourceTime = src, request.Size, request.ModTime
+				fs.Debugf(o.fs, "upload session resumed: session %s, stored parts %d", resumed.uploadID, len(resumed.storedParts))
 				return resumed, nil
 			}
 		}
@@ -225,6 +227,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 			return nil, err
 		}
 		info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
+		fs.Debugf(o.fs, "upload session resumed: session %s, stored parts %d", info.uploadID, len(info.storedParts))
 		return info, nil
 	}
 	opts := rest.Opts{
@@ -241,6 +244,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 		return shouldRetry(ctx, resp, callErr)
 	})
 	if err != nil {
+		fs.Debugf(o.fs, "upload session create failed: %s", logCause(err))
 		return nil, err
 	}
 	if err := admission.SelectUploadID(ctx, session.ID); err != nil {
@@ -261,6 +265,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	}
 	if err == nil {
 		info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
+		fs.Debugf(o.fs, "upload session created: session %s, state %s, size %d, part size %d, parts %d", info.uploadID, session.State, info.expectedSize, info.chunkSize, info.totalChunks)
 	}
 	return info, err
 }
@@ -516,8 +521,38 @@ func uploadInfoFromSession(session api.UploadSession, leaf, directoryID string, 
 	}
 	return &uploadInfo{
 		uploadID: session.ID, chunkSize: session.PartSize, expectedSize: session.ExpectedSize, totalChunks: totalChunks,
-		fileName: leaf, dir: directoryID, storedParts: stored,
+		fileName: leaf, dir: directoryID, storedParts: stored, started: time.Now(),
 	}, nil
+}
+
+// logUploadComplete logs the completion stage by ids only.
+func (f *Fs) logUploadComplete(info *uploadInfo, file *api.FileInfo, err error) {
+	if err != nil {
+		fs.Debugf(f, "upload complete failed: session %s, cause %s", info.uploadID, logCause(err))
+		return
+	}
+	fs.Debugf(f, "upload complete: session %s, file %s", info.uploadID, file.Id)
+	fs.Infof(f, "upload finished: file %s, size %d, parts %d, duration %s", file.Id, file.Size, info.totalChunks, time.Since(info.started).Round(time.Millisecond))
+}
+
+// logCause renders err for a stage log. Request URLs can carry file names and
+// channel ids, and server messages can quote names, so both are dropped.
+func logCause(err error) string {
+	if err == nil {
+		return "none"
+	}
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		if apiErr.Code == "" {
+			return fmt.Sprintf("TelDrive API error %d", apiErr.StatusCode)
+		}
+		return fmt.Sprintf("TelDrive API error %d (%s)", apiErr.StatusCode, apiErr.Code)
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err.Error()
+	}
+	return err.Error()
 }
 func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reader, src fs.ObjectInfo) (*uploadInfo, error) {
 	info, err := o.prepareUpload(ctx, remote, src)
@@ -531,6 +566,7 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 			return nil, err
 		}
 		info.receiptVerified = true
+		fs.Debugf(o.fs, "upload completed receipt adopted: session %s, file %s", info.uploadID, info.completedFileID)
 		return info, nil
 	}
 	var consumed int64
@@ -550,6 +586,7 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 			}
 			info.addBlockHashes(int(partNo-1), consumed, partSize, blocks)
 			consumed += partSize
+			fs.Debugf(o.fs, "upload part %d reused: session %s, size %d", partNo, info.uploadID, partSize)
 			continue
 		}
 		if info.completed {
@@ -684,6 +721,13 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		tracked := &uploadPartBody{reader: body}
 		opts.Body = tracked
 		attempt++
+		defer func() {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			fs.Debugf(o.fs, "upload part %d sent: session %s, size %d, attempt %d, status %d, cause %s", partNo, info.uploadID, size, attempt, status, logCause(previousErr))
+		}()
 		var callErr error
 		resp, callErr = o.fs.srv.Call(ctx, &opts)
 		if callErr != nil {
@@ -746,10 +790,11 @@ func (body *uploadPartBody) Close() error {
 	return nil
 }
 
-func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (*api.FileInfo, error) {
+func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (completed *api.FileInfo, err error) {
 	if info == nil || info.uploadID == "" {
 		return nil, fmt.Errorf("invalid TelDrive upload session")
 	}
+	defer func() { o.fs.logUploadComplete(info, completed, err) }()
 	if info.guarded != nil {
 		return o.completeGuardedUpload(ctx, info)
 	}

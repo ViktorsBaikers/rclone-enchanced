@@ -367,6 +367,7 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 		result.ParentSegments = append([]string(nil), (*entry.ParentSegments)...)
 		result.LocationKnown = true
 	}
+	fs.Debugf(f, "upload completed receipt adopted: session %s, file %s", proof.SessionID, entry.Id)
 	return result, nil
 }
 
@@ -479,6 +480,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 			return nil, o.fs.noteGuardedError(err)
 		}
 		info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
+		fs.Debugf(o.fs, "upload session resumed: session %s, guarded, stored parts %d", info.uploadID, len(info.storedParts))
 		return info, nil
 	}
 	encryption := o.fs.opt.EncryptFiles
@@ -501,6 +503,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 		return shouldRetry(ctx, resp, callErr)
 	})
 	if err != nil {
+		fs.Debugf(o.fs, "upload session create failed: guarded, cause %s", logCause(err))
 		return nil, o.fs.noteGuardedError(err)
 	}
 	if err := guardedSessionMatches(session, *request); err != nil {
@@ -514,6 +517,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 		return nil, err
 	}
 	info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
+	fs.Debugf(o.fs, "upload session created: session %s, guarded, state %s, size %d, part size %d, parts %d", info.uploadID, session.State, info.expectedSize, info.chunkSize, info.totalChunks)
 	return info, nil
 }
 
