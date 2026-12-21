@@ -1465,6 +1465,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 	// A file move changes no directory alias; only both parents' fences move.
 	f.dirCache.BumpDir(srcParentID, directoryID)
+	// A file root's Fs values share one cache, so compare caches, not Fs.
+	if srcObj.fs.dirCache != f.dirCache {
+		srcObj.fs.dirCache.BumpDir(srcParentID)
+	}
 	newObj := srcObj.clone()
 	newObj.remote = remote
 	newObj.fs = f

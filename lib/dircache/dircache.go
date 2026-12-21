@@ -176,11 +176,13 @@ func (dc *DirCache) dropDirEpochsLocked() {
 	dc.dirFloor = dc.dirSeq
 }
 
+// dropDirEpochLocked keeps the floor at or above every dropped fence, so a
+// snapshot older than id's last bump still fails.
 func (dc *DirCache) dropDirEpochLocked(id string) {
 	id = strings.ToLower(id)
-	if _, ok := dc.dirEpochs[id]; ok {
+	if e, ok := dc.dirEpochs[id]; ok {
 		delete(dc.dirEpochs, id)
-		dc.dirFloor = dc.dirSeq
+		dc.dirFloor = max(dc.dirFloor, e)
 	}
 }
 
