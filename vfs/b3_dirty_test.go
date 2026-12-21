@@ -314,6 +314,7 @@ type b3ReconcileFixture struct {
 	failComplete bool
 	failLists    bool
 	statusHook   func()
+	completeHook func(*b3Upload)
 	creates      int
 	parts        int
 	completes    int
@@ -675,7 +676,7 @@ func (f *b3ReconcileFixture) serveComplete(w http.ResponseWriter, r *http.Reques
 	if upload != nil {
 		upload.completed = true
 	}
-	fail := f.failComplete
+	fail, hook := f.failComplete, f.completeHook
 	var body map[string]any
 	if upload != nil {
 		body = f.resultEntryLocked(upload)
@@ -690,6 +691,12 @@ func (f *b3ReconcileFixture) serveComplete(w http.ResponseWriter, r *http.Reques
 		_, _ = io.WriteString(w, `{"error":{"code":"fixture_unavailable","message":"response lost"}}`)
 		return
 	}
+	if hook != nil {
+		hook(upload)
+		f.mu.Lock()
+		body = f.resultEntryLocked(upload)
+		f.mu.Unlock()
+	}
 	w.Header().Set("Etag", `"1"`)
 	w.Header().Set("Location", "/files/file-"+id)
 	_ = json.NewEncoder(w).Encode(body)
@@ -703,6 +710,7 @@ type b3RestartMount struct {
 	remote   fs.Fs
 	endpoint string
 	root     string
+	events   bool // keep ordered events, so namespace fences move
 }
 
 func b3NewRestartMount(t *testing.T) *b3RestartMount {
@@ -722,8 +730,28 @@ func (m *b3RestartMount) client(t *testing.T) fs.Fs {
 		"encoding": "Slash,BackSlash,LeftSpace,RightSpace,InvalidUtf8",
 	})
 	require.NoError(t, err)
-	remote.Features().ScopedChangeNotify = nil
+	if !m.events {
+		remote.Features().ScopedChangeNotify = nil
+	}
 	return remote
+}
+
+// startEvents starts the mount with ordered events on; streams yields every
+// event stream the client opens.
+func (m *b3RestartMount) startEvents(t *testing.T, fixture *b3ReconcileFixture) (*VFS, <-chan b3VFSStream) {
+	t.Helper()
+	streams := make(chan b3VFSStream, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/events" {
+			b3VFSServeEvents(w, r, streams)
+			return
+		}
+		fixture.serve(w, r)
+	}))
+	t.Cleanup(server.Close)
+	m.endpoint, m.events = server.URL, true
+	m.remote = m.client(t)
+	return m.restartClient(t), streams
 }
 
 func (m *b3RestartMount) start(t *testing.T, fixture *b3ReconcileFixture) *VFS {
@@ -1080,41 +1108,64 @@ func TestB3DirtyFolderFollow(t *testing.T) {
 		require.Equal(t, payloadLeft, string(b3OpenBytes(t, v, "left/f.txt")))
 	})
 
-	t.Run("refuses a stale namespace epoch", func(t *testing.T) {
-		m := b3NewRestartMount(t)
-		fixture := newB3ReconcileFixture()
-		fixture.addFolder("folder-1", "folder", "")
-		fixture.failComplete = true
-		v := m.start(t, fixture)
-		t.Cleanup(v.Shutdown)
+	// A namespace that moves on every reconciling status request is no
+	// conflict by itself: the receipt re-proves its identity at the frozen
+	// destination. Another file at the name is the real change and holds.
+	for _, tc := range []struct {
+		name     string
+		replaced bool
+	}{
+		{"adopts across a moved namespace epoch", false},
+		{"refuses another file at the name after the epoch moved", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := b3NewRestartMount(t)
+			fixture := newB3ReconcileFixture()
+			fixture.addFolder("folder-1", "folder", "")
+			fixture.failComplete = true
+			v := m.start(t, fixture)
+			t.Cleanup(v.Shutdown)
 
-		const name = "folder/pending.txt"
-		b3WritePending(t, v, name, payload)
-		forceWriteback(t, v, name)
-		require.Eventually(t, func() bool {
-			_, _, completes, _, _ := fixture.counts()
-			return completes > 0
-		}, 5*time.Second, time.Millisecond)
-		session := fixture.uploadID(t)
-		b3WaitAttempt(t, m, session)
-		v.Shutdown()
+			const name = "folder/pending.txt"
+			b3WritePending(t, v, name, payload)
+			forceWriteback(t, v, name)
+			require.Eventually(t, func() bool {
+				_, _, completes, _, _ := fixture.counts()
+				return completes > 0
+			}, 5*time.Second, time.Millisecond)
+			session := fixture.uploadID(t)
+			b3WaitAttempt(t, m, session)
+			v.Shutdown()
 
-		// Advance the epoch once so the fence is published, reveal the exact
-		// result, then invalidate the namespace while the reconciling status
-		// request is in flight.
-		m.remote.(fs.DirCacheFlusher).DirCacheFlush()
-		fixture.reveal()
-		fixture.statusHook = func() {
+			// Advance the epoch once so the fence is published, reveal the exact
+			// result, then invalidate the namespace while the reconciling status
+			// request is in flight.
 			m.remote.(fs.DirCacheFlusher).DirCacheFlush()
-		}
+			fixture.mu.Lock()
+			fixture.uploads[session].segments = []string{"folder"}
+			fixture.mu.Unlock()
+			fixture.reveal()
+			fixture.statusHook = func() {
+				if tc.replaced {
+					fixture.setEntry("file-"+session, "pending.txt", "file", "elsewhere-1")
+					fixture.setEntry("intruder", "pending.txt", "file", "folder-1")
+				}
+				m.remote.(fs.DirCacheFlusher).DirCacheFlush()
+			}
 
-		v = m.restartClient(t)
-		t.Cleanup(v.Shutdown)
+			v = m.restartClient(t)
+			t.Cleanup(v.Shutdown)
 
-		require.NotEmpty(t, v.cache.HeldItem(name))
-		require.NotNil(t, v.cache.DirtyItem(name))
-		require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
-	})
+			if !tc.replaced {
+				require.Zero(t, v.cache.HeldItem(name))
+				require.Nil(t, v.cache.DirtyItem(name))
+				return
+			}
+			require.Contains(t, v.cache.HeldItem(name), "name no longer holds the result")
+			require.NotNil(t, v.cache.DirtyItem(name))
+			require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
+		})
+	}
 }
 
 // legacyContentPath maps the named content route onto the legacy one the

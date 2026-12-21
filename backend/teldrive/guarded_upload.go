@@ -34,6 +34,39 @@ var (
 	errGuardedUnavailable       = errors.New("TelDrive server does not support guarded uploads")
 )
 
+// guardedMismatch names what a re-proof of the frozen intent found changed.
+// It carries no name or id, so it is safe as a durable hold reason.
+type guardedMismatch string
+
+func (e guardedMismatch) Error() string { return string(e) }
+
+// GuardedHoldReason names the mismatch for the cache hold.
+func (e guardedMismatch) GuardedHoldReason() string { return string(e) }
+
+const (
+	errGuardedParentMoved  guardedMismatch = "guarded parent moved or is gone"
+	errGuardedNameReplaced guardedMismatch = "guarded name no longer holds the result"
+)
+
+// reverifyGuardedResult re-proves a guarded result whose namespace fence moved:
+// remote must still resolve inside parentID and hold fileID. A moved fence
+// alone is no conflict; a lookup which never settles returns the retryable
+// dircache.ErrNamespaceChanged.
+func (f *Fs) reverifyGuardedResult(ctx context.Context, remote, parentID, fileID string) error {
+	obj, err := f.lookupAcknowledgedUpload(ctx, remote)
+	if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
+		return err
+	}
+	if current, ok := obj.(*Object); err == nil && ok && current.id == fileID {
+		return nil
+	}
+	directory, _ := dircache.SplitPath(remote)
+	if id, ok := f.dirCache.Get(directory); !ok || !strings.EqualFold(id, parentID) {
+		return errors.Join(errGuardedParentMoved, fs.ErrGuardedConflict)
+	}
+	return errors.Join(errGuardedNameReplaced, fs.ErrGuardedConflict)
+}
+
 // guardedProtocolError keeps the ordinary API envelope and the typed refusal
 // reachable through errors.Is.
 type guardedProtocolError struct {
@@ -101,8 +134,8 @@ func (f *Fs) partOrigin() string {
 }
 
 // GuardedNamespaceEpoch snapshots the namespace a receipt is installed against.
-// It moves on every namespace or directory content change, so a file event in
-// the destination parent still rejects the receipt.
+// It moves on every namespace or directory content change; a moved fence makes
+// the receipt re-prove its identity at the frozen destination.
 func (f *Fs) GuardedNamespaceEpoch() uint64 {
 	return f.dirCache.DirEpochMark()
 }
@@ -308,9 +341,6 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 		!validPartChecksum(proof.Hash.Value) || proof.LocalGeneration == "" {
 		return result, fs.ErrGuardedConflict
 	}
-	if proof.NamespaceEpoch != 0 && f.GuardedNamespaceEpoch() != proof.NamespaceEpoch {
-		return result, fs.ErrGuardedConflict
-	}
 	intent := &guardedIntent{incarnation: proof.RecoveryIncarnation, createKey: proof.AdmissionKey}
 	object := &Object{fs: f}
 	session, err := object.getGuardedUploadSession(ctx, proof.SessionID, intent, true)
@@ -339,9 +369,6 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 			return result, err
 		}
 	}
-	if proof.NamespaceEpoch != 0 && f.GuardedNamespaceEpoch() != proof.NamespaceEpoch {
-		return result, fs.ErrGuardedConflict
-	}
 	remote := f.opt.Enc.ToStandardName(entry.Name)
 	if entry.ParentSegments != nil {
 		decoded := make([]string, len(*entry.ParentSegments))
@@ -350,6 +377,11 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 		}
 		if len(decoded) != 0 {
 			remote = strings.Join(append(decoded, remote), "/")
+		}
+	}
+	if proof.NamespaceEpoch != 0 && f.GuardedNamespaceEpoch() != proof.NamespaceEpoch {
+		if err := f.reverifyGuardedResult(ctx, remote, parentIDOrRoot(entry.ParentId), entry.Id); err != nil {
+			return result, err
 		}
 	}
 	resolved, err := f.newObjectWithInfo(ctx, remote, &entry.FileInfo)
@@ -851,9 +883,6 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	if err != nil {
 		return nil, o.fs.noteGuardedError(err)
 	}
-	if o.fs.GuardedNamespaceEpoch() != epoch {
-		return nil, errors.Join(dircache.ErrNamespaceChanged, fs.ErrGuardedConflict)
-	}
 	if resp == nil || resp.Header.Get("Etag") == "" || resp.Header.Get("Location") == "" {
 		return nil, errors.New("guarded completion is missing its exact result identity")
 	}
@@ -870,6 +899,11 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	if result.Size != manifest.Size || result.Hash == nil || result.Hash.Algorithm != "blake3" ||
 		!strings.EqualFold(result.Hash.Value, manifest.Hash.Value) {
 		return nil, errors.New("guarded completion does not match the current stream manifest")
+	}
+	if o.fs.GuardedNamespaceEpoch() != epoch {
+		if err := o.fs.reverifyGuardedResult(ctx, o.remote, parentID, result.Id); err != nil {
+			return nil, err
+		}
 	}
 	file := result.FileInfo
 	o.applyFileInfo(&file)

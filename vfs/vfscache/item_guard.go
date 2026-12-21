@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/file"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 )
@@ -378,6 +379,72 @@ func (item *Item) _proveGuardedBytes(ctx context.Context, journal *fs.GuardedWri
 // attempt before its publication fence, so the attempt proved nothing durable.
 var errGuardNamespaceMoved = errors.New("vfs cache: guarded namespace moved during reconciliation")
 
+// guardReverifyAttempts bounds the re-reads of a result whose fence moved, as
+// postUploadLookupAttempts bounds them in the backend.
+const guardReverifyAttempts = 3
+
+// _fenceGuardLocked lets an installation cross a moved namespace fence only
+// when the frozen intent still holds: its parent resolves to the directory of
+// item.name and that name holds resultID. A real mismatch holds; lookups which
+// never settle return the retryable errGuardNamespaceMoved. On success *epoch
+// is the fence the proof was taken in.
+//
+// Call with item.mu held; it is released during backend calls.
+func (item *Item) _fenceGuardLocked(ctx context.Context, intent fs.GuardedWriteIntent, resultID string, epoch *uint64) error {
+	for range guardReverifyAttempts {
+		mark := guardedNamespaceEpoch(item.c.fremote)
+		if mark == *epoch {
+			return nil
+		}
+		resolver, ok := item.c.fremote.(fs.GuardedAliasResolver)
+		if !ok {
+			return item._holdLocked("vfs cache: guarded alias cannot be resolved")
+		}
+		name := item.name
+		var obj fs.Object
+		item.mu.Unlock()
+		alias, err := resolver.ResolveGuardedAlias(ctx, intent)
+		if err == nil && alias == name {
+			obj, err = item.c.fremote.NewObject(ctx, alias)
+		}
+		item.mu.Lock()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, dircache.ErrNamespaceChanged) {
+			continue
+		}
+		if alias != name {
+			return item._holdLocked("vfs cache: " + guardedParentMoved)
+		}
+		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorIsDir) {
+			return err
+		}
+		if current, ok := obj.(fs.IDer); err != nil || !ok || current.ID() != resultID {
+			return item._holdLocked("vfs cache: " + guardedNameReplaced)
+		}
+		*epoch = mark
+		return nil
+	}
+	return errGuardNamespaceMoved
+}
+
+// Mismatch names shared with the backend's GuardedHoldReason.
+const (
+	guardedParentMoved  = "guarded parent moved or is gone"
+	guardedNameReplaced = "guarded name no longer holds the result"
+)
+
+// guardedMismatchReason returns the hold reason a backend names for a
+// mismatch, or fallback.
+func guardedMismatchReason(err error, fallback string) string {
+	var named interface{ GuardedHoldReason() string }
+	if errors.As(err, &named) {
+		return "vfs cache: " + named.GuardedHoldReason()
+	}
+	return fallback
+}
+
 // reconcileGuard resolves one reloaded guarded generation without a new attempt.
 // It adopts a durable receipt, or the exact read-only result, and re-homes the
 // local alias onto the authoritative destination. It returns true only when the
@@ -486,10 +553,13 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 		}
 		proof.NamespaceEpoch = epoch
 		result, reconcileErr := reconciler.ReconcileGuardedReceipt(ctx, proof)
+		if errors.Is(reconcileErr, dircache.ErrNamespaceChanged) {
+			return false, errGuardNamespaceMoved
+		}
 		if reconcileErr != nil {
 			item.mu.Lock()
 			defer item.mu.Unlock()
-			return false, item._holdLocked("vfs cache: guarded result could not be reconciled")
+			return false, item._holdLocked(guardedMismatchReason(reconcileErr, "vfs cache: guarded result could not be reconciled"))
 		}
 		if result.ResultID == "" || result.Size != journal.PlainSize ||
 			result.Hash.Algorithm != journal.PlainHash.Algorithm ||
@@ -535,8 +605,8 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	if guardedNamespaceEpoch(item.c.fremote) != epoch {
-		return false, errGuardNamespaceMoved
+	if err := item._fenceGuardLocked(ctx, journal.Intent, receipt.ResultID, &epoch); err != nil {
+		return false, err
 	}
 	item.o = object
 	// No fingerprint yet: the adopted local bytes stay authoritative until a
@@ -585,7 +655,7 @@ func guardedHoldReason(err error) string {
 	case errors.Is(err, fs.ErrGuardedHold):
 		return "vfs cache: guarded write is held"
 	default:
-		return "vfs cache: guarded destination conflict"
+		return guardedMismatchReason(err, "vfs cache: guarded destination conflict")
 	}
 }
 

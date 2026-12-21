@@ -97,7 +97,7 @@ func b3StreamFixture(t *testing.T, root string, catalog http.HandlerFunc) (*Fs, 
 			return
 		case "/api/v1/events":
 		default:
-			if catalog != nil && r.URL.Path == "/api/v1/files" {
+			if catalog != nil && (r.URL.Path == "/api/v1/files" || strings.HasPrefix(r.URL.Path, "/api/v1/uploads/guarded/")) {
 				catalog(w, r)
 			} else {
 				w.WriteHeader(http.StatusNotFound)
@@ -1089,20 +1089,68 @@ func TestFolderEventMovesGlobalEpoch(t *testing.T) {
 	}
 }
 
-// A file event in the destination parent between capture and check rejects a
-// guarded receipt, as it did when every file event moved the global epoch.
-func TestGuardedReceiptRejectsFileEventInParent(t *testing.T) {
-	f, stream, applied := b3EpochFixture(t)
+// b3ReceiptFixture serves one completed guarded receipt whose result is
+// b3Resource at left/file.txt; the left listing holds listed at that name and
+// runs onList first. The proof is fenced before any event.
+func b3ReceiptFixture(t *testing.T, listed string, onList func(*Fs)) (*Fs, fs.GuardedReceiptProof, b3StreamRequest, <-chan fs.ChangeScope) {
+	t.Helper()
+	hash := strings.Repeat("ab", 32)
+	var f *Fs
+	catalog := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/v1/files" {
+			w.Header().Set(uploadGuardHeader, "1")
+			w.Header().Set(recoveryIncarnationHeader, guardedIncarnationFixture)
+			result := fmt.Sprintf(`{"id":%q,"name":"file.txt","kind":"file","status":"active","parentId":%q,"size":1,"generation":1,"hash":{"algorithm":"blake3","value":%q},"modTime":"2026-01-01T00:00:00Z","parentSegments":["left"]}`, b3Resource, b3Left, hash)
+			_, _ = fmt.Fprintf(w, `{"id":"session","name":"file.txt","parentId":%q,"expectedSize":1,"modTime":"2026-01-01T00:00:00Z","encryption":false,"conflictPolicy":"replace","partSize":16777216,"requiresCompletionManifest":true,"state":"completed","expiresAt":"2036-01-01T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","fileId":%q,"completedReceipt":{"admissionKey":"admission","uploadId":"session","size":1,"hash":{"algorithm":"blake3","value":%q},"result":%s}}`, b3Left, b3Resource, hash, result)
+			return
+		}
+		if r.URL.Query().Get("parentId") != b3Left {
+			_, _ = fmt.Fprintf(w, `{"items":[{"id":%q,"name":"left","kind":"folder","status":"active","modTime":"2026-01-01T00:00:00Z"}]}`, b3Left)
+			return
+		}
+		if onList != nil {
+			onList(f)
+		}
+		_, _ = fmt.Fprintf(w, `{"items":[{"id":%q,"name":"file.txt","kind":"file","status":"active","parentId":%q,"size":1,"modTime":"2026-01-01T00:00:00Z"}]}`, listed, b3Left)
+	}
+	f, requests := b3StreamFixture(t, "", catalog)
+	_, stream, applied := b3StartScopes(t, f, requests)
+	f.dirCache.Put("left", b3Left)
 	f.opt.GuardedUpload = true
 	proof := fs.GuardedReceiptProof{
 		Owner: "1", AdmissionKey: "admission", SessionID: "session", RecoveryIncarnation: guardedIncarnationFixture,
-		LocalGeneration: "generation", Size: 1, Hash: fs.ContentHash{Algorithm: "blake3", Value: strings.Repeat("ab", 32)},
+		LocalGeneration: "generation", Size: 1, Hash: fs.ContentHash{Algorithm: "blake3", Value: hash},
 		NamespaceEpoch: f.GuardedNamespaceEpoch(),
 	}
 	require.NotZero(t, proof.NamespaceEpoch)
-	stream.send(t, b3Data(11, "file.created", b3Resource, `"kind":"file","after":`+b3Location(b3Left, "file.txt")))
-	b3Receive(t, applied)
-	assert.NotEqual(t, proof.NamespaceEpoch, f.GuardedNamespaceEpoch())
-	_, err := f.ReconcileGuardedReceipt(t.Context(), proof)
-	require.ErrorIs(t, err, fs.ErrGuardedConflict)
+	return f, proof, stream, applied
+}
+
+// A file event in the destination parent moves the fence; the receipt is then
+// re-proven by identity. The upload's own event proceeds, while another file
+// at the name is the concurrent change the fence used to catch and still holds.
+func TestGuardedReceiptRejectsFileEventInParent(t *testing.T) {
+	for _, tc := range []struct {
+		name, listed string
+		conflict     bool
+	}{
+		{"same_file_id", b3Resource, false},
+		{"other_file_id", b3Child, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, proof, stream, applied := b3ReceiptFixture(t, tc.listed, nil)
+			stream.send(t, b3Data(11, "file.created", b3Resource, `"kind":"file","after":`+b3Location(b3Left, "file.txt")))
+			b3Receive(t, applied)
+			assert.NotEqual(t, proof.NamespaceEpoch, f.GuardedNamespaceEpoch())
+			result, err := f.ReconcileGuardedReceipt(t.Context(), proof)
+			if tc.conflict {
+				require.ErrorIs(t, err, fs.ErrGuardedConflict)
+				assert.NotErrorIs(t, err, dircache.ErrNamespaceChanged)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, b3Resource, result.ResultID)
+		})
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/file"
 	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/vfs/vfscache/downloaders"
@@ -818,6 +819,9 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		}
 		// The attempt identity must be durable before any outcome can hold it.
 		item._syncGuardAttemptLocked()
+		if item.guardActive && errors.Is(err, dircache.ErrNamespaceChanged) && !errors.Is(err, fs.ErrGuardedConflict) {
+			return errGuardNamespaceMoved
+		}
 		if item.guardActive && (errors.Is(err, fs.ErrGuardedConflict) || errors.Is(err, fs.ErrGuardedHold) ||
 			errors.Is(err, fs.ErrGuardedProofUnavailable)) {
 			return item._holdLocked(guardedHoldReason(err))
@@ -830,12 +834,12 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		if err := item._recordGuardedReceipt(o, generation); err != nil {
 			return err
 		}
-		// A receipt may only become a clean alias in the namespace it was
-		// completing in, and only at the authoritative destination.
-		if guardedNamespaceEpoch(item.c.fremote) != epoch {
-			return item._holdLocked("vfs cache: namespace changed before receipt installation")
+		// A receipt may only become a clean alias at the authoritative
+		// destination; a moved fence re-proves the frozen intent first.
+		intent, resultID := item.guardJournal.Intent, item.guardJournal.Receipt.ResultID
+		if err := item._fenceGuardLocked(ctx, intent, resultID, &epoch); err != nil {
+			return err
 		}
-		intent := item.guardJournal.Intent
 		resolver, ok := item.c.fremote.(fs.GuardedAliasResolver)
 		if !ok {
 			return item._holdLocked("vfs cache: guarded alias cannot be resolved")
@@ -851,8 +855,8 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		if aliasErr != nil {
 			return item._holdLocked("vfs cache: guarded result could not be placed")
 		}
-		if guardedNamespaceEpoch(item.c.fremote) != epoch {
-			return item._holdLocked("vfs cache: namespace changed before receipt installation")
+		if err := item._fenceGuardLocked(ctx, intent, resultID, &epoch); err != nil {
+			return err
 		}
 	}
 

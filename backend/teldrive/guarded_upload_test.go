@@ -571,3 +571,14 @@ func TestB3GuardedClientUploadHost(t *testing.T) {
 	assert.Equal(t, 1, uploadPart)
 	assert.Equal(t, guardedIncarnationFixture, partIncarnation)
 }
+
+// A fence moved by an event, whose identity lookup never settles, is retried
+// rather than treated as a conflict, so the cache does not hold it.
+func TestReconcileGuardedReceiptRetriesOnEpochMove(t *testing.T) {
+	f, proof, stream, applied := b3ReceiptFixture(t, b3Resource, func(f *Fs) { f.dirCache.FlushDir("left") })
+	stream.send(t, b3Data(11, "file.created", b3Resource, `"kind":"file","after":`+b3Location(b3Left, "file.txt")))
+	b3Receive(t, applied)
+	_, err := f.ReconcileGuardedReceipt(t.Context(), proof)
+	require.ErrorIs(t, err, dircache.ErrNamespaceChanged)
+	assert.NotErrorIs(t, err, fs.ErrGuardedConflict)
+}

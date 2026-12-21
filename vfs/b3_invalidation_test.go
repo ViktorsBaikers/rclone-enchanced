@@ -191,6 +191,34 @@ func (s b3VFSStream) send(t *testing.T, text string) {
 	require.NoError(t, b3VFSReceive(t, done))
 }
 
+// b3VFSServeEvents serves one ordered event stream whose frames the test sends.
+func b3VFSServeEvents(w http.ResponseWriter, r *http.Request, streams chan<- b3VFSStream) {
+	s := b3VFSStream{r.Context(), r.URL.Query().Get("mode"), r.Header.Get("Last-Event-ID"), make(chan b3VFSFrame)}
+	select {
+	case streams <- s:
+	case <-s.ctx.Done():
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-TelDrive-Events", "ordered")
+	w.Header().Set("X-TelDrive-Heartbeat-Ms", "15000")
+	for {
+		select {
+		case frame, ok := <-s.commands:
+			if !ok {
+				return
+			}
+			_, err := io.WriteString(w, frame.text)
+			if err == nil {
+				err = http.NewResponseController(w).Flush()
+			}
+			frame.done <- err
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
+
 func b3VFSBackend(t *testing.T, root string, catalog http.HandlerFunc) (fs.Fs, <-chan b3VFSStream) {
 	t.Helper()
 	streams := make(chan b3VFSStream, 8)
@@ -203,30 +231,7 @@ func b3VFSBackend(t *testing.T, root string, catalog http.HandlerFunc) (fs.Fs, <
 		case "/api/v1/me":
 			_, _ = io.WriteString(w, `{"userId":1}`)
 		case "/api/v1/events":
-			s := b3VFSStream{r.Context(), r.URL.Query().Get("mode"), r.Header.Get("Last-Event-ID"), make(chan b3VFSFrame)}
-			select {
-			case streams <- s:
-			case <-s.ctx.Done():
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("X-TelDrive-Events", "ordered")
-			w.Header().Set("X-TelDrive-Heartbeat-Ms", "15000")
-			for {
-				select {
-				case frame, ok := <-s.commands:
-					if !ok {
-						return
-					}
-					_, err := io.WriteString(w, frame.text)
-					if err == nil {
-						err = http.NewResponseController(w).Flush()
-					}
-					frame.done <- err
-				case <-s.ctx.Done():
-					return
-				}
-			}
+			b3VFSServeEvents(w, r, streams)
 		default:
 			catalog(w, r)
 		}
