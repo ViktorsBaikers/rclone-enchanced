@@ -69,6 +69,11 @@ type Cache struct {
 	cleanerKicked bool             // some thread kicked the cleaner upon out of space
 	kickerMu      sync.Mutex       // mutex for cleanerKicked
 	kick          chan struct{}    // channel for kicking clear to start
+	preservedUsed int64            // bytes held by kept-aside unreadable-metadata data files
+	preservedNote bool             // the quota note about preserved data was logged
+
+	preservedMu sync.Mutex          // protects preserved; never held while taking another lock
+	preserved   map[string]struct{} // OS paths of kept-aside unreadable-metadata data files
 
 }
 
@@ -140,6 +145,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		dedicated:  parentOSPath,
 		item:       make(map[string]*Item),
 		errItems:   make(map[string]error),
+		preserved:  make(map[string]struct{}),
 		hashType:   hashType,
 		hashOption: hashOption,
 		writeback:  writeback.New(ctx, opt),
@@ -865,7 +871,11 @@ func (c *Cache) walk(dir string, fn func(osPath string, fi os.FileInfo, name str
 func (c *Cache) reload(ctx context.Context) error {
 	for _, dir := range []string{c.root, c.metaRoot} {
 		err := c.walk(dir, func(osPath string, fi os.FileInfo, name string) error {
-			if fi.IsDir() || (dir == c.root && keptUnreadableName.MatchString(fi.Name())) {
+			if fi.IsDir() {
+				return nil
+			}
+			if dir == c.root && keptUnreadableName.MatchString(fi.Name()) {
+				c.addPreserved(osPath)
 				return nil
 			}
 			// A temp-named metadata file without a data file is an interrupted save of an older fork build.
@@ -1023,6 +1033,9 @@ func (c *Cache) purgeOld(maxAge time.Duration) {
 	for _, item := range c.item {
 		c.removeNotInUse(item, maxAge, false)
 	}
+	remaining := c.expirePreserved(maxAge)
+	c.used += remaining - c.preservedUsed
+	c.preservedUsed = remaining
 	if c.quotasOK() {
 		c.outOfSpace = false
 		c.cond.Broadcast()
@@ -1051,6 +1064,8 @@ func (c *Cache) updateUsed() (used int64) {
 	for _, item := range c.item {
 		newUsed += item.getDiskSize()
 	}
+	c.preservedUsed = c.expirePreserved(-1)
+	newUsed += c.preservedUsed
 	c.used = newUsed
 	return newUsed
 }
@@ -1121,9 +1136,55 @@ func (c *Cache) purgeOverQuota() {
 		c.removeNotInUse(item, 0, c.quotasOK())
 	}
 	if c.quotasOK() {
+		c.preservedNote = false
 		c.outOfSpace = false
 		c.cond.Broadcast()
+	} else if c.preservedUsed > 0 && !c.preservedNote {
+		c.preservedNote = true
+		fs.Logf(nil, "vfs cache: over quota; preserved unreadable-metadata data holds %d bytes and is kept until it expires", c.preservedUsed)
 	}
+}
+
+// addPreserved tracks a data file kept aside because its metadata was unreadable.
+func (c *Cache) addPreserved(osPath string) {
+	c.preservedMu.Lock()
+	c.preserved[osPath] = struct{}{}
+	c.preservedMu.Unlock()
+}
+
+// expirePreserved removes kept-aside unreadable-metadata data files whose own
+// modification time is older than maxAge and returns the bytes the remaining
+// ones hold. maxAge <= 0 removes nothing: the data may be the only copy of
+// unsent changes. Logs carry sizes only, never names or paths.
+func (c *Cache) expirePreserved(maxAge time.Duration) (used int64) {
+	c.preservedMu.Lock()
+	defer c.preservedMu.Unlock()
+	cutoff := time.Now().Add(-maxAge)
+	for osPath := range c.preserved {
+		fi, err := os.Lstat(osPath)
+		if os.IsNotExist(err) {
+			delete(c.preserved, osPath)
+			continue
+		}
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if maxAge > 0 && fi.ModTime().Before(cutoff) {
+			if err := os.Remove(osPath); err != nil {
+				var pathErr *os.PathError
+				if errors.As(err, &pathErr) {
+					err = pathErr.Err
+				}
+				fs.Errorf(nil, "vfs cache: failed to remove expired preserved unreadable-metadata data: %v", err)
+			} else {
+				delete(c.preserved, osPath)
+				fs.Logf(nil, "vfs cache: removed preserved unreadable-metadata data older than max age, freed %d bytes", fi.Size())
+				continue
+			}
+		}
+		used += fi.Size()
+	}
+	return used
 }
 
 // clean empties the cache of stuff if it can

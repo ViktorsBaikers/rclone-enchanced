@@ -97,9 +97,15 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 		if _, err := os.Lstat(kept); !os.IsNotExist(err) {
 			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %q exists", filepath.Base(kept))
 		}
+		// Max age counts from now: the data's own mtime may already be past it.
+		now := time.Now()
+		if err := os.Chtimes(osPath, now, now); err != nil {
+			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
+		}
 		if err := os.Rename(osPath, kept); err != nil {
 			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
 		}
+		item.c.addPreserved(kept)
 		if lookupErr == nil {
 			fs.Errorf(item.name, "vfs cache: unreadable metadata, serving the remote object; kept the cached data, which may hold unsent changes, as %q", filepath.Base(kept))
 		} else {
