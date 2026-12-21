@@ -1,0 +1,711 @@
+package vfscache
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/file"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
+)
+
+// A store is bound to the captured generation, never to the next user write.
+type itemAdmissionStore struct {
+	item       *Item
+	generation string
+}
+
+func (item *Item) admissionStore() fs.UploadAdmissionStore {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return &itemAdmissionStore{item: item, generation: item.info.UploadGeneration}
+}
+
+func (store *itemAdmissionStore) load(ctx context.Context) (fs.UploadAdmissionState, error) {
+	item := store.item
+	if err := ctx.Err(); err != nil {
+		return fs.UploadAdmissionState{}, err
+	}
+	if item.admissionErr != nil {
+		return fs.UploadAdmissionState{}, item.admissionErr
+	}
+	if item.admissionChanging || store.generation == "" || item.info.UploadGeneration != store.generation {
+		return fs.UploadAdmissionState{}, errors.New("vfs cache: unavailable or stale upload generation")
+	}
+	var state fs.UploadAdmissionState
+	decoder := json.NewDecoder(bytes.NewReader(item.info.UploadAdmission))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&state); err != nil {
+		return state, fmt.Errorf("vfs cache: invalid upload admission: %w", err)
+	}
+	if state.Generation != store.generation {
+		return state, errors.New("vfs cache: upload admission generation mismatch")
+	}
+	return state, nil
+}
+
+func (store *itemAdmissionStore) LoadUploadAdmission(ctx context.Context) (fs.UploadAdmissionState, error) {
+	store.item.mu.Lock()
+	defer store.item.mu.Unlock()
+	state, err := store.load(ctx)
+	if err != nil {
+		return state, err
+	}
+	// A prior dirty-marker save may have failed; no remote send may bypass it.
+	if store.item.admissionUnsaved {
+		return state, store.item._save()
+	}
+	return state, nil
+}
+
+func (store *itemAdmissionStore) StoreUploadAdmission(ctx context.Context, state fs.UploadAdmissionState) error {
+	item := store.item
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	previous, err := store.load(ctx)
+	if err != nil {
+		return err
+	}
+	if state.Generation != previous.Generation ||
+		(previous.RequestKey != "" && (previous.RequestKey != state.RequestKey ||
+			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request))) ||
+		(previous.UploadID != "" && previous.UploadID != state.UploadID) {
+		return errors.New("vfs cache: conflicting upload admission")
+	}
+	body, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	old := item.info.UploadAdmission
+	item.info.UploadAdmission = body
+	if err = item._save(); err != nil {
+		item.info.UploadAdmission = old
+	} else if state.RequestKey != "" {
+		item.admissionFrozen = true
+	}
+	return err
+}
+
+func (item *Item) _newUploadGeneration() {
+	item.info.UploadGeneration = uuid.NewString()
+	body, _ := json.Marshal(fs.UploadAdmissionState{Generation: item.info.UploadGeneration})
+	item.info.UploadAdmission = body
+	item.admissionErr = nil
+	item.admissionFrozen = false
+}
+
+// _loadGuard restores the durable guarded journal and any interrupted local
+// mutation. Old, malformed or path-only proof stays held, never runnable.
+//
+// Called once during construction before the item is published.
+func (item *Item) _loadGuard() {
+	if item.info.GuardHold != "" {
+		item.guardHeld = item.info.GuardHold
+	}
+	if item.info.MutationMarker != "" {
+		item.mutationUncertain = true
+		if item.guardHeld == "" {
+			item.guardHeld = "vfs cache: uncertain local mutation"
+		}
+		// The saved ranges describe the bytes before the interrupted write.
+		// They are not proof for the bytes now on disk.
+		item.info.Rs = nil
+	}
+	if len(item.info.UploadGuard) != 0 {
+		var journal fs.GuardedWriteJournal
+		decoder := json.NewDecoder(bytes.NewReader(item.info.UploadGuard))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&journal); err != nil || journal.Version != fs.GuardedWriteJournalVersion {
+			if item.guardHeld == "" {
+				item.guardHeld = "vfs cache: unreadable guarded journal"
+			}
+		} else {
+			item.guardJournal = &journal
+			if journal.Reason != "" && item.guardHeld == "" {
+				item.guardHeld = journal.Reason
+			}
+			if journal.Generation != item.info.UploadGeneration && item.guardHeld == "" {
+				item.guardHeld = "vfs cache: guarded journal generation mismatch"
+			}
+		}
+	} else if item.info.Dirty && item.guardHeld == "" {
+		item.guardHeld = "vfs cache: missing guarded journal"
+	}
+	if item.guardHeld != "" {
+		item.info.GuardHold = item.guardHeld
+		if item.guardJournal != nil {
+			item.guardJournal.Reason = item.guardHeld
+		}
+	}
+}
+
+// HeldReason returns the sticky non-runnable reason, if any.
+func (item *Item) HeldReason() string {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.guardHeld
+}
+
+// _holdLocked records a definitive hold and returns a queue disposition
+// which can never fall into generic retry or success.
+//
+// Call with item.mu held.
+func (item *Item) _holdLocked(reason string) error {
+	if reason == "" {
+		reason = "vfs cache: guarded write is held"
+	}
+	item.guardHeld = reason
+	item.info.GuardHold = reason
+	if item.guardJournal != nil {
+		item.guardJournal.Reason = reason
+		_ = item._saveGuardLocked()
+	}
+	if err := item._save(); err != nil {
+		fs.Errorf(item.name, "vfs cache: failed to persist held reason: %v", err)
+	}
+	return &writeback.HeldError{Reason: reason}
+}
+
+// _saveGuardLocked serialises the guarded journal into the persisted info.
+//
+// Call with item.mu held.
+func (item *Item) _saveGuardLocked() error {
+	if item.guardJournal == nil {
+		return nil
+	}
+	body, err := json.Marshal(item.guardJournal)
+	if err != nil {
+		return err
+	}
+	item.info.UploadGuard = body
+	return nil
+}
+
+// _admissionStateLocked decodes the current B2 admission for the journal.
+//
+// Call with item.mu held.
+func (item *Item) _admissionStateLocked() (fs.UploadAdmissionState, bool) {
+	var state fs.UploadAdmissionState
+	if len(item.info.UploadAdmission) == 0 {
+		return state, false
+	}
+	if err := json.Unmarshal(item.info.UploadAdmission, &state); err != nil || state.Generation != item.info.UploadGeneration {
+		return state, false
+	}
+	return state, true
+}
+
+// _beginMutation durably pins the destination and marker before any local byte
+// changes. It verifies the complete original plaintext for a partial edit of an
+// authoritative file. Call with item.mu held; item.mu may be released during
+// backend calls, which the mutation gate protects across all handles.
+func (item *Item) _beginMutation(ctx context.Context, preserveOriginal bool) (began bool, err error) {
+	if !item.guardActive {
+		return item._beginWrite()
+	}
+	if item.mutationUncertain || item.guardHeld != "" {
+		return false, &writeback.HeldError{Reason: item.guardHeld}
+	}
+	guard := item.c.fremote.(fs.GuardedWriteFs)
+	generation := item.info.UploadGeneration
+	var intent fs.GuardedWriteIntent
+	if item.guardJournal != nil && item.guardJournal.Generation == generation {
+		intent = item.guardJournal.Intent
+	} else {
+		item.mu.Unlock()
+		captured, captureErr := guard.CaptureWriteDestination(ctx, item.name)
+		item.mu.Lock()
+		if captureErr != nil {
+			return false, captureErr
+		}
+		intent = captured
+	}
+	if preserveOriginal && !item.info.Dirty {
+		switch intent.Baseline.Kind {
+		case fs.GuardedBaselineAbsent:
+		case fs.GuardedBaselineVersion:
+			if intent.Baseline.Hash == nil || intent.Baseline.Hash.Algorithm != "blake3" {
+				return false, fs.ErrGuardedProofUnavailable
+			}
+			size, sizeErr := item._getSize()
+			if sizeErr != nil {
+				return false, sizeErr
+			}
+			if size != intent.Baseline.Size {
+				return false, fs.ErrGuardedConflict
+			}
+			if err := item._ensure(0, size); err != nil {
+				return false, err
+			}
+			item.mu.Unlock()
+			_, verifyErr := guard.VerifyGuardedOriginal(ctx, intent, io.NewSectionReader(item.fd, 0, size), size)
+			item.mu.Lock()
+			if verifyErr != nil {
+				return false, verifyErr
+			}
+		default:
+			return false, fs.ErrGuardedProofUnavailable
+		}
+	}
+	began, err = item._beginWrite()
+	if err != nil {
+		return false, err
+	}
+	journal := &fs.GuardedWriteJournal{
+		Version: fs.GuardedWriteJournalVersion, Intent: intent, Generation: item.info.UploadGeneration,
+	}
+	if state, ok := item._admissionStateLocked(); ok {
+		journal.AdmissionKey, journal.SessionID = state.RequestKey, state.UploadID
+	}
+	item.guardJournal = journal
+	marker := item.info.UploadGeneration
+	if marker == "" {
+		marker = mutationMarkerPending
+	}
+	item.info.MutationMarker = marker
+	oldGuard := item.info.UploadGuard
+	saveErr := item._saveGuardLocked()
+	if saveErr == nil {
+		saveErr = item._save()
+	}
+	if saveErr != nil {
+		item.info.UploadGuard, item.info.MutationMarker = oldGuard, ""
+		item.guardJournal = nil
+		if began {
+			item.info.Dirty = item.writeWasDirty
+			item.admissionChanging = false
+			item.cond.Broadcast()
+		}
+		return false, fmt.Errorf("vfs cache: failed to persist local mutation marker: %w", saveErr)
+	}
+	return began, nil
+}
+
+// mutationMarkerPending marks a first mutation whose upload generation is
+// created only when the changed bytes are durably synced.
+const mutationMarkerPending = "pending"
+
+// GuardedReceiptProof returns the durable, read-only proof for one unresolved
+// guarded generation. It is only valid when the local bytes and digest survived.
+func (item *Item) GuardedReceiptProof() (fs.GuardedReceiptProof, bool) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if !item.guardActive || item.guardJournal == nil || item.mutationUncertain ||
+		item.info.MutationMarker != "" || item.guardJournal.Receipt != nil ||
+		item.guardJournal.PlainHash == nil || item.guardJournal.PlainSize < 0 {
+		return fs.GuardedReceiptProof{}, false
+	}
+	journal := *item.guardJournal
+	if journal.AdmissionKey == "" || journal.SessionID == "" {
+		// The journal is the durable attempt. The admission state is only a
+		// fallback for a save that never completed.
+		if state, ok := item._admissionStateLocked(); ok {
+			if journal.AdmissionKey == "" {
+				journal.AdmissionKey = state.RequestKey
+			}
+			if journal.SessionID == "" {
+				journal.SessionID = state.UploadID
+			}
+		}
+	}
+	if journal.AdmissionKey == "" || journal.SessionID == "" {
+		return fs.GuardedReceiptProof{}, false
+	}
+	return fs.GuardedReceiptProof{
+		Service: journal.Intent.Service, PartOrigin: journal.Intent.PartOrigin, Owner: journal.Intent.Owner,
+		MountRoot: journal.Intent.MountRoot, RecoveryIncarnation: journal.Intent.RecoveryIncarnation,
+		AdmissionKey: journal.AdmissionKey, SessionID: journal.SessionID,
+		LocalGeneration: journal.Generation, Size: journal.PlainSize, Hash: *journal.PlainHash,
+	}, true
+}
+
+// guardedLocalProof hashes the complete local plaintext and proves the frozen
+// baseline at the backend. The cache item must be unlocked by the caller.
+func (item *Item) guardedLocalProof(ctx context.Context, guard fs.GuardedWriteFs, cacheObj fs.Object, intent fs.GuardedWriteIntent, size int64) (fs.ContentHash, error) {
+	in, err := cacheObj.Open(ctx)
+	if err != nil {
+		return fs.ContentHash{}, fmt.Errorf("vfs cache: failed to open guarded source: %w", err)
+	}
+	hash, verifyErr := guard.VerifyGuardedOriginal(ctx, intent, in, size)
+	return hash, errors.Join(verifyErr, in.Close())
+}
+
+// guardedNamespaceEpoch snapshots the receipt-installation fence, or zero when
+// the backend publishes no namespace epoch.
+func guardedNamespaceEpoch(f fs.Fs) uint64 {
+	if ns, ok := f.(fs.GuardedNamespaceFs); ok {
+		return ns.GuardedNamespaceEpoch()
+	}
+	return 0
+}
+
+// _proveGuardedBytes re-hashes the complete local plaintext against the digest
+// captured before the send. Bytes that cannot be proven never reconcile.
+//
+// Call with item.mu held.
+func (item *Item) _proveGuardedBytes(ctx context.Context, journal *fs.GuardedWriteJournal) error {
+	if journal.PlainHash == nil || journal.PlainSize < 0 {
+		return fs.ErrGuardedProofUnavailable
+	}
+	hasher, ok := item.c.fremote.(fs.GuardedPlaintextHasher)
+	if !ok {
+		return fs.ErrGuardedUnsupported
+	}
+	in, err := file.Open(item.c.toOSPath(item.name)) // No locking in Cache
+	if err != nil {
+		return err
+	}
+	hash, hashErr := hasher.HashGuardedPlaintext(ctx, in, journal.PlainSize)
+	closeErr := in.Close()
+	if hashErr != nil || closeErr != nil {
+		return errors.Join(hashErr, closeErr)
+	}
+	if hash.Algorithm != journal.PlainHash.Algorithm ||
+		!strings.EqualFold(hash.Value, journal.PlainHash.Value) {
+		return fs.ErrGuardedConflict
+	}
+	return nil
+}
+
+// errGuardNamespaceMoved reports that a namespace invalidation crossed an
+// attempt before its publication fence, so the attempt proved nothing durable.
+var errGuardNamespaceMoved = errors.New("vfs cache: guarded namespace moved during reconciliation")
+
+// reconcileGuard resolves one reloaded guarded generation without a new attempt.
+// It adopts a durable receipt, or the exact read-only result, and re-homes the
+// local alias onto the authoritative destination. It returns true only when the
+// generation became clean; every other outcome stays held and readable.
+//
+// A restart can replay the invalidation for the very move its receipt already
+// records. Nothing turns clean before an attempt's fence, so a fresh attempt
+// under the new epoch is safe; a namespace that never settles still holds.
+func (item *Item) reconcileGuard(ctx context.Context) (bool, error) {
+	const attempts = 5
+	for attempt := 0; ; attempt++ {
+		adopted, err := item.reconcileGuardAttempt(ctx)
+		if !errors.Is(err, errGuardNamespaceMoved) {
+			return adopted, err
+		}
+		if attempt+1 >= attempts {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			return false, item._holdLocked("vfs cache: namespace changed during reconciliation")
+		}
+	}
+}
+
+// reconcileGuardAttempt performs one read-only receipt proof and alias
+// placement fenced by the namespace epoch it started in.
+func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
+	item.mu.Lock()
+	if !item.guardActive || !item.info.Dirty {
+		item.mu.Unlock()
+		return false, nil
+	}
+	journal := item.guardJournal
+	generation := item.info.UploadGeneration
+	uncertain := item.mutationUncertain
+	item.mu.Unlock()
+
+	if uncertain || journal == nil || journal.Generation != generation {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		if item.guardHeld != "" {
+			return false, &writeback.HeldError{Reason: item.guardHeld}
+		}
+		return false, item._holdLocked("vfs cache: uncertain guarded generation")
+	}
+
+	item.mu.Lock()
+	proofErr := item._proveGuardedBytes(ctx, journal)
+	if proofErr != nil {
+		if errors.Is(proofErr, fs.ErrGuardedConflict) || errors.Is(proofErr, fs.ErrGuardedProofUnavailable) ||
+			errors.Is(proofErr, fs.ErrGuardedUnsupported) {
+			heldErr := item._holdLocked("vfs cache: local guarded bytes are not proven")
+			item.mu.Unlock()
+			return false, heldErr
+		}
+		item.mu.Unlock()
+		return false, proofErr
+	}
+	epoch := guardedNamespaceEpoch(item.c.fremote)
+	item.mu.Unlock()
+
+	resolver, ok := item.c.fremote.(fs.GuardedAliasResolver)
+	if !ok {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return false, item._holdLocked("vfs cache: guarded alias cannot be resolved")
+	}
+	alias, err := resolver.ResolveGuardedAlias(ctx, journal.Intent)
+	if err != nil {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return false, item._holdLocked("vfs cache: guarded destination is not current")
+	}
+
+	var receipt fs.GuardedCommit
+	var object fs.Object
+	if journal.Receipt != nil {
+		receipt = *journal.Receipt
+		if receipt.Generation != generation || receipt.Size != journal.PlainSize ||
+			journal.PlainHash == nil || receipt.Hash.Algorithm != journal.PlainHash.Algorithm ||
+			!strings.EqualFold(receipt.Hash.Value, journal.PlainHash.Value) {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			return false, item._holdLocked("vfs cache: durable receipt does not match the local proof")
+		}
+		object, err = item.c.fremote.NewObject(ctx, alias)
+		if err != nil {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			return false, item._holdLocked("vfs cache: guarded result is not readable")
+		}
+	} else {
+		reconciler, ok := item.c.fremote.(fs.GuardedReceiptFs)
+		if !ok {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			return false, item._holdLocked("vfs cache: guarded receipt cannot be reconciled")
+		}
+		proof, ok := item.GuardedReceiptProof()
+		if !ok {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			if item.guardHeld != "" {
+				return false, &writeback.HeldError{Reason: item.guardHeld}
+			}
+			return false, item._holdLocked("vfs cache: guarded attempt is not proven")
+		}
+		proof.NamespaceEpoch = epoch
+		result, reconcileErr := reconciler.ReconcileGuardedReceipt(ctx, proof)
+		if reconcileErr != nil {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			return false, item._holdLocked("vfs cache: guarded result could not be reconciled")
+		}
+		if result.ResultID == "" || result.Size != journal.PlainSize ||
+			result.Hash.Algorithm != journal.PlainHash.Algorithm ||
+			!strings.EqualFold(result.Hash.Value, journal.PlainHash.Value) ||
+			(result.NamespaceEpoch != 0 && result.NamespaceEpoch != epoch) {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			return false, item._holdLocked("vfs cache: reconciled result does not match the local proof")
+		}
+		object = result.Object
+		receipt = fs.GuardedCommit{
+			AdmissionKey: journal.AdmissionKey, SessionID: journal.SessionID, Generation: generation,
+			ResultID: result.ResultID, ResultGeneration: result.Generation,
+			ParentSegments: append([]string(nil), result.ParentSegments...), LocationKnown: result.LocationKnown,
+			NamespaceEpoch: epoch, Size: result.Size, Hash: result.Hash,
+		}
+	}
+
+	// Persist the exact receipt before the alias is reserved and before the
+	// generation may turn clean.
+	item.mu.Lock()
+	if item.info.UploadGeneration != generation {
+		item.mu.Unlock()
+		return false, &writeback.HeldError{Reason: "vfs cache: guarded generation changed during reconciliation"}
+	}
+	journal.Receipt = &receipt
+	journal.Reason = ""
+	if saveErr := item._saveGuardLocked(); saveErr != nil {
+		item.mu.Unlock()
+		return false, &writeback.HeldError{Reason: "vfs cache: reconciled receipt save failed"}
+	}
+	if saveErr := item._save(); saveErr != nil {
+		item.mu.Unlock()
+		return false, &writeback.HeldError{Reason: "vfs cache: reconciled receipt save failed"}
+	}
+	item.mu.Unlock()
+
+	if err := item.c.AdoptAlias(item, alias); err != nil {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return false, item._holdLocked("vfs cache: guarded alias is occupied")
+	}
+
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if guardedNamespaceEpoch(item.c.fremote) != epoch {
+		return false, errGuardNamespaceMoved
+	}
+	item.o = object
+	// No fingerprint yet: the adopted local bytes stay authoritative until a
+	// real listing binds this item to its object. A nil-object open must not
+	// treat the proven result as a deleted remote.
+	item.guardHeld = ""
+	item.info.GuardHold = ""
+	item.info.MutationMarker = ""
+	item.info.Dirty = false
+	if err := item._save(); err != nil {
+		item.info.Dirty = true
+		return false, item._holdLocked("vfs cache: reconciled clean metadata save failed")
+	}
+	return true, nil
+}
+
+// _syncGuardAttemptLocked copies the B2 admission identity into the durable
+// journal so a restart can prove this exact attempt read-only. Call with
+// item.mu held.
+func (item *Item) _syncGuardAttemptLocked() {
+	if !item.guardActive || item.guardJournal == nil {
+		return
+	}
+	state, ok := item._admissionStateLocked()
+	if !ok {
+		return
+	}
+	if item.guardJournal.AdmissionKey == state.RequestKey && item.guardJournal.SessionID == state.UploadID {
+		return
+	}
+	item.guardJournal.AdmissionKey, item.guardJournal.SessionID = state.RequestKey, state.UploadID
+	if err := item._saveGuardLocked(); err != nil {
+		fs.Errorf(item.name, "vfs cache: failed to persist guarded attempt: %v", err)
+		return
+	}
+	if err := item._save(); err != nil {
+		fs.Errorf(item.name, "vfs cache: failed to persist guarded attempt: %v", err)
+	}
+}
+
+// guardedHoldReason maps a typed guard refusal to one stable durable reason.
+func guardedHoldReason(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrGuardedProofUnavailable):
+		return "vfs cache: original content proof is unavailable"
+	case errors.Is(err, fs.ErrGuardedHold):
+		return "vfs cache: guarded write is held"
+	default:
+		return "vfs cache: guarded destination conflict"
+	}
+}
+
+// _recordGuardedReceipt persists the exact completed result and path before any
+// clean transition. Call with item.mu held.
+func (item *Item) _recordGuardedReceipt(o fs.Object, generation string) error {
+	published, ok := o.(fs.GuardedPublishedObject)
+	if !ok {
+		return item._holdLocked("vfs cache: guarded completion has no exact result")
+	}
+	result, ok := published.GuardedWriteResult()
+	if !ok || result.ResultID == "" {
+		return item._holdLocked("vfs cache: guarded completion has no exact result")
+	}
+	journal := item.guardJournal
+	if journal == nil || journal.Generation != generation || journal.PlainHash == nil {
+		return item._holdLocked("vfs cache: guarded journal does not match the completed generation")
+	}
+	if result.Size != journal.PlainSize || result.Hash.Algorithm != journal.PlainHash.Algorithm ||
+		!strings.EqualFold(result.Hash.Value, journal.PlainHash.Value) {
+		return item._holdLocked("vfs cache: guarded result does not match the local proof")
+	}
+	journal.Receipt = &fs.GuardedCommit{
+		AdmissionKey: journal.AdmissionKey, SessionID: journal.SessionID, Generation: generation,
+		ResultID: result.ResultID, ResultGeneration: result.Generation,
+		ParentSegments: append([]string(nil), result.ParentSegments...), LocationKnown: result.LocationKnown,
+		NamespaceEpoch: result.NamespaceEpoch, Size: result.Size, Hash: result.Hash,
+	}
+	journal.Reason = ""
+	return item._saveGuardLocked()
+}
+
+// _beginWrite cancels the old writer before content can change.
+// Call with item.mu held; the transition keeps later stores fail-closed.
+func (item *Item) _beginWrite() (bool, error) {
+	for item.admissionChanging {
+		item.cond.Wait()
+	}
+	if item.modified && item.storeCancel == nil && !item.admissionFrozen {
+		if item.admissionUnsaved {
+			return false, item._save()
+		}
+		return false, nil
+	}
+	item.admissionChanging = true
+	done := item.storeDone
+	if item.storeCancel != nil {
+		item.storeCancel()
+	}
+	item.mu.Unlock()
+	item.c.writeback.Remove(item.writeBackID)
+	if done != nil {
+		<-done
+	}
+	item.mu.Lock()
+	item.writeWasDirty = item.info.Dirty
+	item.info.Dirty = true
+	// Retain the old admission until bytes actually change. A crash here must
+	// not replay an old clean flag over newly written source bytes.
+	if !item.writeWasDirty || item.admissionUnsaved {
+		if err := item._save(); err != nil {
+			item.info.Dirty = item.writeWasDirty
+			item.admissionChanging = false
+			item.cond.Broadcast()
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (item *Item) _finishWrite(begin, changed bool) (err error) {
+	marker := item.info.MutationMarker
+	if changed {
+		if begin {
+			item._newUploadGeneration()
+		}
+		item.modified, item.info.Dirty = true, true
+		item.info.ModTime = time.Now()
+		item.info.ATime = item.info.ModTime
+		if marker != "" && (marker == item.info.UploadGeneration || marker == mutationMarkerPending || begin) {
+			item.info.MutationMarker = ""
+			if item.guardJournal != nil {
+				item.guardJournal.Generation = item.info.UploadGeneration
+				_ = item._saveGuardLocked()
+			}
+		}
+		err = item._save()
+		if err != nil && marker != "" {
+			// The bytes changed but the ranges and generation were not
+			// durably synced, so no range on disk is proof any more.
+			item.info.MutationMarker = marker
+			item.mutationUncertain = true
+			item.guardHeld = "vfs cache: local mutation metadata save failed"
+			item.info.GuardHold = item.guardHeld
+			if item.guardJournal != nil {
+				item.guardJournal.Reason = item.guardHeld
+				_ = item._saveGuardLocked()
+			}
+		}
+	} else {
+		if marker != "" {
+			// No byte changed, so the marker can be cleared alone.
+			item.info.MutationMarker = ""
+			_ = item._saveGuardLocked()
+			if saveErr := item._save(); saveErr != nil {
+				item.info.MutationMarker = marker
+				item.mutationUncertain = true
+				item.guardHeld = "vfs cache: local mutation marker clear failed"
+				item.info.GuardHold = item.guardHeld
+			} else {
+				err = saveErr
+			}
+		} else if begin && !item.writeWasDirty {
+			item.info.Dirty = false
+			err = item._save()
+		}
+	}
+	if begin {
+		item.admissionChanging = false
+		item.cond.Broadcast()
+	}
+	return err
+}
