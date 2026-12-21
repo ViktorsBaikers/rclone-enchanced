@@ -1201,3 +1201,91 @@ func TestB4FatalWriteBackNotRetried(t *testing.T) {
 		assert.True(t, sink.contains("upload succeeded"))
 	})
 }
+
+// TestWritebackRetryFloor proves a failing item is not retried in a hot loop
+// with --vfs-write-back 0, and that a repeated error is logged once at ERROR.
+func TestWritebackRetryFloor(t *testing.T) {
+	b4DebugLogs(t)
+	sink := &b4LogSink{}
+	fs.SetLogger(sink)
+	t.Cleanup(func() { fs.SetLogger(slog.Default().Handler()) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	opt := vfscommon.Opt
+	opt.WriteBack = 0
+	wb := New(ctx, &opt)
+
+	var mu sync.Mutex
+	calls := 0
+	wb.Add(0, "floor", 4, true, func(context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return errors.New("permanent failure")
+	})
+	time.Sleep(2500 * time.Millisecond)
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	assert.GreaterOrEqual(t, got, 2)
+	assert.LessOrEqual(t, got, 3)
+
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	errorsLogged, debugLogged := 0, 0
+	for _, r := range sink.records {
+		switch {
+		case r.Level == slog.LevelError && strings.Contains(r.Message, "failed to upload"):
+			errorsLogged++
+		case r.Level == slog.LevelDebug && strings.Contains(r.Message, "failed again"):
+			debugLogged++
+		}
+	}
+	assert.Equal(t, 1, errorsLogged)
+	assert.Equal(t, got-1, debugLogged)
+}
+
+type uploadConflictError struct{}
+
+func (uploadConflictError) Error() string        { return "upload conflict" }
+func (uploadConflictError) UploadConflict() bool { return true }
+
+// TestWritebackHoldsAfterRepeatedConflict proves that three consecutive
+// conflicts hold the item without guarded upload: no fourth attempt, the item
+// stays queued and listed as held, and only a new write runs it again.
+func TestWritebackHoldsAfterRepeatedConflict(t *testing.T) {
+	wb, cancel := newTestWriteBack(t)
+	defer cancel()
+	var mu sync.Mutex
+	calls := 0
+	put := func(context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return fmt.Errorf("vfs cache: failed to transfer file from cache to remote: %w", uploadConflictError{})
+	}
+	id := wb.Add(0, "conflict", 4, true, put)
+	require.Eventually(t, func() bool {
+		wb.mu.Lock()
+		defer wb.mu.Unlock()
+		return wb.lookup[id].held != ""
+	}, 10*time.Second, time.Millisecond)
+	waitUntilNoTransfers(t, wb)
+	require.NoError(t, wb.SetExpiry(id, time.Now(), 0))
+	time.Sleep(1500 * time.Millisecond)
+	mu.Lock()
+	assert.Equal(t, 3, calls)
+	mu.Unlock()
+	queue := wb.Queue()
+	require.Len(t, queue, 1)
+	assert.Contains(t, queue[0].Held, "upload conflicts with a committed result")
+	checkNotOnHeap(t, wb, wb.lookup[id])
+
+	done := make(chan struct{})
+	wb.Add(id, "conflict", 8, true, func(context.Context) error { close(done); return nil })
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a new write must run a conflict-held item again")
+	}
+}

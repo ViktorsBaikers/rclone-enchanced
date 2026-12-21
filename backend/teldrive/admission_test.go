@@ -2251,3 +2251,37 @@ func b2FinishedSourceDiscoveryControl(t *testing.T, ctx context.Context, x *b2Di
 	}))
 	require.NotZero(t, callbacks)
 }
+
+// A replayed completed session is adopted by Update only while its file is
+// still at the object's name; a trashed receipt stays not found.
+func TestUpdateReplayChecksIdentity(t *testing.T) {
+	for _, mode := range []string{"equal", "renamed", "trashed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := b2CommandContext(t)
+			x := newB2AdmissionFixture(t, ctx)
+			require.NoError(t, x.o.fs.dirCache.FindRoot(ctx, false))
+			source := b2AdmissionSource()
+			_, err := x.o.prepareUpload(ctx, "file.txt", source)
+			require.NoError(t, err)
+			x.completed, x.inactive = true, mode == "trashed"
+			if mode == "renamed" {
+				x.onFileList = func(string) { x.file.Name = "renamed.txt" }
+			}
+			err = x.o.Update(ctx, strings.NewReader("data"), source)
+			switch mode {
+			case "equal":
+				require.NoError(t, err)
+				assert.Equal(t, "winner", x.o.id)
+			case "renamed":
+				require.ErrorIs(t, err, errAdmissionConflict)
+				var conflict interface{ UploadConflict() bool }
+				require.ErrorAs(t, err, &conflict)
+				assert.True(t, conflict.UploadConflict())
+			case "trashed":
+				require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+			}
+			assert.Equal(t, 1, x.completes)
+			assert.Zero(t, x.puts)
+		})
+	}
+}

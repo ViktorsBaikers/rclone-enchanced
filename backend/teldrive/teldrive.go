@@ -1198,8 +1198,21 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if err != nil {
 		return err
 	}
-	_, err = o.completeUpload(ctx, info)
-	return err
+	if _, err = o.completeUpload(ctx, info); err != nil || !info.completed {
+		return err
+	}
+	// A replayed receipt is adopted only while its file is still at this name.
+	current, err := o.fs.lookupAcknowledgedUpload(ctx, o.Remote())
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return errAdmissionConflict
+	}
+	if err != nil {
+		return err
+	}
+	if found, ok := current.(*Object); !ok || found.id != info.completedFileID {
+		return errAdmissionConflict
+	}
+	return nil
 }
 
 // PutStream uploads to the remote path with the modTime given of indeterminate size

@@ -737,6 +737,11 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		return errors.New("vfs cache: writeback already active")
 	}
 	if done, err := item._completeFromRemote(ctx); done || err != nil {
+		if done && storeFn != nil && item.o != nil {
+			// The nested store uploaded without the caller's storeFn.
+			o := item.o
+			unlockMutexForCall(&item.mu, func() { storeFn(o) })
+		}
 		return err
 	}
 	if item.guardActive {
@@ -909,6 +914,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 
 	// Show item is clean and is eligible for cache removal
 	item.info.Dirty = false
+	item.incompleteLogged = false
 	// Clean metadata was committed before exposing the result.
 
 	return nil

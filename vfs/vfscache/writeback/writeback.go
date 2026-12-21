@@ -17,8 +17,13 @@ import (
 )
 
 const (
-	maxUploadDelay = 5 * time.Minute // max delay between upload attempts
+	maxUploadDelay     = 5 * time.Minute // max delay between upload attempts
+	minRetryDelay      = time.Second     // min delay before a failed upload is retried
+	maxUploadConflicts = 3               // consecutive conflicts that hold an item
 )
+
+// conflictHoldReason is the held reason after maxUploadConflicts conflicts.
+const conflictHoldReason = "upload conflicts with a committed result"
 
 // PutFn is the interface that item provides to store the data
 type PutFn func(context.Context) error
@@ -114,6 +119,8 @@ type writeBackItem struct {
 	tries     int                // number of times we have tried to upload
 	delay     time.Duration      // delay between upload attempts
 	held      string             // non-empty means non-runnable, never retried
+	conflicts int                // consecutive upload conflicts
+	lastErr   string             // text of the last logged failure
 }
 
 // A writeBackItems implements a priority queue by implementing
@@ -303,12 +310,14 @@ func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putF
 	wbItem, ok := wb.lookup[id]
 	if !ok {
 		wbItem = wb._newItem(id, name, size)
-	} else if wbItem.held != "" {
-		// A held generation stays non-runnable regardless of new writes.
+	} else if wbItem.held != "" && (!modified || wbItem.conflicts < maxUploadConflicts) {
+		// A held generation stays non-runnable regardless of new writes;
+		// only new data releases a conflict hold.
 		wbItem.putFn = putFn
 		wbItem.size = size
 		return wbItem.id
 	} else if modified {
+		wbItem.held, wbItem.conflicts = "", 0
 		if wbItem.uploading {
 			// We are uploading already so cancel the upload
 			wb._cancelUpload(wbItem)
@@ -420,7 +429,17 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	wb.uploads--
 
 	if err != nil {
+		var conflict interface{ UploadConflict() bool }
+		if errors.As(err, &conflict) && conflict.UploadConflict() {
+			wbItem.conflicts++
+			if wbItem.conflicts >= maxUploadConflicts {
+				err = &HeldError{Reason: conflictHoldReason}
+			}
+		} else {
+			wbItem.conflicts = 0
+		}
 		if errors.Is(err, ErrHeld) {
+			wbItem.lastErr = ""
 			// A held generation is a durable disposition, not a transient
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
@@ -446,20 +465,22 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			return
 		}
 		// FIXME should this have a max number of transfer attempts?
-		wbItem.delay *= 2
-		if wbItem.delay > maxUploadDelay {
-			wbItem.delay = maxUploadDelay
-		}
+		wbItem.delay = min(max(wbItem.delay*2, minRetryDelay), maxUploadDelay)
 		if errors.Is(err, context.Canceled) {
 			fs.Infof(wbItem.name, "vfs cache: upload canceled")
 			// Upload was cancelled so reset timer
 			wbItem.delay = time.Duration(wb.opt.WriteBack)
-		} else {
+			wbItem.lastErr = ""
+		} else if msg := err.Error(); msg != wbItem.lastErr {
+			wbItem.lastErr = msg
 			fs.Errorf(wbItem.name, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, err)
+		} else {
+			fs.Debugf(nil, "vfs cache: upload of queue item %d failed again try #%d, will retry in %v", wbItem.id, wbItem.tries, wbItem.delay)
 		}
-		// push the item back on the queue for retry
+		// push the item back on the queue for retry, never sooner than
+		// minRetryDelay so --vfs-write-back 0 cannot spin
 		wb._pushItem(wbItem)
-		wb.items._update(wbItem, time.Now().Add(wbItem.delay))
+		wb.items._update(wbItem, time.Now().Add(max(wbItem.delay, minRetryDelay)))
 	} else {
 		fs.Infof(wbItem.name, "vfs cache: upload succeeded try #%d", wbItem.tries)
 		// show that we are done with the item

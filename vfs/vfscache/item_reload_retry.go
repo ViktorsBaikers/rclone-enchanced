@@ -16,6 +16,10 @@ import (
 
 type reloadRetryKey struct{}
 
+// ErrIncompleteSource reports a partially cached file that is kept dirty
+// because no remote object can complete it.
+var ErrIncompleteSource = errors.New("vfs cache: partially cached file not sent, its remote source is missing")
+
 // unreadableMetaSuffix names a data file kept aside because its metadata
 // could not be read; the cache reload walk skips names keptUnreadableName matches.
 const unreadableMetaSuffix = ".#vfs-unreadable-meta-"
@@ -146,11 +150,13 @@ func (item *Item) _completeFromRemote(ctx context.Context) (done bool, err error
 	if !item.incompleteLogged {
 		item.incompleteLogged = true
 		fs.Errorf(item.name, "vfs cache: cannot complete partially cached file, its remote source is missing; keeping it locally")
+	} else {
+		fs.Debugf(item.c.fremote, "vfs cache: partially cached file still has no remote source")
 	}
 	if err != nil {
 		return false, fmt.Errorf("vfs cache: failed to complete partially cached file: %w", err)
 	}
-	return false, errors.New("vfs cache: partially cached file not sent, its remote source is missing")
+	return false, ErrIncompleteSource
 }
 
 // _presentFrom reports whether every byte that o could supply is cached. As
