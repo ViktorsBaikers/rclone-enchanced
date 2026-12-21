@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +28,7 @@ import (
 	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -315,7 +317,9 @@ type b3ReconcileFixture struct {
 	failLists    bool
 	statusHook   func()
 	completeHook func(*b3Upload)
-	failGets     int // answer this many by-id metadata reads with 503
+	failGets     int // answer this many by-id metadata reads with failCode
+	failCode     int // status for failGets; 503 when zero
+	listHook     func(parent string)
 	creates      int
 	parts        int
 	completes    int
@@ -435,13 +439,13 @@ func (f *b3ReconcileFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/files/"):
 		f.mu.Lock()
 		entry, ok := f.entries[strings.TrimPrefix(r.URL.Path, "/api/v1/files/")]
-		fail := f.failGets > 0
+		fail, code := f.failGets > 0, cmp.Or(f.failCode, http.StatusServiceUnavailable)
 		if fail {
 			f.failGets--
 		}
 		f.mu.Unlock()
 		if fail {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.WriteHeader(code)
 			_, _ = io.WriteString(w, `{"error":{"code":"fixture_unavailable","message":"metadata unavailable"}}`)
 			return
 		}
@@ -499,8 +503,11 @@ func (f *b3ReconcileFixture) serveList(w http.ResponseWriter, r *http.Request) {
 		parent = ""
 	}
 	f.mu.Lock()
-	fail := f.failLists
+	fail, hook := f.failLists, f.listHook
 	f.mu.Unlock()
+	if hook != nil {
+		hook(parent)
+	}
 	if fail {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = io.WriteString(w, `{"error":{"code":"fixture_list","message":"list failed"}}`)
@@ -1172,6 +1179,7 @@ func TestB3DirtyFolderFollow(t *testing.T) {
 				return
 			}
 			require.Contains(t, v.cache.HeldItem(name), "name no longer holds the result")
+			require.True(t, b3Persisted(t, m, "name no longer holds the result"), "a definitive mismatch is durable")
 			require.NotNil(t, v.cache.DirtyItem(name))
 			require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
 		})
@@ -1187,17 +1195,16 @@ func legacyContentPath(p string) string {
 	return p
 }
 
-// A by-id parent read that fails transiently on every reconciling fence check
-// never drops the restarted generation: it ends held, listed and readable.
-func TestB3GuardedRestartTransientFenceHolds(t *testing.T) {
-	const payload = "pending bytes behind a failing fence lookup"
+// b3PendingRestart leaves one guarded attempt whose completion response was
+// lost, reveals its committed result and returns the stopped mount.
+func b3PendingRestart(t *testing.T, payload string) (*b3RestartMount, *b3ReconcileFixture, string) {
+	t.Helper()
 	m := b3NewRestartMount(t)
 	fixture := newB3ReconcileFixture()
 	fixture.addFolder("folder-1", "folder", "")
 	fixture.failComplete = true
 	v := m.start(t, fixture)
 	t.Cleanup(v.Shutdown)
-
 	const name = "folder/pending.txt"
 	b3WritePending(t, v, name, payload)
 	forceWriteback(t, v, name)
@@ -1208,25 +1215,183 @@ func TestB3GuardedRestartTransientFenceHolds(t *testing.T) {
 	session := fixture.uploadID(t)
 	b3WaitAttempt(t, m, session)
 	v.Shutdown()
-
 	m.remote.(fs.DirCacheFlusher).DirCacheFlush()
 	fixture.mu.Lock()
 	fixture.uploads[session].segments = []string{"folder"}
 	fixture.mu.Unlock()
 	fixture.reveal()
-	// The first status moves the fence; from then on every by-id parent read
-	// fails transiently, starting with the fence's own re-verification.
+	return m, fixture, session
+}
+
+// b3Persisted reports whether any cache file on disk contains text.
+func b3Persisted(t *testing.T, m *b3RestartMount, text string) bool {
+	t.Helper()
+	found := false
+	_ = filepath.WalkDir(m.root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if data, readErr := os.ReadFile(path); readErr == nil && strings.Contains(string(data), text) {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// b3CacheFiles snapshots every cache file on disk.
+func b3CacheFiles(t *testing.T, m *b3RestartMount) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	require.NoError(t, filepath.WalkDir(m.root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		files[path] = string(data)
+		return err
+	}))
+	return files
+}
+
+// b3InjectReconcileSleep replaces the background backoff: each wait is
+// reported on the returned channel and lasts until wake is closed.
+func b3InjectReconcileSleep(t *testing.T) (slept <-chan time.Duration, wake chan struct{}) {
+	t.Helper()
+	waits, wake := make(chan time.Duration, 64), make(chan struct{})
+	previous := vfscache.GuardReconcileSleep
+	vfscache.GuardReconcileSleep = func(ctx context.Context, d time.Duration) bool {
+		select {
+		case waits <- d:
+		default:
+		}
+		select {
+		case <-wake:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	t.Cleanup(func() { vfscache.GuardReconcileSleep = previous })
+	return waits, wake
+}
+
+// A server that fails every fence read at mount start leaves the generation
+// held in memory only, listed and readable; once the server answers, the
+// background reconciliation adopts it clean without any durable hold.
+func TestB3GuardedRestartRetriesWhileServerUnavailable(t *testing.T) {
+	const name, payload = "folder/pending.txt", "pending bytes behind an unavailable server"
+	m, fixture, _ := b3PendingRestart(t, payload)
+	recovered := false
+	fixture.statusHook = func() {
+		m.remote.(fs.DirCacheFlusher).DirCacheFlush()
+		fixture.mu.Lock()
+		if !recovered {
+			fixture.failGets = 1 << 20
+		}
+		fixture.mu.Unlock()
+	}
+	slept, wake := b3InjectReconcileSleep(t)
+
+	v := m.restartClient(t)
+	t.Cleanup(v.Shutdown)
+
+	require.Equal(t, time.Second, b3VFSReceive(t, slept))
+	require.Contains(t, v.cache.HeldItem(name), "reconcile did not settle")
+	require.False(t, b3Persisted(t, m, "did not settle"), "a transient outcome is never durable")
+	require.NotNil(t, v.cache.DirtyItem(name))
+	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
+
+	fixture.mu.Lock()
+	recovered, fixture.failGets = true, 0
+	fixture.mu.Unlock()
+	close(wake)
+	require.Eventually(t, func() bool {
+		return v.cache.DirtyItem(name) == nil && v.cache.HeldItem(name) == ""
+	}, 10*time.Second, time.Millisecond)
+	require.False(t, b3Persisted(t, m, "did not settle"))
+	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
+}
+
+// A mount cancelled while a background reconciliation is in flight writes
+// nothing, even though the server would now prove the result: no hold, no
+// journal change and no clean transition reach the disk.
+func TestB3GuardedRestartCancelledWritesNothing(t *testing.T) {
+	const name, payload = "folder/pending.txt", "pending bytes of a cancelled mount"
+	m, fixture, _ := b3PendingRestart(t, payload)
+	var v *VFS
+	armed, cancelled := false, false
 	fixture.statusHook = func() {
 		m.remote.(fs.DirCacheFlusher).DirCacheFlush()
 		fixture.mu.Lock()
 		fixture.failGets = 1 << 20
 		fixture.mu.Unlock()
 	}
+	// The retry adopts the durable receipt by listing its parent; the mount
+	// is cancelled during that read.
+	fixture.listHook = func(parent string) {
+		fixture.mu.Lock()
+		defer fixture.mu.Unlock()
+		if armed && parent == "folder-1" && !cancelled {
+			cancelled = true
+			v.cancel()
+		}
+	}
+	slept, wake := b3InjectReconcileSleep(t)
 
 	v = m.restartClient(t)
 	t.Cleanup(v.Shutdown)
-
+	b3VFSReceive(t, slept)
 	require.Contains(t, v.cache.HeldItem(name), "reconcile did not settle")
-	require.NotNil(t, v.cache.DirtyItem(name))
+	before := b3CacheFiles(t, m)
+	fixture.mu.Lock()
+	armed, fixture.failGets = true, 0
+	fixture.mu.Unlock()
+	close(wake)
+
+	require.Eventually(t, func() bool {
+		fixture.mu.Lock()
+		defer fixture.mu.Unlock()
+		return cancelled
+	}, 5*time.Second, time.Millisecond)
+	require.Never(t, func() bool {
+		return !assert.ObjectsAreEqual(before, b3CacheFiles(t, m))
+	}, 300*time.Millisecond, 10*time.Millisecond)
+	require.Equal(t, before, b3CacheFiles(t, m))
+}
+
+// The VFS fence itself finds another file id at the name: the backend proof
+// read the result, then an intruder took the name before installation.
+func TestB3GuardedRestartFenceDetectsIntruder(t *testing.T) {
+	const name, payload = "folder/pending.txt", "pending bytes whose name is taken late"
+	m, fixture, session := b3PendingRestart(t, payload)
+	moved, lists := false, 0
+	fixture.statusHook = func() {
+		m.remote.(fs.DirCacheFlusher).DirCacheFlush()
+		fixture.mu.Lock()
+		moved = true
+		fixture.mu.Unlock()
+	}
+	// The backend re-proof lists the parent first; the VFS fence lists it next.
+	fixture.listHook = func(parent string) {
+		fixture.mu.Lock()
+		swap := false
+		if moved && parent == "folder-1" {
+			lists++
+			swap = lists == 2
+		}
+		fixture.mu.Unlock()
+		if swap {
+			fixture.setEntry("file-"+session, "pending.txt", "file", "elsewhere-1")
+			fixture.setEntry("intruder", "pending.txt", "file", "folder-1")
+		}
+	}
+
+	v := m.restartClient(t)
+	t.Cleanup(v.Shutdown)
+
+	require.Equal(t, "vfs cache: guarded name does not hold the result", v.cache.HeldItem(name))
+	require.True(t, b3Persisted(t, m, "guarded name does not hold the result"))
 	require.Equal(t, payload, string(b3OpenBytes(t, v, name)))
 }

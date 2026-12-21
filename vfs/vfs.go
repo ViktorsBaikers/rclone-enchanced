@@ -395,6 +395,7 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
 		// Restart-held guarded generations must be visible and resolved before
 		// anything else serves; nothing is queued or sent before this.
 		cache.SetLocalAdd(vfs.AddLocalVirtual)
+		cache.SetLocalRemove(vfs.RemoveLocalVirtual)
 		cache.ReconcileGuarded(vfs.ctx)
 		// Offline quarantine takes the exclusive form of this same lock, so a
 		// running client refuses separation instead of losing held bytes.
@@ -1015,6 +1016,33 @@ func (vfs *VFS) AddLocalVirtual(remote string, size int64) error {
 		dir = child
 	}
 	return nil
+}
+
+// RemoveLocalVirtual drops the local-only file entry at remote, which an
+// adopted guarded generation no longer needs, and makes its directory stale so
+// the next listing binds the authoritative object.
+func (vfs *VFS) RemoveLocalVirtual(remote string) {
+	segments := strings.Split(strings.Trim(remote, "/"), "/")
+	dir := vfs.root
+	for _, leaf := range segments[:len(segments)-1] {
+		dir.mu.Lock()
+		child, ok := dir.items[leaf].(*Dir)
+		dir.mu.Unlock()
+		if !ok {
+			return
+		}
+		dir = child
+	}
+	leaf := segments[len(segments)-1]
+	dir.mu.Lock()
+	defer dir.mu.Unlock()
+	if _, ok := dir.local[leaf]; !ok {
+		return
+	}
+	delete(dir.local, leaf)
+	dir._deleteVirtual(leaf)
+	delete(dir.items, leaf)
+	dir.read = time.Time{}
 }
 
 // Readlink returns the destination of the named symbolic link.

@@ -740,6 +740,10 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		return err
 	}
 	if item.guardActive {
+		if !item.mutationUncertain && item.guardHeld != "" && item.info.GuardHold == "" {
+			// A memory-only hold waits for its background reconciliation.
+			return &writeback.HeldError{Reason: item.guardHeld}
+		}
 		if item.mutationUncertain || item.guardHeld != "" {
 			return item._holdLocked(item.guardHeld)
 		}

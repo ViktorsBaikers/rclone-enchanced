@@ -453,30 +453,27 @@ func guardedMismatchReason(err error, fallback string) string {
 // reconcileGuard resolves one reloaded guarded generation without a new attempt.
 // It adopts a durable receipt, or the exact read-only result, and re-homes the
 // local alias onto the authoritative destination. It returns true only when the
-// generation became clean; every other outcome stays held and readable.
+// generation became clean. Only a definitive mismatch persists a hold; any
+// other outcome is returned for the caller to retry.
 //
 // A restart can replay the invalidation for the very move its receipt already
 // records. Nothing turns clean before an attempt's fence, so a fresh attempt
-// under the new epoch is safe; a namespace that never settles still holds.
+// under the new epoch is safe.
 func (item *Item) reconcileGuard(ctx context.Context) (bool, error) {
 	const attempts = 5
-	var cause error
+	var err error
 	for range attempts {
-		adopted, err := item.reconcileGuardAttempt(ctx)
-		if err == nil || errors.Is(err, writeback.ErrHeld) {
+		var adopted bool
+		adopted, err = item.reconcileGuardAttempt(ctx)
+		if !errors.Is(err, errGuardNamespaceMoved) || ctx.Err() != nil {
 			return adopted, err
 		}
-		// Nothing queues a restarted guarded item, so any other outcome is
-		// retried here and ends in a visible hold, never a silent drop.
-		cause = err
 	}
-	item.mu.Lock()
-	defer item.mu.Unlock()
-	return false, item._holdLocked(reconcileUnsettledReason(cause))
+	return false, err
 }
 
 // reconcileUnsettledReason classifies why reconciliation did not settle
-// without carrying the cause's text into the durable reason.
+// without carrying the cause's text into the reason.
 func reconcileUnsettledReason(cause error) string {
 	class := "transient error"
 	switch {
@@ -484,18 +481,20 @@ func reconcileUnsettledReason(cause error) string {
 		class = "no outcome"
 	case errors.Is(cause, errGuardNamespaceMoved):
 		class = "namespace moved"
-	case errors.Is(cause, context.Canceled), errors.Is(cause, context.DeadlineExceeded):
-		class = "canceled"
 	}
 	return "vfs cache: reconcile did not settle: " + class
 }
 
-// _holdUnresolvedLocked holds a dirty guarded generation that reconciliation
-// left neither held nor adopted. Call with item.mu held.
-func (item *Item) _holdUnresolvedLocked(cause error) {
-	if item.guardActive && item.info.Dirty && item.guardHeld == "" {
-		_ = item._holdLocked(reconcileUnsettledReason(cause))
+// _holdTransientLocked keeps a dirty guarded generation which reconciliation
+// left neither adopted nor durably held visible and non-runnable. The hold is
+// memory only, so a server outage never needs a manual release; it reports
+// whether the caller must reconcile again. Call with item.mu held.
+func (item *Item) _holdTransientLocked(cause error) bool {
+	if !item.guardActive || !item.info.Dirty || item.info.GuardHold != "" {
+		return false
 	}
+	item.guardHeld = reconcileUnsettledReason(cause)
+	return true
 }
 
 // reconcileGuardAttempt performs one read-only receipt proof and alias
@@ -514,8 +513,8 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 	if uncertain || journal == nil || journal.Generation != generation {
 		item.mu.Lock()
 		defer item.mu.Unlock()
-		if item.guardHeld != "" {
-			return false, &writeback.HeldError{Reason: item.guardHeld}
+		if item.info.GuardHold != "" {
+			return false, &writeback.HeldError{Reason: item.info.GuardHold}
 		}
 		return false, item._holdLocked("vfs cache: uncertain guarded generation")
 	}
@@ -564,6 +563,9 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 		}
 		object, err = item.c.fremote.NewObject(ctx, alias)
 		if err != nil {
+			if !guardedDefinitive(err) {
+				return false, err
+			}
 			item.mu.Lock()
 			defer item.mu.Unlock()
 			return false, item._holdLocked("vfs cache: guarded result is not readable")
@@ -579,8 +581,8 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 		if !ok {
 			item.mu.Lock()
 			defer item.mu.Unlock()
-			if item.guardHeld != "" {
-				return false, &writeback.HeldError{Reason: item.guardHeld}
+			if item.info.GuardHold != "" {
+				return false, &writeback.HeldError{Reason: item.info.GuardHold}
 			}
 			return false, item._holdLocked("vfs cache: guarded attempt is not proven")
 		}
@@ -590,6 +592,10 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 			return false, errGuardNamespaceMoved
 		}
 		if reconcileErr != nil {
+			if !guardedDefinitive(reconcileErr) && !errors.Is(reconcileErr, fs.ErrGuardedProofUnavailable) &&
+				!errors.Is(reconcileErr, fs.ErrGuardedUnsupported) {
+				return false, reconcileErr
+			}
 			item.mu.Lock()
 			defer item.mu.Unlock()
 			return false, item._holdLocked(guardedMismatchReason(reconcileErr, "vfs cache: guarded result could not be reconciled"))
@@ -613,6 +619,10 @@ func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {
 
 	// Persist the exact receipt before the alias is reserved and before the
 	// generation may turn clean.
+	if err := ctx.Err(); err != nil {
+		// Shutdown writes nothing, not even an adopted receipt.
+		return false, err
+	}
 	item.mu.Lock()
 	if item.info.UploadGeneration != generation {
 		item.mu.Unlock()

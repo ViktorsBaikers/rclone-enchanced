@@ -56,6 +56,7 @@ type Cache struct {
 	writeback  *writeback.WriteBack                  // holds Items for writeback
 	avFn       AddVirtualFn                          // if set, can be called to add dir entries
 	localFn    func(remote string, size int64) error // if set, adds a local-only overlay entry
+	localRmFn  func(remote string)                   // if set, drops a local-only overlay entry
 
 	mu            sync.Mutex       // protects the following variables
 	cond          sync.Cond        // cond lock for synchronous cache cleaning
@@ -424,6 +425,28 @@ func (c *Cache) AddLocal(remote string, size int64) error {
 	return c.localFn(remote, size)
 }
 
+// SetLocalRemove registers the callback which drops a local-only overlay entry
+// once its generation was adopted, so a listing binds the real object.
+func (c *Cache) SetLocalRemove(fn func(remote string)) {
+	c.localRmFn = fn
+}
+
+// GuardReconcileSleep waits d before a background guarded reconciliation and
+// reports false once ctx ends. Tests replace it before the cache starts.
+var GuardReconcileSleep = func(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// guardReconcileMaxDelay caps the background reconciliation backoff.
+const guardReconcileMaxDelay = 5 * time.Minute
+
 // SetLocalAdd registers the local-only overlay callback. It must be called
 // before ReconcileGuarded so restart-held generations stay readable.
 func (c *Cache) SetLocalAdd(fn func(remote string, size int64) error) {
@@ -445,28 +468,57 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 		items = append(items, item)
 	}
 	c.mu.Unlock()
+	sleep := GuardReconcileSleep
 	for _, item := range items {
 		adopted, err := item.reconcileGuard(ctx)
+		if ctx.Err() != nil {
+			// Shutdown: nothing is held, persisted or published.
+			return
+		}
 		if err != nil {
 			fs.Infof(item.name, "vfs cache: guarded generation stays held: %v", err)
 		}
-		item.mu.Lock()
-		if !adopted {
-			item._holdUnresolvedLocked(err)
-		}
-		name, size, held := item.name, item.info.Size, item.guardHeld
-		item.mu.Unlock()
 		if adopted {
 			// The clean item is discoverable through a normal listing, which
 			// carries the authoritative object. A virtual entry without one
 			// would let a nil-object open discard the clean cache file.
 			continue
 		}
+		item.mu.Lock()
+		retry := item._holdTransientLocked(err)
+		name, size, held := item.name, item.info.Size, item.guardHeld
+		item.mu.Unlock()
 		if held != "" {
 			if err := c.AddLocal(name, size); err != nil {
 				fs.Errorf(name, "vfs cache: failed to publish local overlay: %v", err)
 			}
 		}
+		if retry {
+			go c.retryReconcileGuarded(item, sleep)
+		}
+	}
+}
+
+// retryReconcileGuarded reconciles one transiently held generation again with
+// exponential backoff for the cache lifetime, until it is adopted or durably
+// held. An adopted item leaves the local overlay for its real listing.
+func (c *Cache) retryReconcileGuarded(item *Item, sleep func(context.Context, time.Duration) bool) {
+	for delay := time.Second; sleep(c.ctx, delay); delay = min(delay*2, guardReconcileMaxDelay) {
+		adopted, err := item.reconcileGuard(c.ctx)
+		if c.ctx.Err() != nil {
+			return
+		}
+		item.mu.Lock()
+		name := item.name
+		retry := !adopted && item._holdTransientLocked(err)
+		item.mu.Unlock()
+		if adopted && c.localRmFn != nil {
+			c.localRmFn(name)
+		}
+		if !retry {
+			return
+		}
+		fs.Debugf(name, "vfs cache: guarded reconciliation retries in %v: %v", delay, err)
 	}
 }
 

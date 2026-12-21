@@ -369,7 +369,7 @@ func (f *Fs) ReconcileGuardedReceipt(ctx context.Context, proof fs.GuardedReceip
 		parentID := parentIDOrRoot(entry.ParentId)
 		destination := api.GuardedUploadDestination{MountRoot: proof.MountRoot, ParentID: &parentID}
 		if err := f.verifyGuardedParent(ctx, destination); err != nil {
-			return result, err
+			return result, f.noteGuardedError(err)
 		}
 	}
 	remote := f.opt.Enc.ToStandardName(entry.Name)
@@ -636,8 +636,10 @@ func (f *Fs) verifyGuardedParent(ctx context.Context, destination api.GuardedUpl
 	for depth := 0; depth < 256; depth++ {
 		info, err := f.getFileByID(ctx, parentID)
 		if err != nil {
-			if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorPermissionDenied) ||
-				errors.Is(err, fs.ErrorImmutableModified) {
+			// A 401 is an expiring credential, not a changed parent: it stays transient.
+			var status *apiError
+			forbidden := errors.As(err, &status) && status.StatusCode == http.StatusForbidden
+			if errors.Is(err, fs.ErrorObjectNotFound) || forbidden || errors.Is(err, fs.ErrorImmutableModified) {
 				return errUploadDestinationChanged
 			}
 			return err

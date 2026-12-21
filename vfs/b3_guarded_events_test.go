@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
@@ -122,4 +123,24 @@ func TestB3GuardedUploadHeldWhenNameReplaced(t *testing.T) {
 	require.NotNil(t, v.cache.DirtyItem(name))
 	_, _, completes, _, _ := fixture.counts()
 	require.Equal(t, 1, completes)
+}
+
+// An expired credential while the fence re-reads the parent is transient: the
+// upload is retried and installed, never held as a moved parent.
+func TestB3GuardedUploadRetriesUnauthorizedParentCheck(t *testing.T) {
+	fixture := newB3ReconcileFixture()
+	fixture.addFolder(b3GuardFolder, "folder", "")
+	const name, payload = "folder/pending.txt", "guarded bytes across an expired credential"
+	v := b3GuardedEventUpload(t, fixture, name, payload, func(s b3VFSStream, streams <-chan b3VFSStream, upload *b3Upload) {
+		fixture.reveal()
+		b3VFSApply(t, s, streams, 11, b3VFSChange(11, "file.created", b3GuardResource, "file", "", b3VFSLocation(b3GuardFolder, "pending.txt")))
+		fixture.mu.Lock()
+		fixture.failGets, fixture.failCode = 1, http.StatusUnauthorized
+		fixture.mu.Unlock()
+	})
+	require.Empty(t, v.cache.HeldItem(name))
+	require.Nil(t, v.cache.DirtyItem(name))
+	fixture.mu.Lock()
+	require.Zero(t, fixture.failGets, "the parent check saw the 401")
+	fixture.mu.Unlock()
 }
