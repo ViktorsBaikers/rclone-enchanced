@@ -195,7 +195,8 @@ backend refuses rather than falling back to unguarded mutation.
 
 Known limitation: with --vfs-write-back greater than zero, a restart or
 a rename while a file is pending leaves it held until an operator
-intervenes; not recommended until fixed.
+intervenes, and the hold persists across later restarts; not recommended
+until fixed.
 `,
 		}, {
 			Name:     config.ConfigEncoding,
