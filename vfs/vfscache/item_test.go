@@ -1786,12 +1786,15 @@ func TestB2VFSWriteJournalPersistenceFailure(t *testing.T) {
 	for _, mode := range []string{"write", "truncate"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
-			x := &b2CacheOracle{cacheDir: root, keys: make(map[string]bool)}
+			// An existing remote object could refill unrecorded ranges, so each write must persist them.
+			x := &b2CacheOracle{cacheDir: root, keys: make(map[string]bool), original: []byte("orig")}
 			server := httptest.NewServer(http.HandlerFunc(x.serve))
 			defer server.Close()
-			_, c := b2OwnedCache(t, root, server.URL)
+			ctx, c := b2OwnedCache(t, root, server.URL)
 			item, _ := c.get("file.txt")
-			require.NoError(t, item.Open(nil))
+			obj, err := c.fremote.NewObject(ctx, item.name)
+			require.NoError(t, err)
+			require.NoError(t, item.Open(obj))
 			n, err := item.WriteAt([]byte("data"), 0)
 			require.NoError(t, err)
 			require.Equal(t, 4, n)

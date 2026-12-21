@@ -672,7 +672,11 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 				_ = item._saveGuardLocked()
 			}
 		}
-		err = item._save()
+		// Without a remote object nothing can refill unrecorded ranges, so an
+		// unguarded write saves only with a new generation, as upstream.
+		if begin || marker != "" || item.guardActive || item.o != nil {
+			err = item._save()
+		}
 		if err != nil && marker != "" {
 			// The bytes changed but the ranges and generation were not
 			// durably synced, so no range on disk is proof any more.
