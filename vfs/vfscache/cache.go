@@ -1153,13 +1153,14 @@ func (c *Cache) addPreserved(osPath string) {
 }
 
 // expirePreserved removes kept-aside unreadable-metadata data files whose own
-// modification time is older than maxAge and returns the bytes the remaining
-// ones hold. maxAge <= 0 removes nothing: the data may be the only copy of
-// unsent changes. Logs carry sizes only, never names or paths.
+// modification time is older than maxAge, never earlier than the write-back
+// delay, and returns the bytes the remaining ones hold. maxAge <= 0 removes
+// nothing: the data may be the only copy of unsent changes. Logs carry sizes
+// only, never names or paths.
 func (c *Cache) expirePreserved(maxAge time.Duration) (used int64) {
 	c.preservedMu.Lock()
 	defer c.preservedMu.Unlock()
-	cutoff := time.Now().Add(-maxAge)
+	cutoff := time.Now().Add(-max(maxAge, time.Duration(c.opt.WriteBack)))
 	for osPath := range c.preserved {
 		fi, err := os.Lstat(osPath)
 		if os.IsNotExist(err) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,4 +73,23 @@ func TestPreservedFilesSurviveQuotaPurge(t *testing.T) {
 	c.purgeOld(0)
 	assert.FileExists(t, p)
 	assert.Equal(t, int64(100), c.updateUsed())
+}
+
+// Preserved data may hold unsent changes, so it outlives a write-back delay
+// longer than max age; max age <= 0 still never expires it.
+func TestPreservedFilesKeptWithinWriteBack(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.WriteBack = fs.Duration(3 * time.Hour)
+	_, c := newTestCacheOpt(t, opt)
+	within := writePreserved(t, c, "within.txt", "abc", 2*time.Hour)
+	past := writePreserved(t, c, "past.txt", "abcd", 4*time.Hour)
+	require.NoError(t, c.reload(context.Background()))
+
+	c.purgeOld(0)
+	assert.FileExists(t, past)
+	c.purgeOld(time.Hour)
+	assert.FileExists(t, within)
+	assert.NoFileExists(t, past)
+	assert.Equal(t, int64(3), c.updateUsed())
 }
