@@ -2,12 +2,22 @@ package vfscache
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/ranges"
 )
 
 type reloadRetryKey struct{}
+
+// unreadableMetaSuffix names a data file kept aside because its metadata
+// could not be read; the cache reload walk skips such files.
+const unreadableMetaSuffix = ".#vfs-unreadable-meta-"
 
 // lookupFailed handles a dirty item whose destination lookup failed at
 // reload. A fully cached item proceeds to upload as upstream does. Otherwise
@@ -18,7 +28,8 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 		return false, lookupErr
 	}
 	item.mu.Lock()
-	present := item._present()
+	unknown := item.metaUnreadable
+	present := !unknown && item._present()
 	item.lookupPending = !present
 	item.mu.Unlock()
 	if present && !fs.IsUploadAdmissionError(lookupErr) {
@@ -30,8 +41,11 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 	if err != nil {
 		return false, fmt.Errorf("reload: failed to read size: %w", err)
 	}
-	if err = item.c.AddVirtual(item.name, size, false); err != nil {
-		return false, fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
+	// Data whose metadata is unreadable is not listed until it is known to be the only copy.
+	if !unknown {
+		if err = item.c.AddVirtual(item.name, size, false); err != nil {
+			return false, fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
+		}
 	}
 	// A separate handle: the real upload is queued under item.writeBackID once the lookup succeeds.
 	item.c.writeback.Add(0, item.name, size, true, func(ctx context.Context) error {
@@ -40,5 +54,63 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 		}
 		return item.reload(context.WithValue(ctx, reloadRetryKey{}, true))
 	})
+	return false, nil
+}
+
+// _unreadableMeta marks an unguarded item whose metadata could not be read.
+// Nothing is saved, opened or sent until reload resolves it.
+//
+// Call with the lock held.
+func (item *Item) _unreadableMeta(loadErr error) {
+	item.metaUnreadable = true
+	item.admissionErr = loadErr
+	now := time.Now()
+	item.info = Info{ModTime: now, ATime: now, Size: item.info.Size, Dirty: true}
+}
+
+// recoverUnreadableMeta resolves an unguarded item whose metadata could not
+// be read, so the file never stays unreadable. If a remote object exists the
+// local data is kept aside, as it may hold unsent changes, and the item is
+// dropped so the remote is served. Otherwise the local data is the only
+// copy: it is rebuilt as dirty and fully present and reload continues
+// (done=false) to list and upload it. A failed lookup decides nothing and
+// is retried; data of unknown completeness never replaces a remote object.
+func (item *Item) recoverUnreadableMeta(ctx context.Context) (done bool, err error) {
+	_, lookupErr := item.c.fremote.NewObject(ctx, item.name)
+	if lookupErr != nil && (fs.IsUploadAdmissionError(lookupErr) || !errors.Is(lookupErr, fs.ErrorObjectNotFound)) {
+		_, err = item.lookupFailed(ctx, lookupErr)
+		return true, err
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	osPath := item.c.toOSPath(item.name)
+	fi, statErr := os.Stat(osPath)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return true, fmt.Errorf("reload: unreadable metadata: %w", statErr)
+	}
+	if lookupErr == nil && statErr == nil {
+		kept := osPath + unreadableMetaSuffix + strconv.FormatInt(time.Now().UnixNano(), 10)
+		if _, err := os.Lstat(kept); !os.IsNotExist(err) {
+			return true, fmt.Errorf("reload: cannot keep unreadable cache data aside: %q exists", filepath.Base(kept))
+		}
+		if err := os.Rename(osPath, kept); err != nil {
+			return true, fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
+		}
+		fs.Errorf(item.name, "vfs cache: unreadable metadata, serving the remote object; kept the cached data, which may hold unsent changes, as %q", filepath.Base(kept))
+	}
+	item.metaUnreadable = false
+	item.admissionErr = nil
+	if lookupErr == nil || statErr != nil {
+		item.info.clean()
+		item._removeMeta("metadata is unreadable")
+		return true, nil
+	}
+	item.info = Info{ModTime: fi.ModTime(), ATime: time.Now(), Size: fi.Size(), Dirty: true}
+	item.info.Rs.Insert(ranges.Range{Pos: 0, Size: fi.Size()})
+	item._newUploadGeneration()
+	if err := item._save(); err != nil {
+		return true, err
+	}
+	fs.Errorf(item.name, "vfs cache: unreadable metadata and no remote object, uploading the cached data")
 	return false, nil
 }

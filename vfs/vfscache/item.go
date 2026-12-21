@@ -77,6 +77,7 @@ type Item struct {
 	admissionUnsaved  bool                     // retry only failed journal saves before admission
 	admissionFrozen   bool                     // a further write must not reuse admitted content
 	lookupPending     bool                     // the destination lookup failed and is being retried
+	metaUnreadable    bool                     // unguarded metadata could not be read and is not yet resolved
 	writeWasDirty     bool
 	storeCancel       context.CancelFunc
 	storeDone         chan struct{}
@@ -173,7 +174,6 @@ func newItem(c *Cache, name string) (item *Item) {
 		// Uncertain metadata may contain the only selected remote admission.
 		item.info.Dirty = true
 		item.admissionErr = err
-		fs.Errorf(name, "vfs cache: retaining unreadable metadata: %v", err)
 	}
 	if statErr != nil && exists {
 		if item.info.Dirty || len(item.info.UploadAdmission) != 0 {
@@ -192,6 +192,13 @@ func newItem(c *Cache, name string) (item *Item) {
 	}
 	guard, ok := c.fremote.(fs.GuardedWriteFs)
 	guarded := ok && guard.GuardedWriteEnabled()
+	if exists && err != nil {
+		if guarded {
+			fs.Errorf(name, "vfs cache: retaining unreadable metadata: %v", err)
+		} else {
+			item._unreadableMeta(err)
+		}
+	}
 	// Unguarded legacy dirty metadata (no upload generation) uploads as upstream would.
 	if !guarded && item.admissionErr == nil && item.info.Dirty && item.info.UploadGeneration == "" && len(item.info.UploadAdmission) == 0 {
 		item._newUploadGeneration()
@@ -1069,6 +1076,14 @@ func (item *Item) reload(ctx context.Context) error {
 		// Restart reconciliation owns eligibility for a guarded generation.
 		// Nothing may be queued or sent before the journal is resolved.
 		return nil
+	}
+	item.mu.Lock()
+	unreadable := item.metaUnreadable
+	item.mu.Unlock()
+	if unreadable {
+		if done, err := item.recoverUnreadableMeta(ctx); done {
+			return err
+		}
 	}
 	store := item.admissionStore()
 	ctx = fs.WithUploadAdmissionStore(ctx, store)
