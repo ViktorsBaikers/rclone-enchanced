@@ -31,26 +31,26 @@ func TestDirEpochMonotonicAcrossDrops(t *testing.T) {
 	dc := NewPinned("", "root", nil)
 	global := dc.NamespaceEpoch()
 	dc.Put("a", "A")
-	a, b := dc.DirEpoch("A"), dc.DirEpoch("B")
-	dc.BumpDir("A")
-	require.ErrorIs(t, dc.CheckDir(global, "A", a), ErrNamespaceChanged)
-	require.NoError(t, dc.CheckDir(global, "B", b))
-	bumped := dc.DirEpoch("A")
-	dc.Put("a", "A2") // alias flush drops A's counter
-	assert.NotContains(t, dc.dirEpochs, "A")
-	require.ErrorIs(t, dc.CheckDir(global, "A", a), ErrNamespaceChanged)
-	require.NoError(t, dc.CheckDir(global, "A", bumped))
-	require.ErrorIs(t, dc.CheckDir(global+1, "B", dc.DirEpoch("B")), ErrNamespaceChanged)
 	mark := dc.DirEpochMark()
+	dc.BumpDir("A")
+	require.ErrorIs(t, dc.CheckDir(global, "A", mark), ErrNamespaceChanged)
+	require.NoError(t, dc.CheckDir(global, "B", mark))
+	bumped := dc.DirEpochMark()
+	dc.Put("a", "A2") // alias flush drops A's counter
+	assert.NotContains(t, dc.dirEpochs, "a")
+	require.ErrorIs(t, dc.CheckDir(global, "A", mark), ErrNamespaceChanged)
+	require.NoError(t, dc.CheckDir(global, "A", bumped))
+	require.ErrorIs(t, dc.CheckDir(global+1, "B", dc.DirEpochMark()), ErrNamespaceChanged)
+	mark = dc.DirEpochMark()
 	require.NoError(t, dc.CheckDir(global, "C", mark))
 	dc.BumpDir("C")
 	require.ErrorIs(t, dc.CheckDir(global, "C", mark), ErrNamespaceChanged)
-	upper := dc.DirEpoch("D")
+	mark = dc.DirEpochMark()
 	dc.BumpDir("d")
-	require.ErrorIs(t, dc.CheckDir(global, "D", upper), ErrNamespaceChanged, "listing ID case must not hide a bump")
+	require.ErrorIs(t, dc.CheckDir(global, "D", mark), ErrNamespaceChanged, "listing ID case must not hide a bump")
 	dc.Flush()
 	assert.Empty(t, dc.dirEpochs)
-	require.NoError(t, dc.CheckDir(global, "C", dc.DirEpoch("C")))
+	require.NoError(t, dc.CheckDir(global, "C", dc.DirEpochMark()))
 }
 
 // Dropping one directory's counter leaves marks on other directories valid.
@@ -67,45 +67,52 @@ func TestDropDirEpochKeepsOtherFences(t *testing.T) {
 	require.ErrorIs(t, dc.CheckDir(global, "C", mark), ErrNamespaceChanged)
 }
 
-// Whatever sequence of bumps and drops follows a snapshot, a directory bumped
-// after it is rejected.
+// Whatever sequence of bumps, re-aliases, flushes, overflows and global bumps
+// follows a mark, a directory bumped after it is rejected, and so is every
+// directory after a global bump.
 func TestDirEpochNeverMissesBump(t *testing.T) {
 	dirs := []string{"a", "b", "c", "never-bumped"}
 	type snapshot struct {
-		dir   string
-		fence uint64
-		bumps int
+		dir          string
+		global, mark uint64
+		bumps        int
+		barriers     int
 	}
 	for seed := range int64(200) {
 		rnd := rand.New(rand.NewSource(seed))
 		dc := NewPinned("", "root", nil)
-		global := dc.NamespaceEpoch()
-		bumps := map[string]int{}
+		bumps, barriers := map[string]int{}, 0
 		var snapshots []snapshot
 		for range 60 {
 			dir := dirs[rnd.Intn(len(dirs)-1)]
-			switch op := rnd.Intn(20); {
-			case op < 8:
+			switch op := rnd.Intn(40); {
+			case op < 16:
 				dc.BumpDir(dir)
 				bumps[dir]++
-			case op < 19:
-				dc.cacheMu.Lock()
-				dc.dropDirEpochLocked(dir)
-				dc.cacheMu.Unlock()
-			default:
+			case op < 36:
+				dc.Put([]string{"x", "y"}[rnd.Intn(2)], dir) // drops the counter of a displaced alias
+			case op < 37:
+				dc.Flush()
+			case op < 38:
 				dc.cacheMu.Lock()
 				dc.dropDirEpochsLocked() // the overflow path
 				dc.cacheMu.Unlock()
+			case op < 39:
+				dc.InvalidateNamespace(nil)
+				barriers++
+			default:
+				dc.FlushDir("x")
+				barriers++
 			}
 			for _, s := range snapshots {
-				if bumps[s.dir] != s.bumps {
-					require.ErrorIs(t, dc.CheckDir(global, s.dir, s.fence), ErrNamespaceChanged, "seed %d dir %s", seed, s.dir)
+				if bumps[s.dir] != s.bumps || barriers != s.barriers {
+					require.ErrorIs(t, dc.CheckDir(s.global, s.dir, s.mark), ErrNamespaceChanged, "seed %d dir %s", seed, s.dir)
 				}
 			}
 			for _, dir := range dirs {
-				snapshots = append(snapshots,
-					snapshot{dir, dc.DirEpoch(dir), bumps[dir]},
-					snapshot{dir, dc.DirEpochMark(), bumps[dir]})
+				s := snapshot{dir, dc.NamespaceEpoch(), dc.DirEpochMark(), bumps[dir], barriers}
+				require.NoError(t, dc.CheckDir(s.global, dir, s.mark), "seed %d dir %s", seed, dir)
+				snapshots = append(snapshots, s)
 			}
 		}
 	}

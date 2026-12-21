@@ -584,11 +584,9 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	return f, nil
 }
 
-func (f *Fs) readMetaDataForPath(ctx context.Context, path string, options *api.MetadataRequestOptions) (*api.ReadMetadataResponse, error) {
-	directoryID, err := f.dirCache.FindDir(ctx, path, false)
-	if err != nil {
-		return nil, err
-	}
+// readMetaDataForID reads one page of directoryID. The caller resolves the
+// path once, so every page of a listing comes from the same directory.
+func (f *Fs) readMetaDataForID(ctx context.Context, directoryID string, options *api.MetadataRequestOptions) (*api.ReadMetadataResponse, error) {
 	opts := rest.Opts{
 		Method: "GET",
 		Path:   "/api/v1/files",
@@ -607,15 +605,23 @@ func (f *Fs) readMetaDataForPath(ctx context.Context, path string, options *api.
 		opts.Parameters.Set("status", options.Status)
 	}
 	var info api.ReadMetadataResponse
-	var resp *http.Response
-	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-		resp, err = f.srv.CallJSON(ctx, &opts, nil, &info)
+	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		resp, err := f.srv.CallJSON(ctx, &opts, nil, &info)
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &info, nil
+}
+
+// checkListed fails with ErrNamespaceChanged once dir no longer resolves to
+// directoryID, or directoryID changed since the epoch and mark were taken.
+func (f *Fs) checkListed(dir, directoryID string, epoch, mark uint64) error {
+	if id, ok := f.dirCache.Get(dir); !ok || id != directoryID {
+		return dircache.ErrNamespaceChanged
+	}
+	return f.dirCache.CheckDir(epoch, directoryID, mark)
 }
 
 func (f *Fs) getFileShares(ctx context.Context, id string) ([]api.FileShare, error) {
@@ -731,11 +737,10 @@ func (f *Fs) retryNamespace(ctx context.Context, lookup func() error) error {
 // listEpoch reads every page of dir, failing with ErrNamespaceChanged if a
 // namespace event or a content change of dir lands before the listing completes.
 func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
-	epoch := f.dirCache.NamespaceEpoch()
+	epoch, mark := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpochMark()
 	opts := &api.MetadataRequestOptions{Limit: f.opt.PageSize}
 	var all fs.DirEntries
 	var directoryID string
-	var dirEpoch uint64
 	for {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 			return nil, err
@@ -745,16 +750,16 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 			if err != nil {
 				return nil, err
 			}
-			directoryID, dirEpoch = id, f.dirCache.DirEpoch(id)
+			directoryID = id
 		}
-		info, err := f.readMetaDataForPath(ctx, dir, opts)
+		info, err := f.readMetaDataForID(ctx, directoryID, opts)
 		if err != nil {
 			if errors.Is(err, fs.ErrorObjectNotFound) {
-				return nil, fs.ErrorDirNotFound
+				return nil, cmp.Or(f.checkListed(dir, directoryID, epoch, mark), fs.ErrorDirNotFound)
 			}
 			return nil, err
 		}
-		if err := f.dirCache.CheckDir(epoch, directoryID, dirEpoch); err != nil {
+		if err := f.checkListed(dir, directoryID, epoch, mark); err != nil {
 			return nil, err
 		}
 		for _, item := range info.Files {
@@ -785,7 +790,7 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 			return nil, err
 		}
 	}
-	if err := f.dirCache.CheckDir(epoch, directoryID, dirEpoch); err != nil {
+	if err := f.checkListed(dir, directoryID, epoch, mark); err != nil {
 		return nil, err
 	}
 	return all, nil
@@ -809,14 +814,14 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 			return err
 		}
-		info, err := f.readMetaDataForPath(ctx, dir, opts)
+		info, err := f.readMetaDataForID(ctx, directoryID, opts)
 		if err != nil {
 			if errors.Is(err, fs.ErrorObjectNotFound) {
-				return fs.ErrorDirNotFound
+				return cmp.Or(f.checkListed(dir, directoryID, epoch, mark), fs.ErrorDirNotFound)
 			}
 			return err
 		}
-		if err := f.dirCache.CheckNamespace(epoch); err != nil {
+		if err := f.checkListed(dir, directoryID, epoch, mark); err != nil {
 			return err
 		}
 		items = append(items, info.Files...)
@@ -840,7 +845,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 				return err
 			}
 		}
-		return f.dirCache.CheckNamespace(epoch)
+		return f.checkListed(dir, directoryID, epoch, mark)
 	}
 	flush := func(last bool) error {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
@@ -1384,7 +1389,7 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		return err
 	}
 	if check {
-		info, err := f.readMetaDataForPath(ctx, dir, &api.MetadataRequestOptions{Limit: 1})
+		info, err := f.readMetaDataForID(ctx, directoryID, &api.MetadataRequestOptions{Limit: 1})
 		if err != nil {
 			return err
 		}
@@ -1460,14 +1465,15 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 
 	err = f.moveTo(ctx, srcObj.id, srcLeaf, dstLeaf, srcParentID, directoryID)
-	if err != nil {
-		return nil, err
-	}
 	// A file move changes no directory alias; only both parents' fences move.
+	// A failed move may still have changed either parent.
 	f.dirCache.BumpDir(srcParentID, directoryID)
 	// A file root's Fs values share one cache, so compare caches, not Fs.
 	if srcObj.fs.dirCache != f.dirCache {
-		srcObj.fs.dirCache.BumpDir(srcParentID)
+		srcObj.fs.dirCache.BumpDir(srcParentID, directoryID)
+	}
+	if err != nil {
+		return nil, err
 	}
 	newObj := srcObj.clone()
 	newObj.remote = remote

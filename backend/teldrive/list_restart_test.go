@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -198,4 +199,109 @@ func TestListPRestartCancelled(t *testing.T) {
 	err := f.ListP(ctx, "left", func(fs.DirEntries) error { return nil })
 	require.ErrorIs(t, err, context.Canceled)
 	assert.EqualValues(t, 2, first.Load())
+}
+
+// aliasFixture serves two folders of two pages each: b3Left with a1 and a2,
+// b3Right with b1 and b2. "left" starts as b3Left. hook runs before a page of
+// b3Left is answered; it reports whether the folder is gone.
+func aliasFixture(t *testing.T, hook func(f *Fs, page int32) (gone bool)) *Fs {
+	t.Helper()
+	var self atomic.Pointer[Fs]
+	f, _ := b3StreamFixture(t, "", func(w http.ResponseWriter, r *http.Request) {
+		parent, page := r.URL.Query().Get("parentId"), int32(1)
+		if r.URL.Query().Get("cursor") != "" {
+			page = 2
+		}
+		names := map[string]string{b3Left: "a", b3Right: "b"}
+		if parent == b3Left && hook(self.Load(), page) {
+			apiErrorReply(w, http.StatusNotFound, "not_found")
+			return
+		}
+		name := names[parent] + strconv.Itoa(int(page))
+		reply := api.ReadMetadataResponse{Files: []api.FileInfo{{Id: name, ParentId: parent, Name: name, Kind: "folder"}}}
+		if page == 1 {
+			reply.NextCursor = "page-2"
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	})
+	self.Store(f)
+	f.dirCache.Put("left", b3Left)
+	f.listWait = func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil }
+	return f
+}
+
+// A path that moves to another folder between or during pages, without a
+// global bump, never yields entries of the old folder or a false "not found".
+func TestListingReadsOneFolderAcrossRealias(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		page int32
+		gone bool
+	}{{"between pages", 1, false}, {"during last page", 2, false}, {"old folder gone", 2, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := func(t *testing.T) *Fs {
+				return aliasFixture(t, func(f *Fs, page int32) bool {
+					if page != tc.page {
+						return false
+					}
+					f.dirCache.Put("left", b3Right)
+					return tc.gone
+				})
+			}
+			var got []string
+			collect := func(list fs.DirEntries) error {
+				for _, entry := range list {
+					got = append(got, entry.Remote())
+				}
+				return nil
+			}
+			f := fixture(t)
+			require.NoError(t, f.ListP(t.Context(), "left", collect))
+			assert.Equal(t, []string{"left/b1", "left/b2"}, got)
+			_, stale := f.dirCache.Get("left/a2")
+			assert.False(t, stale)
+
+			got = nil
+			require.ErrorIs(t, fixture(t).ListR(t.Context(), "left", collect), dircache.ErrNamespaceChanged)
+			assert.Empty(t, got)
+		})
+	}
+}
+
+// Dropping the counter of another directory, last bumped before the listing,
+// restarts nothing.
+func TestListPIgnoresUnrelatedCounterDrop(t *testing.T) {
+	f, _, _, first, second := listRestartFixture(t, func(f *Fs, _ *http.Request, page, call int32) {
+		if page == 2 && call == 1 {
+			f.dirCache.Put("right", b3Mount)
+		}
+	})
+	f.dirCache.BumpDir(b3Right)
+	require.NoError(t, f.ListP(t.Context(), "left", func(fs.DirEntries) error { return nil }))
+	assert.EqualValues(t, 1, first.Load())
+	assert.EqualValues(t, 1, second.Load())
+}
+
+// Every page of the account root is read without a parent, and every page of
+// a mounted root with its ID.
+func TestListingRootParameters(t *testing.T) {
+	for _, tc := range []struct{ root, parent string }{{"", ""}, {"left", b3Left}} {
+		var parents []string
+		f, _ := b3StreamFixture(t, tc.root, func(w http.ResponseWriter, r *http.Request) {
+			query := r.URL.Query()
+			if query.Has("name") {
+				_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{{Id: b3Left, Name: "left", Kind: "folder"}}})
+				return
+			}
+			parents = append(parents, query.Get("parentId"))
+			page := api.ReadMetadataResponse{}
+			if query.Get("cursor") == "" {
+				page.NextCursor = "page-2"
+			}
+			_ = json.NewEncoder(w).Encode(page)
+		})
+		require.NoError(t, f.ListP(t.Context(), "", func(fs.DirEntries) error { return nil }))
+		require.NoError(t, f.ListR(t.Context(), "", func(fs.DirEntries) error { return nil }))
+		assert.Equal(t, []string{tc.parent, tc.parent, tc.parent, tc.parent}, parents)
+	}
 }

@@ -1054,12 +1054,13 @@ func b3EpochFixture(t *testing.T) (*Fs, b3StreamRequest, <-chan fs.ChangeScope) 
 
 func TestFileEventDoesNotMoveGlobalEpoch(t *testing.T) {
 	f, stream, applied := b3EpochFixture(t)
-	global, left, right := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpoch(b3Left), f.dirCache.DirEpoch(b3Right)
+	global, mark := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpochMark()
 	stream.send(t, b3Data(11, "file.created", b3Resource, `"kind":"file","after":`+b3Location(b3Left, "new")))
 	require.Equal(t, fs.ChangeScope{Parents: []string{"left"}}, b3Receive(t, applied))
 	assert.Equal(t, global, f.dirCache.NamespaceEpoch())
-	assert.Equal(t, left+1, f.dirCache.DirEpoch(b3Left))
-	assert.Equal(t, right, f.dirCache.DirEpoch(b3Right))
+	assert.Equal(t, mark+1, f.dirCache.DirEpochMark())
+	assert.ErrorIs(t, f.dirCache.CheckDir(global, b3Left, mark), dircache.ErrNamespaceChanged)
+	assert.NoError(t, f.dirCache.CheckDir(global, b3Right, mark))
 	id, ok := f.dirCache.Get("left")
 	assert.True(t, ok)
 	assert.Equal(t, b3Left, id)
@@ -1067,26 +1068,28 @@ func TestFileEventDoesNotMoveGlobalEpoch(t *testing.T) {
 
 func TestServerFrameFileEventBumpsOnlyParent(t *testing.T) {
 	f, stream, applied := b3EpochFixture(t)
-	global, left, right := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpoch(b3Left), f.dirCache.DirEpoch(b3Right)
+	global, mark := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpochMark()
 	stream.send(t, b3ServerData(11, "file.created", b3Resource, "file", b3Left, "new", `,"after":`+b3Location(b3Left, "new")))
 	require.Equal(t, fs.ChangeScope{Parents: []string{"left"}}, b3Receive(t, applied))
 	assert.Equal(t, global, f.dirCache.NamespaceEpoch())
-	assert.Equal(t, left+1, f.dirCache.DirEpoch(b3Left))
-	assert.Equal(t, right, f.dirCache.DirEpoch(b3Right))
+	assert.Equal(t, mark+1, f.dirCache.DirEpochMark())
+	assert.ErrorIs(t, f.dirCache.CheckDir(global, b3Left, mark), dircache.ErrNamespaceChanged)
+	assert.NoError(t, f.dirCache.CheckDir(global, b3Right, mark))
 }
 
 func TestFileMoveBumpsBothParents(t *testing.T) {
 	f, stream, applied := b3EpochFixture(t)
-	global, left, mount := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpoch(b3Left), f.dirCache.DirEpoch(b3Mount)
-	right, other := f.dirCache.DirEpoch(b3Right), f.dirCache.DirEpoch(b3Child)
+	global, mark := f.dirCache.NamespaceEpoch(), f.dirCache.DirEpochMark()
 	// b3Mount is not cached: the VFS scope widens, the fence still stays per directory.
 	stream.send(t, b3Move(11, b3Resource, "file", b3Location(b3Left, "old"), b3Location(b3Mount, "new")))
 	require.True(t, b3Receive(t, applied).All)
 	assert.Equal(t, global, f.dirCache.NamespaceEpoch())
-	assert.NotEqual(t, left, f.dirCache.DirEpoch(b3Left))
-	assert.NotEqual(t, mount, f.dirCache.DirEpoch(b3Mount))
-	assert.Equal(t, right, f.dirCache.DirEpoch(b3Right))
-	assert.Equal(t, other, f.dirCache.DirEpoch(b3Child))
+	for _, id := range []string{b3Left, b3Mount} {
+		assert.ErrorIs(t, f.dirCache.CheckDir(global, id, mark), dircache.ErrNamespaceChanged)
+	}
+	for _, id := range []string{b3Right, b3Child} {
+		assert.NoError(t, f.dirCache.CheckDir(global, id, mark))
+	}
 }
 
 func TestFolderEventMovesGlobalEpoch(t *testing.T) {

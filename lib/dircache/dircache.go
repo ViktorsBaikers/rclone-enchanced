@@ -101,17 +101,6 @@ func (dc *DirCache) CheckNamespace(epoch uint64) error {
 // dirEpochLimit bounds dirEpochs; overflow drops every entry.
 const dirEpochLimit = 4096
 
-// DirEpoch snapshots the content fence of one directory before listing it.
-// Fences only grow, so a dropped entry never repeats a captured value.
-func (dc *DirCache) DirEpoch(dirID string) uint64 {
-	if !dc.pinRoot {
-		return 0
-	}
-	dc.cacheMu.RLock()
-	defer dc.cacheMu.RUnlock()
-	return dc.dirEpochLocked(dirID)
-}
-
 // DirEpochMark returns a fence no directory has moved past yet: passed to
 // CheckDir it rejects any directory bumped after the mark was taken. The mark
 // itself moves on every global or directory bump.
@@ -125,7 +114,8 @@ func (dc *DirCache) DirEpochMark() uint64 {
 }
 
 // CheckDir rejects a listing of dirID taken before the last namespace barrier
-// or before the last content change of that directory.
+// or before the last content change of that directory. dirEpoch is the
+// DirEpochMark taken before the listing.
 func (dc *DirCache) CheckDir(globalEpoch uint64, dirID string, dirEpoch uint64) error {
 	if !dc.pinRoot {
 		return nil

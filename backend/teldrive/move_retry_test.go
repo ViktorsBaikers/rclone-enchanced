@@ -3,6 +3,7 @@ package teldrive
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -156,4 +157,90 @@ func TestFileRootMoveBumpsEachParentOnce(t *testing.T) {
 	_, err = f.Features().Move(t.Context(), obj, "b")
 	require.NoError(t, err)
 	assert.Equal(t, mark+2, f.dirCache.DirEpochMark())
+}
+
+// Whatever the outcome of a move that reached the server, listings of both
+// parents in flight on either remote restart.
+func TestMoveFencesBothParentsOnBothRemotes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		codes []string // nil: no reply after the first change
+		dst   string
+		ok    bool
+	}{
+		{name: "moved", dst: "right/a", ok: true},
+		{name: "timeout after apply", dst: "right/a"},
+		{name: "rollback failed", dst: "right/b", codes: []string{"rename_failed", "move_failed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var armed atomic.Bool
+			var lists, moves atomic.Int32
+			entered := make(chan struct{}, 4)
+			release := make(chan struct{})
+			releaseLists := sync.OnceFunc(func() { close(release) })
+			catalog := moveFenceCatalog(func() {})
+			src, _ := b3StreamFixture(t, "", func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPatch:
+					apiErrorReply(w, http.StatusConflict, "rename_failed")
+				case r.Method == http.MethodPost && moves.Add(1) > 1:
+					apiErrorReply(w, http.StatusConflict, "move_failed")
+				case r.Method == http.MethodPost && !tc.ok && tc.codes == nil:
+					_, _ = io.Copy(io.Discard, r.Body) // else a disconnect goes unnoticed
+					cancel()
+					<-r.Context().Done()
+				default:
+					query := r.URL.Query()
+					if armed.Load() && query.Get("parentId") != "" && !query.Has("name") && lists.Add(1) <= 4 {
+						entered <- struct{}{}
+						<-release
+					}
+					catalog(w, r)
+				}
+			})
+			t.Cleanup(releaseLists)
+			created, err := NewFs(t.Context(), "b3-loopback", "", configmap.Simple{"api_host": src.opt.ApiHost, "api_key": b3Key})
+			require.NoError(t, err)
+			dst := created.(*Fs)
+			obj, err := src.NewObject(t.Context(), "left/a")
+			require.NoError(t, err)
+
+			armed.Store(true)
+			result := make(chan error, 4)
+			var restarts [2]atomic.Int32
+			for i, f := range []*Fs{src, dst} {
+				f.listWait = func(ctx context.Context, _ time.Duration) bool {
+					restarts[i].Add(1)
+					return ctx.Err() == nil
+				}
+				for _, dir := range []string{"left", "right"} {
+					_, err := f.dirCache.FindDir(t.Context(), dir, false)
+					require.NoError(t, err)
+					go func() {
+						result <- f.ListP(t.Context(), dir, func(fs.DirEntries) error { return nil })
+					}()
+				}
+			}
+			for range 4 {
+				b3Receive(t, entered)
+			}
+			_, err = dst.Move(ctx, obj, tc.dst)
+			switch {
+			case tc.ok:
+				require.NoError(t, err)
+			case tc.codes == nil:
+				require.ErrorIs(t, err, context.Canceled)
+			default:
+				assert.Equal(t, tc.codes, apiErrorCodes(err))
+			}
+			releaseLists()
+			for range 4 {
+				require.NoError(t, b3Receive(t, result))
+			}
+			assert.EqualValues(t, 2, restarts[0].Load(), "source remote")
+			assert.EqualValues(t, 2, restarts[1].Load(), "destination remote")
+		})
+	}
 }
