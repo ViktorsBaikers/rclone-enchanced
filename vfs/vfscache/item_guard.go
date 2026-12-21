@@ -529,6 +529,36 @@ func (item *Item) _neverAttemptedLocked() bool {
 	return ok && state.RequestKey == "" && state.IntentFingerprint == "" && len(state.Request) == 0 && state.UploadID == ""
 }
 
+// ErrRenameRolledBack reports a rename of a pending guarded file which was
+// undone completely because its new destination could not be captured.
+var ErrRenameRolledBack = errors.New("vfs cache: rename rolled back")
+
+// _renameCaptureLocked captures the destination at newName for a dirty guarded
+// generation which never sent anything, so the renamed file stays runnable.
+// It returns nil, nil when the item keeps the attempted path, which holds the
+// renamed generation. A remote object was already moved, bumping its
+// generation, so a fresh capture could adopt another writer's version: such
+// an item is held instead. A capture failure undoes the whole rename.
+//
+// Call with item.mu held and admissionChanging set, which keeps writes, stores
+// and other renames out; item.mu is released during the capture.
+func (item *Item) _renameCaptureLocked(newName string, remoteMoved bool) (*fs.GuardedWriteIntent, error) {
+	if remoteMoved || !item.guardActive || !item.info.Dirty || !item._neverAttemptedLocked() {
+		return nil, nil
+	}
+	generation := item.info.UploadGeneration
+	item.mu.Unlock()
+	intent, err := item.c.fremote.(fs.GuardedWriteFs).CaptureWriteDestination(item.c.ctx, newName)
+	item.mu.Lock()
+	if item.info.UploadGeneration != generation || !item._neverAttemptedLocked() {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRenameRolledBack, err)
+	}
+	return &intent, nil
+}
+
 // reconcileGuardAttempt performs one read-only receipt proof and alias
 // placement fenced by the namespace epoch it started in.
 func (item *Item) reconcileGuardAttempt(ctx context.Context) (bool, error) {

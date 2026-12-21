@@ -1902,10 +1902,13 @@ func (item *Item) rename(name string, newName string, newObj fs.Object) (err err
 		<-done
 	}
 	item.mu.Lock()
-	oldInfo, oldObject := item.info, item.o
+	captured, err := item._renameCaptureLocked(newName, newObj != nil)
+	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen := item.admissionErr, item.admissionFrozen
 	dataMoved, metaMoved := false, false
-	err = rename(item.c.toOSPath(name), item.c.toOSPath(newName))
+	if err == nil {
+		err = rename(item.c.toOSPath(name), item.c.toOSPath(newName))
+	}
 	if err == nil {
 		dataMoved = true
 		err = rename(item.c.toOSPathMeta(name), item.c.toOSPathMeta(newName))
@@ -1915,12 +1918,20 @@ func (item *Item) rename(name string, newName string, newObj fs.Object) (err err
 		item.name, item.o = newName, newObj
 		if item.info.Dirty {
 			item._newUploadGeneration()
+			if captured != nil {
+				item.guardJournal = &fs.GuardedWriteJournal{
+					Version: fs.GuardedWriteJournalVersion, Intent: *captured, Generation: item.info.UploadGeneration,
+				}
+				err = item._saveGuardLocked()
+			}
 		}
 		item._updateFingerprint()
-		err = item._save()
+		if err == nil {
+			err = item._save()
+		}
 	}
 	if err != nil {
-		item.name, item.o, item.info = name, oldObject, oldInfo
+		item.name, item.o, item.info, item.guardJournal = name, oldObject, oldInfo, oldJournal
 		item.admissionErr, item.admissionFrozen = oldAdmissionErr, oldFrozen
 		if metaMoved {
 			err = errors.Join(err, rename(item.c.toOSPathMeta(newName), item.c.toOSPathMeta(name)))

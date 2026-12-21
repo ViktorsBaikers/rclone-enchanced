@@ -17,6 +17,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
@@ -223,6 +224,7 @@ func (f *File) applyPendingRename() {
 func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	f.mu.RLock()
 	d := f.d
+	oldDir, oldDPath, oldLeaf := f.d, f.dPath, f.leaf
 	oldPendingRenameFun := f.pendingRenameFun
 	oldPath := f._cachePath()
 	newCacheName := f._fixCachePath(newName)
@@ -275,6 +277,12 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		// Rename in the cache
 		if d.vfs.cache != nil && d.vfs.cache.Exists(oldPath) {
 			if err := d.vfs.cache.Rename(oldPath, newPath, newObject); err != nil {
+				if errors.Is(err, vfscache.ErrRenameRolledBack) {
+					f.mu.Lock()
+					f.d, f.dPath, f.leaf = oldDir, oldDPath, oldLeaf
+					f.mu.Unlock()
+					return err
+				}
 				fs.Infof(f.Path(), "File.Rename failed in Cache: %v", err)
 			}
 		}

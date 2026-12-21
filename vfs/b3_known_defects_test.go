@@ -54,7 +54,6 @@ func TestB3DirtyRestartBeforeAttempt(t *testing.T) {
 // Renaming a guarded file that is still waiting for write-back must leave it
 // runnable at the new name, not held.
 func TestB3DirtyRenameBeforeAttempt(t *testing.T) {
-	t.Skip("known defect (guarded_upload=true): renaming a pending file holds it as \"guarded journal is unavailable\"")
 	m := b3NewRestartMount(t)
 	fixture := newB3ReconcileFixture()
 	fixture.addFolder("folder-1", "folder", "")
