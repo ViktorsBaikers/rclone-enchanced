@@ -678,6 +678,7 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		if callErr != nil {
 			previousErr = callErr
 			// A busy lease is temporary; other conflicts must not be retried blindly.
+			// Defensive: this server currently waits out busy parts server-side.
 			var apiErr *apiError
 			if ctx.Err() == nil && errors.As(callErr, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "upload_part_busy" {
 				return true, callErr

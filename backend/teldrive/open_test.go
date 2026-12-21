@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -25,6 +26,7 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 		name             string
 		hasRange         bool
 		seek             int64
+		unknownSize      bool
 		start            int64
 		end              int64
 		status           int
@@ -76,6 +78,12 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 			status: http.StatusPartialContent, contentRange: "bytes 4-9/10", contentLength: "6", body: "456789",
 		},
 		{
+			// Production always knows the size, so FixRangeOption closes the
+			// range; an unknown size leaves the literal bytes=N- for the validator.
+			name: "literal open-ended range", hasRange: true, start: 4, end: -1, unknownSize: true,
+			status: http.StatusPartialContent, contentRange: "bytes 4-9/10", contentLength: "6", body: "456789",
+		},
+		{
 			name: "range not satisfiable", hasRange: true, start: 3, end: 6,
 			status:  http.StatusRequestedRangeNotSatisfiable,
 			body:    `{"error":{"code":"range_not_satisfiable","message":"range invalid"}}`,
@@ -99,6 +107,9 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 			})
 			o.id = "file-id"
 			o.size = size
+			if test.unknownSize {
+				o.size = -1
+			}
 			options := []fs.OpenOption{}
 			if test.hasRange {
 				options = append(options, &fs.RangeOption{Start: test.start, End: test.end})
@@ -107,8 +118,11 @@ func TestObjectOpenValidatesRangeResponse(t *testing.T) {
 				options = append(options, &fs.SeekOption{Offset: test.seek})
 			}
 			rc, err := o.Open(context.Background(), options...)
-			if test.hasRange {
+			if test.hasRange && test.end >= 0 {
 				assert.Equal(t, fmt.Sprintf("bytes=%d-%d", test.start, test.end), gotRange)
+			}
+			if test.hasRange && test.end < 0 {
+				assert.Equal(t, fmt.Sprintf("bytes=%d-", test.start), gotRange)
 			}
 			if test.seek > 0 {
 				// FixRangeOption bounds a seek to the known object size.
@@ -171,24 +185,46 @@ func TestOpenUsesNamedContentPath(t *testing.T) {
 		_, _ = io.WriteString(w, "data")
 	})
 	o.id = "file-id"
-	o.name = "my movie #1.mkv"
-	o.size = 4
-	rc, err := o.Open(context.Background())
-	require.NoError(t, err)
-	require.NoError(t, rc.Close())
-	assert.Equal(t, "/api/v1/files/file-id/content/my%20movie%20%231.mkv", gotPath)
+	for name, want := range map[string]string{
+		"my movie #1/50%?.mkv": "/api/v1/files/file-id/content/my%20movie%20%231%2F50%25%3F.mkv",
+		".":                    "/api/v1/files/file-id/content",
+		"..":                   "/api/v1/files/file-id/content",
+	} {
+		o.name = name
+		o.size = 4
+		rc, err := o.Open(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, rc.Close())
+		assert.Equal(t, want, gotPath, name)
+	}
 }
 
-func TestPageSizeAcceptsUpTo2000(t *testing.T) {
-	for _, valid := range []int64{1, 200, 2000} {
-		assert.NoError(t, checkPageSize(valid), valid)
+func TestPageSizeClampsToServerMaximum(t *testing.T) {
+	for _, test := range []struct{ configured, want string }{
+		{"2000", "2000"}, {"2001", "2000"}, {"5000", "2000"}, {"500", "500"},
+	} {
+		t.Run(test.configured, func(t *testing.T) {
+			var gotLimit string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/me":
+					_, _ = io.WriteString(w, `{"userId":1}`)
+				case "/api/v1/files":
+					gotLimit = r.URL.Query().Get("limit")
+					_, _ = io.WriteString(w, `{"files":[]}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+			f, err := NewFs(context.Background(), "test", "", configmap.Simple{"api_host": server.URL, "api_key": "test", "page_size": test.configured})
+			require.NoError(t, err)
+			_, err = f.List(context.Background(), "")
+			require.NoError(t, err)
+			assert.Equal(t, test.want, gotLimit)
+		})
 	}
-	for _, invalid := range []int64{0, 2001} {
-		assert.Error(t, checkPageSize(invalid), invalid)
-	}
-	_, err := NewFs(context.Background(), "test", "", configmap.Simple{"api_host": "http://127.0.0.1:1", "page_size": "2001"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "page_size")
 }
 
 // legacyContentPath maps the named content route onto the legacy one the

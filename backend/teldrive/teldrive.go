@@ -122,7 +122,7 @@ this password to access. If not set, links will be publicly accessible.
 Controls the page size for directory listing API calls. Larger values
 reduce the number of API requests needed for directories with many files,
 but may increase response time and memory usage for each request.
-Must be between 1 and 2000.
+Values above 2000 (the server maximum) are reduced to 2000.
 `,
 			Name:    "page_size",
 			Default: 200,
@@ -412,8 +412,9 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	if opt.PageSize < 1 {
 		opt.PageSize = 100
 	}
-	if err := checkPageSize(opt.PageSize); err != nil {
-		return nil, err
+	if opt.PageSize > maxPageSize {
+		fs.Logf(nil, "teldrive: page_size %d exceeds the server maximum, using %d", opt.PageSize, maxPageSize)
+		opt.PageSize = maxPageSize
 	}
 
 	f := &Fs{
@@ -1325,7 +1326,8 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		Path:    fmt.Sprintf("/api/v1/files/%s/content", o.id),
 		Options: options,
 	}
-	if o.name != "" {
+	// "." and ".." would be resolved as path segments by proxies.
+	if o.name != "" && o.name != "." && o.name != ".." {
 		opts.Path += "/" + url.PathEscape(o.name)
 	}
 
@@ -1623,11 +1625,3 @@ var (
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.ListRer         = (*Fs)(nil)
 )
-
-// checkPageSize rejects listing page sizes outside the server's 1..2000 limit.
-func checkPageSize(pageSize int64) error {
-	if pageSize < 1 || pageSize > maxPageSize {
-		return fmt.Errorf("page_size must be between 1 and %d, got %d", maxPageSize, pageSize)
-	}
-	return nil
-}
