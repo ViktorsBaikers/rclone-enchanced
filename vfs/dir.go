@@ -1047,7 +1047,7 @@ func (d *Dir) Stat(name string) (node Node, err error) {
 	// fs.Debugf(path, "Dir.Stat")
 	for attempt := range maxDirReadRetries {
 		node, err = d.stat(name)
-		if !errors.Is(err, errDirReadInvalidated) || attempt+1 == maxDirReadRetries {
+		if !retryDirRead(err) || attempt+1 == maxDirReadRetries {
 			break
 		}
 	}
@@ -1065,7 +1065,7 @@ func (d *Dir) Stat(name string) (node Node, err error) {
 func (d *Dir) ReadDirAll() (items Nodes, err error) {
 	// fs.Debugf(d.path, "Dir.ReadDirAll")
 	d.mu.Lock()
-	err = d._readDir()
+	err = d._readDirRetry()
 	if err != nil {
 		fs.Debugf(d.path, "Dir.ReadDirAll error: %v", err)
 		d.mu.Unlock()

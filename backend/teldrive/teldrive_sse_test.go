@@ -399,7 +399,11 @@ func b3BlockedAlias(t *testing.T, operation string, pause bool) {
 	release := make(chan struct{})
 	var origin atomic.Int32
 	f, requests := b3StreamFixture(t, "", func(w http.ResponseWriter, r *http.Request) {
-		origin.Add(1)
+		if origin.Add(1) > 1 {
+			// After the move the origin no longer lists the folder under left.
+			_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{})
+			return
+		}
 		if r.URL.Query().Get("parentId") != b3Left {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -444,7 +448,13 @@ func b3BlockedAlias(t *testing.T, operation string, pause bool) {
 	}
 	require.EqualValues(t, 1, origin.Load(), "barrier and poll pause must not start a second origin call")
 	close(release)
-	require.Error(t, b3Receive(t, result), "pre-barrier origin result must not be returned as current")
+	if operation == "listp" {
+		// A directory read restarts after the barrier and returns the current listing.
+		require.NoError(t, b3Receive(t, result))
+		require.EqualValues(t, 2, origin.Load())
+	} else {
+		require.Error(t, b3Receive(t, result), "pre-barrier origin result must not be returned as current")
+	}
 	require.Zero(t, entries.Load())
 	b3AliasAbsent(t, f, "left/stale", b3Resource)
 }

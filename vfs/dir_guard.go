@@ -9,6 +9,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/list"
+	"github.com/rclone/rclone/lib/dircache"
 )
 
 // dirNamespace tracks freshness without retaining directories or taking their locks.
@@ -58,6 +59,23 @@ type dirRead struct {
 var errDirReadInvalidated = errors.New("directory changed during read")
 
 const maxDirReadRetries = 3
+
+// retryDirRead reports whether a pure directory read crossed a namespace
+// event and may be repeated against a fresh epoch.
+func retryDirRead(err error) bool {
+	return errors.Is(err, errDirReadInvalidated) || errors.Is(err, dircache.ErrNamespaceChanged)
+}
+
+// _readDirRetry reads the directory, repeating a read crossed by a namespace
+// event at most maxDirReadRetries times in all. Call with d.mu held.
+func (d *Dir) _readDirRetry() (err error) {
+	for range maxDirReadRetries {
+		if err = d._readDir(); !retryDirRead(err) {
+			break
+		}
+	}
+	return err
+}
 
 // _forgetListing removes this Dir's publication, without affecting a newer inode at the same path.
 func (d *Dir) _forgetListing() {

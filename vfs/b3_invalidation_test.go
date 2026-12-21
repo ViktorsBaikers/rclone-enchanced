@@ -663,11 +663,16 @@ func b3VFSBlockedList(t *testing.T, recursive, postOrigin bool) {
 	default:
 	}
 	release()
-	wantErr := dircache.ErrNamespaceChanged
-	if postOrigin {
-		wantErr = errDirReadInvalidated
+	if recursive {
+		wantErr := dircache.ErrNamespaceChanged
+		if postOrigin {
+			wantErr = errDirReadInvalidated
+		}
+		require.ErrorIs(t, b3VFSReceive(t, old), wantErr)
+	} else {
+		// A readdir crossed by the barrier restarts and reads the current listing.
+		require.NoError(t, b3VFSReceive(t, old))
 	}
-	require.ErrorIs(t, b3VFSReceive(t, old), wantErr)
 	count = c.count()
 	b3VFSID(t, v, "a/fresh", b3NewA)
 	b3VFSAbsent(t, v, "a/stale")

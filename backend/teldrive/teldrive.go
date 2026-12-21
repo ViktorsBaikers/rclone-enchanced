@@ -608,62 +608,79 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	return list.WithListP(ctx, dir, f)
 }
 
-// ListP lists one directory and invokes callback once per API page.
+// ListP lists one directory. Entries are delivered once the whole listing
+// was read within one namespace epoch; a listing crossed by a namespace event
+// is restarted, at most --low-level-retries times in all.
 func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
+	attempts := max(fs.GetConfig(ctx).LowLevelRetries, 1)
+	for attempt := 1; ; attempt++ {
+		entries, err := f.listEpoch(ctx, dir)
+		if errors.Is(err, dircache.ErrNamespaceChanged) && attempt < attempts {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			fs.Debugf(f, "list %q crossed a namespace event, restarting", dir)
+			continue
+		}
+		if err != nil || len(entries) == 0 {
+			return err
+		}
+		return callback(entries)
+	}
+}
+
+// listEpoch reads every page of dir, failing with ErrNamespaceChanged if a
+// namespace event lands before the listing completes.
+func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 	epoch := f.dirCache.NamespaceEpoch()
 	opts := &api.MetadataRequestOptions{Limit: f.opt.PageSize}
+	var all fs.DirEntries
 	for {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
-			return err
+			return nil, err
 		}
 		info, err := f.readMetaDataForPath(ctx, dir, opts)
 		if err != nil {
 			if errors.Is(err, fs.ErrorObjectNotFound) {
-				return fs.ErrorDirNotFound
+				return nil, fs.ErrorDirNotFound
 			}
-			return err
+			return nil, err
 		}
 		if err := f.dirCache.CheckNamespace(epoch); err != nil {
-			return err
+			return nil, err
 		}
-		entries := make(fs.DirEntries, 0, len(info.Files))
 		for _, item := range info.Files {
 			remote := path.Join(dir, f.opt.Enc.ToStandardName(item.Name))
 			switch item.Kind {
 			case "folder":
 				if err := f.dirCache.PutAtEpoch(remote, item.Id, epoch); err != nil {
-					return err
+					return nil, err
 				}
-				entries = append(entries, fs.NewDir(remote, item.ModTime).
+				all = append(all, fs.NewDir(remote, item.ModTime).
 					SetID(item.Id).
 					SetParentID(parentIDOrRoot(item.ParentId)).
 					SetSize(item.Size))
 			case "file":
 				o, err := f.newObjectWithInfo(ctx, remote, &item)
 				if err == nil {
-					entries = append(entries, o)
+					all = append(all, o)
 				}
 			}
 		}
-		if len(entries) > 0 {
-			if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
-				return err
-			}
-			if err := f.dirCache.CheckNamespace(epoch); err != nil {
-				return err
-			}
-			if err := callback(entries); err != nil {
-				return err
-			}
-		}
-		if err := f.dirCache.CheckNamespace(epoch); err != nil {
-			return err
-		}
 		if info.NextCursor == "" {
-			return nil
+			break
 		}
 		opts.Cursor = info.NextCursor
 	}
+	if len(all) > 0 {
+		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
+			return nil, err
+		}
+	}
+	if err := f.dirCache.CheckNamespace(epoch); err != nil {
+		return nil, err
+	}
+	return all, nil
 }
 
 // ListR lists all objects and directories recursively using the
