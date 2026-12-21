@@ -763,13 +763,13 @@ func b2SyncMoveCase(t *testing.T, mode string) {
 					original := entry.snapshot()
 					freshSourceFs, freshDestination := x.freshMove(ctx, "src"), x.freshMove(ctx, "dst")
 					freshDestination.features.Move = freshDestination.Move
-					freshSource := *source.(*Object)
+					freshSource := source.(*Object).clone()
 					freshSource.fs = freshSourceFs
 					old := x.files["dst/source.txt"]
 					dst, err := freshDestination.newObjectWithInfo(ctx, "source.txt", &old)
 					require.NoError(t, err)
 					ownedCtx := fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{
-						Source: &freshSource, Destination: freshDestination, DestinationRemote: "source.txt"})
+						Source: freshSource, Destination: freshDestination, DestinationRemote: "source.txt"})
 					if route == "transformed" {
 						require.NoError(t, transform.SetOptions(ownedCtx, "all,uppercase"))
 					}
@@ -780,16 +780,16 @@ func b2SyncMoveCase(t *testing.T, mode string) {
 					before := len(x.trace)
 					switch route {
 					case "move", "transformed":
-						_, err = operations.Move(ownedCtx, freshDestination, dst, "source.txt", &freshSource)
+						_, err = operations.Move(ownedCtx, freshDestination, dst, "source.txt", freshSource)
 					case "move_transfer":
-						_, err = operations.MoveTransfer(ownedCtx, freshDestination, dst, "source.txt", &freshSource)
+						_, err = operations.MoveTransfer(ownedCtx, freshDestination, dst, "source.txt", freshSource)
 					case "backend_move":
-						_, err = freshDestination.Move(ownedCtx, &freshSource, "source.txt")
+						_, err = freshDestination.Move(ownedCtx, freshSource, "source.txt")
 					case "backup":
 						err = operations.MoveBackupDir(ownedCtx, backup, dst)
 					case "case_change":
 						_, err = operations.MoveCaseInsensitive(ownedCtx, freshDestination, freshSourceFs,
-							"SOURCE.TXT", "source.txt", false, &freshSource)
+							"SOURCE.TXT", "source.txt", false, freshSource)
 					}
 					require.Error(t, err)
 					require.True(t, fs.IsUploadAdmissionError(err))

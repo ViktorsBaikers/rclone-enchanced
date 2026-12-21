@@ -26,6 +26,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -274,10 +275,42 @@ type Object struct {
 	name          string
 	modTime       time.Time
 	mimeType      string
-	hash          string // BLAKE3 tree hash from server
-	generation    int64  // authoritative file generation
+	generation    int64 // authoritative file generation
 	guardedResult *api.GuardedFileEntry
 	guardedEpoch  uint64 // namespace epoch captured before the completing request
+
+	mu        sync.Mutex // protects hash and hashKnown; never held during a request
+	hash      string     // BLAKE3 tree hash from server
+	hashKnown bool       // the server has said whether there is a hash; "" then means none
+}
+
+// clone returns a copy of o with its own mutex.
+func (o *Object) clone() *Object {
+	c := new(Object)
+	c.assign(o)
+	return c
+}
+
+// assign copies every field of src except the mutex. The two locks are never
+// held together.
+func (o *Object) assign(src *Object) {
+	src.mu.Lock()
+	value, known := src.hash, src.hashKnown
+	src.mu.Unlock()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.fs = src.fs
+	o.remote = src.remote
+	o.id = src.id
+	o.size = src.size
+	o.parentId = src.parentId
+	o.name = src.name
+	o.modTime = src.modTime
+	o.mimeType = src.mimeType
+	o.generation = src.generation
+	o.guardedResult = src.guardedResult
+	o.guardedEpoch = src.guardedEpoch
+	o.hash, o.hashKnown = value, known
 }
 
 type apiError struct {
@@ -887,6 +920,7 @@ func (f *Fs) newObjectWithInfo(_ context.Context, remote string, info *api.FileI
 	if info == nil {
 		return nil, fs.ErrorObjectNotFound
 	}
+	hashValue, hashKnown := listedHash(info)
 	o := &Object{
 		fs:         f,
 		remote:     remote,
@@ -896,7 +930,8 @@ func (f *Fs) newObjectWithInfo(_ context.Context, remote string, info *api.FileI
 		name:       info.Name,
 		modTime:    info.ModTime,
 		mimeType:   info.MimeType,
-		hash:       fileHashValue(info.Hash),
+		hash:       hashValue,
+		hashKnown:  hashKnown,
 		generation: info.Generation,
 	}
 	if info.Kind == "folder" {
@@ -1231,14 +1266,14 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		if !ok || completed.id == "" {
 			return errAdmissionUnresolved
 		}
-		*o = *completed
+		o.assign(completed)
 		return nil
 	}
 	info, err := o.uploadMultipart(ctx, o.Remote(), in, src)
 	if err != nil {
 		return err
 	}
-	before := *o
+	before := o.clone()
 	if _, err = o.completeUpload(ctx, info); err != nil || !info.completed {
 		return err
 	}
@@ -1252,7 +1287,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		err = errCommittedConflict
 	}
 	if err != nil {
-		*o = before
+		o.assign(before)
 	}
 	return err
 }
@@ -1409,10 +1444,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 	// A file move changes no directory alias; only both parents' fences move.
 	f.dirCache.BumpDir(srcParentID, directoryID)
-	newObj := *srcObj
+	newObj := srcObj.clone()
 	newObj.remote = remote
 	newObj.fs = f
-	return &newObj, nil
+	return newObj, nil
 }
 
 // DirMove moves src, srcRemote to this remote at dstRemote
@@ -1542,9 +1577,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	// The server's content ETag is the quoted content hash; generation ETags
 	// of hash-less files also move on metadata edits, so those stay unbound.
 	var expected string
+	o.mu.Lock()
 	if o.hash != "" {
 		expected = `"` + o.hash + `"`
 	}
+	o.mu.Unlock()
 	if requestRange != "" && expected != "" {
 		opts.ExtraHeaders = map[string]string{"If-Range": expected}
 	}
@@ -1571,7 +1608,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		_ = resp.Body.Close()
 		return nil, err
 	}
-	if err := validateRangeResponse(resp, requestRange, o.size); err != nil {
+	if err := validateRangeResponse(resp, requestRange, o.size, expected == ""); err != nil {
 		_ = resp.Body.Close()
 		return nil, err
 	}
@@ -1597,7 +1634,12 @@ func checkContentVersion(resp *http.Response, expected, requestRange string) err
 // validateRangeResponse checks that resp carries exactly the requested bytes.
 // Unlike rest.CheckContentRange it rejects a 206 without Content-Range, so a
 // partial body can never be read as if it started at the requested offset.
-func validateRangeResponse(resp *http.Response, requestRange string, size int64) error {
+// For a hashless file the size is the only content version there is, so a
+// different complete size means the content changed.
+func validateRangeResponse(resp *http.Response, requestRange string, size int64, hashless bool) error {
+	if served := servedSize(resp); hashless && size >= 0 && served >= 0 && served != size {
+		return fserrors.NoRetryError(errContentChanged)
+	}
 	if requestRange == "" {
 		// A truthful but short Content-Length would otherwise end in a clean EOF.
 		if size >= 0 && resp.ContentLength >= 0 && resp.ContentLength != size {
@@ -1609,6 +1651,19 @@ func validateRangeResponse(resp *http.Response, requestRange string, size int64)
 		return fmt.Errorf("partial response to range request %q has no Content-Range", requestRange)
 	}
 	return rest.CheckContentRange(resp, []fs.OpenOption{&fs.HTTPOption{Key: "Range", Value: requestRange}}, size)
+}
+
+// servedSize returns the complete file size resp reports, or -1.
+func servedSize(resp *http.Response) int64 {
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return resp.ContentLength
+	case http.StatusPartialContent:
+		if got, err := rest.ParseContentRange(resp.Header.Get("Content-Range")); err == nil {
+			return got.Size
+		}
+	}
+	return -1
 }
 
 // Copy src to this remote using server-side copy operations.
@@ -1750,15 +1805,21 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 		return "", hash.ErrUnsupported
 	}
 
-	if o.hash != "" {
-		return o.hash, nil
+	o.mu.Lock()
+	id, value, known := o.id, o.hash, o.hashKnown
+	o.mu.Unlock()
+	if value != "" {
+		return value, nil
+	}
+	if known {
+		return "", hash.ErrUnsupported
 	}
 
-	// Fetch from server if not cached
+	// Fetch from server once if no file info has told us
 	var file api.FileInfo
 	opts := rest.Opts{
 		Method: "GET",
-		Path:   "/api/v1/files/" + o.id,
+		Path:   "/api/v1/files/" + id,
 	}
 
 	err := o.fs.pacer.Call(func() (bool, error) {
@@ -1770,12 +1831,19 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 		return "", fmt.Errorf("failed to get file hash: %w", err)
 	}
 
-	if file.Hash != nil && file.Hash.Value != "" {
-		o.hash = file.Hash.Value
-		return o.hash, nil
+	if file.Hash != nil {
+		value = file.Hash.Value
 	}
-
-	return "", hash.ErrUnsupported
+	o.mu.Lock()
+	// File info applied during the request is newer than this answer.
+	if o.id == id && !o.hashKnown {
+		o.hash, o.hashKnown = value, true
+	}
+	o.mu.Unlock()
+	if value == "" {
+		return "", hash.ErrUnsupported
+	}
+	return value, nil
 }
 
 // ID returns the ID of the Object if known, or "" if not
@@ -1818,13 +1886,15 @@ func (o *Object) applyFileInfo(info *api.FileInfo) {
 	if o == nil || info == nil {
 		return
 	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	o.id = info.Id
 	o.size = info.Size
 	o.parentId = parentIDOrRoot(info.ParentId)
 	o.name = info.Name
 	o.modTime = info.ModTime
 	o.mimeType = info.MimeType
-	o.hash = fileHashValue(info.Hash)
+	o.hash, o.hashKnown = listedHash(info)
 	o.generation = info.Generation
 }
 
@@ -1846,6 +1916,14 @@ func requestParentID(parentID string) string {
 		return ""
 	}
 	return parentID
+}
+
+// listedHash returns the hash state of server file info: every response
+// carries the hash of a file that has one, so its absence means "no hash". A
+// hash this client cannot use stays unknown.
+func listedHash(info *api.FileInfo) (value string, known bool) {
+	value = fileHashValue(info.Hash)
+	return value, value != "" || info.Hash == nil
 }
 
 func fileHashValue(value *api.FileHash) string {

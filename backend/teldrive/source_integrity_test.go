@@ -442,9 +442,9 @@ func TestB2CopyAdmissionPacer(t *testing.T) {
 			mu.Unlock()
 			fresh := b2FreshAdmissionObject(o, "", "file.txt")
 			if mode == "fingerprint_mismatch" {
-				sourceCopy := *source
+				sourceCopy := source.clone()
 				sourceCopy.id = "source-v2"
-				_, err = fresh.fs.Copy(ctx, &sourceCopy, "file.txt")
+				_, err = fresh.fs.Copy(ctx, sourceCopy, "file.txt")
 				require.Error(t, err)
 				assert.Equal(t, before, posts, "changed transport must not send a new request")
 			} else {
