@@ -592,7 +592,7 @@ func heldSync(t *testing.T, guarded bool, setup func(ctx context.Context, dir st
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0o700))
 	heldWrite(t, dir, "d/b", 2000, "held")
 	s.put("dst/extra", 1000, []byte("extra"))
-	s.put("dst/d", 0, nil) // a guarded upload does not create folders
+	s.put("dst/d", 0, nil)
 	s.put("dst/e", 0, nil)
 	s.loseDone = func(int) bool { return true }
 	if setup != nil {

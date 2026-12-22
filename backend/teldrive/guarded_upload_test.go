@@ -1,11 +1,17 @@
 package teldrive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,9 +22,12 @@ import (
 	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
+	fssync "github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
+	"github.com/rclone/rclone/lib/transform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -595,4 +604,145 @@ func TestReconcileGuardedReceiptHoldsForeignSession(t *testing.T) {
 	var named interface{ GuardedHoldReason() string }
 	require.ErrorAs(t, err, &named)
 	assert.Equal(t, "upload session does not match the receipt", named.GuardedHoldReason())
+}
+
+// folders returns the active folders, by path.
+func (s *wrapServer) folders() (folders []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, file := range s.files {
+		if file.Kind != "folder" || file.Status != "active" {
+			continue
+		}
+		p := file.Name
+		for parent := file.ParentId; parent != ""; parent = s.files[parent].ParentId {
+			p = path.Join(s.files[parent].Name, p)
+		}
+		folders = append(folders, p)
+	}
+	slices.Sort(folders)
+	return folders
+}
+
+// A missing destination folder is created, with the guard as without it.
+func TestUploadIntoMissingFolder(t *testing.T) {
+	files := map[string]string{"a": "first", "d/e/b": "second", "d/e/c": "third", "d/f/g": "fourth"}
+	for _, tc := range []struct {
+		name    string
+		exists  string            // folder at the destination
+		files   map[string]string // source
+		empty   bool              // --create-empty-src-dirs
+		folders []string          // afterwards
+	}{
+		{"missing root", "", files, false, []string{"up", "up/dst", "up/dst/d", "up/dst/d/e", "up/dst/d/f"}},
+		{"missing nested folder", "up/dst/d", files, false, []string{"up", "up/dst", "up/dst/d", "up/dst/d/e", "up/dst/d/f"}},
+		{"empty source folder", "", files, true, []string{"up", "up/dst", "up/dst/d", "up/dst/d/e", "up/dst/d/f", "up/dst/empty", "up/dst/empty/nested"}},
+		{"only empty source folders", "", nil, true, []string{"up", "up/dst", "up/dst/empty", "up/dst/empty/nested"}},
+		{"name-transform", "", files, false, []string{"up", "up/dst", "up/dst/D", "up/dst/D/E", "up/dst/D/F"}},
+	} {
+		for _, op := range []string{"sync", "copy", "move", "copy one file"} {
+			if op == "copy one file" && (tc.empty || tc.files == nil || tc.name == "name-transform") {
+				continue
+			}
+			t.Run(tc.name+" "+op, func(t *testing.T) {
+				eachGuard(t, func(t *testing.T, guarded bool) {
+					ctx, s := wrapContext(t), newWrapServer(t)
+					dir, _, src := retrySource(ctx, t)
+					require.NoError(t, os.MkdirAll(filepath.Join(dir, "empty", "nested"), 0o700))
+					for name, data := range tc.files {
+						require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700))
+						heldWrite(t, dir, name, 2000, data)
+					}
+					if tc.exists != "" {
+						s.put(tc.exists, 0, nil)
+					}
+					dst := s.plain(ctx, "up/dst", guarded)
+					want, folders := tc.files, tc.folders
+					if tc.name == "name-transform" {
+						require.NoError(t, transform.SetOptions(ctx, "all,uppercase"))
+						want = map[string]string{}
+						for name, data := range tc.files {
+							want[strings.ToUpper(name)] = data
+						}
+					}
+					switch op {
+					case "sync":
+						require.NoError(t, fssync.Sync(ctx, dst, src, tc.empty))
+					case "copy":
+						require.NoError(t, fssync.CopyDir(ctx, dst, src, tc.empty))
+					case "move":
+						require.NoError(t, fssync.MoveDir(ctx, dst, src, false, tc.empty))
+					case "copy one file":
+						require.NoError(t, operations.CopyFile(ctx, dst, src, "d/e/b", "d/e/b"))
+						want, folders = map[string]string{"d/e/b": "second"}, []string{"up", "up/dst", "up/dst/d", "up/dst/d/e"}
+					}
+					require.Equal(t, folders, s.folders())
+					requireWrapped(ctx, t, s.plain(ctx, "up/dst", guarded), text(want))
+					require.Equal(t, guarded && len(want) != 0, s.guarded != 0)
+				})
+			})
+		}
+	}
+}
+
+// The guard never follows a name: a folder that was seen and then moved away,
+// deleted or replaced is not created again, and nothing is written to the new one.
+func TestGuardedFolderChangesDuringRun(t *testing.T) {
+	for _, change := range []string{"deleted", "replaced", "moved out of the root"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, s := wrapContext(t), newWrapServer(t)
+			dir, _, src := retrySource(ctx, t)
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0o700))
+			heldWrite(t, dir, "d/a", 2000, "first")
+			s.put("dst/d", 0, nil)
+			dst := s.plain(ctx, "dst", true)
+			require.NoError(t, retryPass(ctx, dst, src))
+			heldWrite(t, dir, "d/b", 2000, "second")
+			s.mu.Lock()
+			d := s.at("dst/d")
+			if change == "moved out of the root" {
+				d.ParentId = ""
+			} else {
+				s.trash(d.Id)
+			}
+			if change == "replaced" {
+				s.add("dst/d/")
+			}
+			s.mu.Unlock()
+			before, sessions := s.folders(), len(s.order)
+			o, err := src.NewObject(ctx, "d/b")
+			require.NoError(t, err)
+			_, err = operations.Copy(ctx, dst, nil, "d/b", o)
+			require.Error(t, err)
+			require.Equal(t, before, s.folders())
+			require.Len(t, s.order, sessions)
+			want := map[string]string{}
+			if change == "moved out of the root" {
+				want["d/a"] = "first"
+			}
+			requireWrapped(ctx, t, s.plain(ctx, "", true), text(want))
+		})
+	}
+}
+
+// Only a transfer creates folders. A mounted file belongs to the folder that
+// its writer saw, whether it comes from the cache or is a stream.
+func TestGuardedMountCreatesNoFolder(t *testing.T) {
+	src := object.NewMemoryObject("d/b", time.Unix(2000, 0), []byte("second"))
+	for _, cached := range []bool{false, true} {
+		t.Run("cached="+strconv.FormatBool(cached), func(t *testing.T) {
+			ctx, s := wrapContext(t), newWrapServer(t)
+			s.put("dst", 0, nil)
+			f := s.plain(ctx, "dst", true)
+			if cached {
+				ctx = fs.WithUploadAdmissionStore(ctx, &b2AdmissionJournal{state: fs.UploadAdmissionState{Generation: uuid.NewString()}})
+				ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: src, Destination: f, DestinationRemote: "d/b"})
+			}
+			_, err := f.Put(ctx, bytes.NewReader([]byte("second")), src)
+			require.ErrorIs(t, err, fs.ErrorDirNotFound)
+			require.Equal(t, []string{"dst"}, s.folders())
+			require.Empty(t, s.order)
+			requireWrapped(ctx, t, f, map[string][]byte{})
+		})
+	}
 }

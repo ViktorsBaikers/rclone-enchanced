@@ -476,13 +476,18 @@ func (f *Fs) discoverGuarded(ctx context.Context) (string, error) {
 }
 
 func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmission, selected admissionSnapshot, remote string, src fs.ObjectInfo) (*uploadInfo, error) {
-	requestedRemote := remote
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
-		requestedRemote = intent.DestinationRemote
-	}
 	fresh := !selected.createSent
 	if selected.request == nil {
-		leaf, directoryID, err := o.fs.dirCache.FindPath(ctx, requestedRemote, false)
+		leaf, directoryID, err := o.fs.dirCache.FindPath(ctx, remote, false)
+		// The writer of a mounted file, which has a journal or is a stream, has
+		// seen its folder: if that is gone, a new one is another destination.
+		_, transfer := fs.UploadAdmissionIntentFromContext(ctx)
+		if _, mounted := fs.UploadAdmissionStoreFromContext(ctx); transfer && !mounted && errors.Is(err, fs.ErrorDirNotFound) {
+			err = o.fs.retryNamespace(ctx, func() (err error) {
+				leaf, directoryID, err = o.fs.dirCache.FindPath(ctx, remote, true)
+				return err
+			})
+		}
 		if err != nil {
 			return nil, err
 		}
