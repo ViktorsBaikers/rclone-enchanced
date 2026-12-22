@@ -480,6 +480,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
 		requestedRemote = intent.DestinationRemote
 	}
+	fresh := !selected.createSent
 	if selected.request == nil {
 		leaf, directoryID, err := o.fs.dirCache.FindPath(ctx, requestedRemote, false)
 		if err != nil {
@@ -553,7 +554,10 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 	}
 	var session api.UploadSession
 	var resp *http.Response
+	attempts := 0
+	admission.markCreateSent()
 	err := o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		attempts++
 		var callErr error
 		var response uploadSessionResponse
 		response, resp, callErr = callUploadResponse[uploadSessionResponse](ctx, o.fs.srv, &opts, &payload)
@@ -562,6 +566,9 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 	})
 	if err != nil {
 		fs.Debugf(o.fs, "upload session create failed: guarded, cause %s", logCause(err))
+		if fresh && refusedOutright(err, attempts) {
+			admission.finish()
+		}
 		return nil, o.fs.noteGuardedError(err)
 	}
 	if err := guardedSessionMatches(session, *request); err != nil {
@@ -898,7 +905,10 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	}
 	var resp *http.Response
 	var result api.GuardedFileEntry
+	attempts := 0
+	info.admission.addCompletes(1)
 	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		attempts++
 		var callErr error
 		var response guardedFileResponse
 		response, resp, callErr = callUploadResponse[guardedFileResponse](ctx, o.fs.srv, &opts, &api.UploadCompleteRequest{Size: manifest.Size, Hash: manifest.Hash})
@@ -906,6 +916,9 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 		return shouldRetry(ctx, resp, callErr)
 	})
 	if err != nil {
+		if refusedOutright(err, attempts) {
+			info.admission.addCompletes(-1)
+		}
 		return nil, o.fs.noteGuardedError(err)
 	}
 	if resp == nil || resp.Header.Get("Etag") == "" || resp.Header.Get("Location") == "" {

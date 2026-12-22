@@ -615,7 +615,7 @@ func TestB1HashDisabledProof(t *testing.T) {
 					expected = -1
 				}
 				src := object.NewStaticObjectInfo("file.txt", time.Now(), expected, true, nil, nil)
-				_, err := o.fs.putUnchecked(context.Background(), strings.NewReader(data), src)
+				_, _, err := o.fs.putUnchecked(context.Background(), strings.NewReader(data), src)
 				require.NoError(t, err)
 				assert.Equal(t, 1, completed)
 			})
@@ -813,7 +813,7 @@ func TestB2ParentFailurePropagation(t *testing.T) {
 			case "part":
 				_, err = o.putUploadPart(ctx, &uploadInfo{uploadID: "upload"}, 1, strings.NewReader("test"), 4)
 			case "sequential":
-				_, err = o.fs.putUnchecked(ctx, strings.NewReader(""), src)
+				_, _, err = o.fs.putUnchecked(ctx, strings.NewReader(""), src)
 			case "update":
 				err = o.Update(ctx, strings.NewReader(""), src)
 			case "chunk-close":

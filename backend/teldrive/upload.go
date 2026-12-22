@@ -49,6 +49,7 @@ type uploadInfo struct {
 	completed       bool
 	completedFileID string
 	completedHash   string // published content hash reported by a completed session
+	admission       *uploadAdmission
 	guarded         *guardedIntent
 	guardedReceipt  *api.GuardedCompletedReceipt
 	guardedResult   *api.GuardedFileEntry
@@ -138,8 +139,30 @@ func (w *objectChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, rea
 }
 
 func (w *objectChunkWriter) Close(ctx context.Context) error {
-	_, err := w.o.completeUpload(ctx, w.uploadInfo)
-	return err
+	if _, err := w.o.completeUpload(ctx, w.uploadInfo); err != nil {
+		return err
+	}
+	return w.o.confirmUpload(ctx, w.uploadInfo)
+}
+
+// confirmUpload finishes the admission of a completed upload. A replayed
+// receipt is adopted only while its file is still at this name.
+func (o *Object) confirmUpload(ctx context.Context, info *uploadInfo) error {
+	if info.completed {
+		current, err := o.fs.lookupAcknowledgedUpload(ctx, o.Remote())
+		if err == nil {
+			if found, ok := current.(*Object); !ok || found.id != info.completedFileID {
+				err = errCommittedConflict
+			}
+		} else if errors.Is(err, fs.ErrorObjectNotFound) {
+			err = errCommittedConflict
+		}
+		if err != nil {
+			return err
+		}
+	}
+	info.admission.finish()
+	return nil
 }
 
 func (w *objectChunkWriter) Abort(ctx context.Context) error {
@@ -152,21 +175,33 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	if info.admission.shared() {
+		return nil // another stream can still use the session; the server expires it
+	}
+	known := false
+	if info.admission != nil {
+		admitted, err := w.o.fs.reconcileAdmissionEntry(cleanupCtx, info.admission)
+		known = !admitted && err == nil
+	}
 	opts := rest.Opts{
 		Method:     http.MethodDelete,
 		Path:       "/api/v1/uploads/" + url.PathEscape(info.uploadID),
 		NoResponse: true,
 	}
-	return w.o.fs.pacer.CallRetryAfter(cleanupCtx, func() (bool, error) {
+	err := w.o.fs.pacer.CallRetryAfter(cleanupCtx, func() (bool, error) {
 		resp, err := w.o.fs.srv.Call(cleanupCtx, &opts)
 		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict) {
 			return false, nil
 		}
 		return shouldRetry(cleanupCtx, resp, err)
 	})
+	if err == nil && known {
+		info.admission.finish()
+	}
+	return err
 }
 
-func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.ObjectInfo) (*uploadInfo, error) {
+func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.ObjectInfo) (info *uploadInfo, err error) {
 	requestedRemote := remote
 	if intent, ok := admissionIntent(ctx); ok {
 		requestedRemote = intent.DestinationRemote
@@ -176,7 +211,14 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 		return nil, err
 	}
 	defer release()
+	defer func() {
+		if info != nil {
+			info.admission = admission
+		}
+	}()
+	admission.addUser()
 	selected := admission.snapshot()
+	fresh := !selected.createSent
 	if o.fs.opt.GuardedUpload && admission.wrapped {
 		o.fs.noteUnguardedWrapper()
 	} else if o.fs.opt.GuardedUpload {
@@ -239,7 +281,10 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	}
 	var session api.UploadSession
 	var resp *http.Response
+	attempts := 0
+	admission.markCreateSent()
 	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		attempts++
 		var callErr error
 		var response uploadSessionResponse
 		response, resp, callErr = callUploadResponse[uploadSessionResponse](ctx, o.fs.srv, &opts, request)
@@ -248,6 +293,9 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	})
 	if err != nil {
 		fs.Debugf(o.fs, "upload session create failed: %s", logCause(err))
+		if fresh && refusedOutright(err, attempts) {
+			admission.finish()
+		}
 		return nil, err
 	}
 	if err := admission.SelectUploadID(ctx, session.ID); err != nil {
@@ -259,7 +307,6 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	if err := admission.observeSession(ctx, session); err != nil {
 		return nil, err
 	}
-	var info *uploadInfo
 	// A same-key create replay can return an already completed original.
 	if session.State == "completed" {
 		info, err = o.selectedUploadInfo(ctx, session.ID, *request, leaf, directoryID, admission)
@@ -848,7 +895,10 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	}
 	var file api.FileInfo
 	var resp *http.Response
+	attempts := 0
+	info.admission.addCompletes(1)
 	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		attempts++
 		var callErr error
 		var response uploadFileResponse
 		response, resp, callErr = callUploadResponse[uploadFileResponse](ctx, o.fs.srv, &opts, manifest)
@@ -856,6 +906,9 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 		return shouldRetry(ctx, resp, callErr)
 	})
 	if err != nil {
+		if refusedOutright(err, attempts) {
+			info.admission.addCompletes(-1)
+		}
 		return nil, err
 	}
 	if file.Id == "" {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"path"
 	"strings"
 	"sync"
@@ -76,8 +77,13 @@ type uploadAdmission struct {
 	store              fs.UploadAdmissionStore
 	durable            fs.UploadAdmissionState
 	guarded            *guardedIntent
-	wrapped            bool // the upload of a wrapping remote: never resumed, never guarded
-	finished           bool // the outcome is known, so the next attempt is a new request
+	wrapped            bool   // the upload of a wrapping remote: never resumed, never guarded
+	finished           bool   // the outcome is known, so the next attempt is a new request
+	createSent         bool   // a session may exist although uploadID is empty
+	completes          int    // completions sent without a known outcome
+	users              int    // attempts that prepared this upload
+	copied             bool   // a finished copy: the same copy again replays its receipt
+	forget             func() // drops the entry of a finished stream, so a mount does not keep one per file
 }
 
 type admissionSnapshot struct {
@@ -89,6 +95,8 @@ type admissionSnapshot struct {
 	uploadID     string
 	source       admissionSourceFingerprint
 	finished     bool
+	createSent   bool
+	completes    int
 }
 
 type admissionScopeKey struct {
@@ -441,9 +449,14 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	if scope.closed {
 		return nil, errAdmissionUnresolved
 	}
-	if retained := scope.entries[identity]; retained != nil && !retained.isFinished() {
+	if retained := scope.entries[identity]; retained != nil && (!retained.isFinished() ||
+		kind == "copy" && retained.isCopied() && retained.logicalFingerprint == logicalFingerprint) {
 		retained.mu.Lock()
 		defer retained.mu.Unlock()
+		if kind == "copy" && retained.kind == "upload" && retained.request != nil &&
+			retained.logicalFingerprint == logicalFingerprint && retained.effectiveTarget == effective {
+			return nil, fs.ErrorCantCopy // go on with the upload that already started
+		}
 		// Only an unfrozen preflight may take ordinary manual-copy fallback.
 		if retained.kind != kind && retained.request == nil && retained.copyRequest == nil && retained.busy == nil &&
 			retained.logicalFingerprint == logicalFingerprint && retained.effectiveTarget == effective {
@@ -467,57 +480,105 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 		}
 		scope.destinations[key][identity] = selected
 	}
-	return selected, nil
-}
-
-// admitStream selects the admission of an upload. The caller calls finished
-// only when the server's answer matched the bytes sent. A stream, which has no
-// intent, then gives its name back for the rest of the scope: its outcome is
-// known, and no later attempt can read the same bytes again.
-func (f *Fs) admitStream(ctx context.Context, source fs.ObjectInfo, remote string) (finished func(), err error) {
-	if _, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
-		return func() {}, nil
-	}
-	if _, ok := fs.UploadAdmissionStoreFromContext(ctx); ok {
-		return func() {}, nil
-	}
-	admission, err := f.selectUploadAdmission(ctx, "upload", source, remote, remote, [32]byte{})
-	if err != nil {
-		return nil, err
-	}
-	return func() {
-		scope, err := admissionScopeForContext(ctx)
-		if err != nil || scope == nil {
-			return
-		}
-		commandAdmissions.Lock()
-		defer commandAdmissions.Unlock()
-		identity := admission.identity
-		if scope.entries[identity] != admission {
-			return
-		}
-		delete(scope.entries, identity)
-		for _, target := range []string{identity.requestedTarget, admission.effectiveTarget} {
-			key := admissionDestination{identity.remote, identity.source, target}
-			delete(scope.destinations[key], identity)
-			if len(scope.destinations[key]) == 0 {
-				delete(scope.destinations, key)
+	if _, intent := fs.UploadAdmissionIntentFromContext(ctx); !intent {
+		selected.forget = func() {
+			commandAdmissions.Lock()
+			defer commandAdmissions.Unlock()
+			if scope.entries[identity] != selected {
+				return
+			}
+			delete(scope.entries, identity)
+			for _, target := range []string{identity.requestedTarget, effective} {
+				key := admissionDestination{identity.remote, identity.source, target}
+				delete(scope.destinations[key], identity)
+				if len(scope.destinations[key]) == 0 {
+					delete(scope.destinations, key)
+				}
 			}
 		}
-	}, nil
+	}
+	return selected, nil
 }
 
 // finish records that the outcome of the request is known.
 func (a *uploadAdmission) finish() {
+	if a == nil {
+		return
+	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.finished = true
+	a.mu.Unlock()
+	if a.forget != nil {
+		a.forget()
+	}
 }
 
 func (a *uploadAdmission) isFinished() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.finished
+}
+
+func (a *uploadAdmission) isCopied() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.copied
+}
+
+func (a *uploadAdmission) setCopied(copied bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.finished, a.copied = true, copied
+}
+
+func (a *uploadAdmission) addUser() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.users++
+}
+
+// shared reports that more than one attempt used the session.
+func (a *uploadAdmission) shared() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.users > 1
+}
+
+func (a *uploadAdmission) markCreateSent() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.createSent = true
+}
+
+// addCompletes counts a completion before it is sent, and takes it back if the
+// server refused it.
+func (a *uploadAdmission) addCompletes(n int) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.completes += n
+}
+
+// refusedOutright reports that the server answered the only request sent with
+// a refusal, so nothing changed. A 409 can also mean that an earlier request
+// still runs or that the parent folder is gone, and an answer without an error
+// code can come from a proxy.
+func refusedOutright(err error, attempts int) bool {
+	var status *apiError
+	if attempts != 1 || !errors.As(err, &status) || status.DecodeErr != nil || status.Code == "" {
+		return false
+	}
+	switch status.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
 }
 
 // acquireUploadAdmission selects an admission and waits for its turn to prepare
@@ -532,7 +593,7 @@ func (f *Fs) acquireUploadAdmission(ctx context.Context, kind string, source fs.
 		if err != nil {
 			return nil, nil, err
 		}
-		if !admission.isFinished() {
+		if !admission.isFinished() || admission.isCopied() {
 			return admission, release, nil
 		}
 		release()
@@ -577,7 +638,8 @@ func cloneAdmissionRequest(request *api.UploadCreateRequest) *api.UploadCreateRe
 func (a *uploadAdmission) snapshot() admissionSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	snapshot := admissionSnapshot{version: a.version, key: a.key, request: cloneAdmissionRequest(a.request), copySourceID: a.copySourceID, uploadID: a.uploadID, source: a.sourceFingerprint, finished: a.finished}
+	snapshot := admissionSnapshot{version: a.version, key: a.key, request: cloneAdmissionRequest(a.request), copySourceID: a.copySourceID, uploadID: a.uploadID, source: a.sourceFingerprint, finished: a.finished,
+		createSent: a.createSent, completes: a.completes}
 	if a.copyRequest != nil {
 		copy := *a.copyRequest
 		snapshot.copyRequest = &copy
@@ -949,12 +1011,19 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 	original := entry.logicalFingerprint
 	entry.mu.Unlock()
 	current := admissionSourceFingerprint{source.Size(), source.ModTime(ctx).UTC(), fs.MimeType(ctx, source)}
+	admitted, err := f.reconcileAdmissionEntry(ctx, entry)
 	if current != original {
-		return true, errAdmissionConflict
+		if admitted || err != nil {
+			return true, errAdmissionConflict
+		}
+		entry.finish() // the old version was never published, so the new one is a new transfer
 	}
-	return f.reconcileAdmissionEntry(ctx, entry)
+	return admitted, err
 }
 
+// reconcileAdmissionEntry returns false, nil if the destination is certainly
+// unchanged by entry: nothing was sent, or its session is still open and no
+// completion has an unknown outcome. The next attempt then continues entry.
 func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission) (bool, error) {
 	snapshot := entry.snapshot()
 	if snapshot.finished {
@@ -967,6 +1036,9 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 		return false, nil
 	}
 	if snapshot.uploadID == "" {
+		if snapshot.request != nil && entry.store == nil && !snapshot.createSent {
+			return false, nil
+		}
 		return true, errAdmissionUnresolved
 	}
 	session, err := (&Object{fs: f}).getUploadSession(ctx, snapshot.uploadID)
@@ -976,8 +1048,19 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 	if entry.selectionVersion() != snapshot.version {
 		return true, errAdmissionUnresolved
 	}
-	if snapshot.request == nil || !uploadSessionRequestMatches(*session, *snapshot.request) {
+	if snapshot.request == nil {
 		return true, errAdmissionConflict
+	}
+	matches := uploadSessionRequestMatches(*session, *snapshot.request)
+	if _, guarded := entry.guardedSnapshot(); guarded {
+		matches = guardedSessionMatches(*session, *snapshot.request) == nil
+	}
+	if !matches {
+		return true, errAdmissionConflict
+	}
+	// A journal does not say whether an earlier process sent a completion.
+	if entry.store == nil && entry.snapshot().completes == 0 && session.State == "open" && session.ExpiresAt.After(time.Now()) {
+		return false, nil
 	}
 	// A read-only discovery has not read current source bytes through EOF or
 	// authorized the original result after that read, even for completed work.

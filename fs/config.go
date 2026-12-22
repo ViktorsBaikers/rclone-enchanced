@@ -914,7 +914,8 @@ func UploadAdmissionDiscoveryFromContext(ctx context.Context) (Info, *string, bo
 }
 
 // UploadAdmissionChecker reconciles original work before equality or fallback.
-// Only false, nil positively establishes that no work has been admitted.
+// Only false, nil positively establishes that no admitted work has changed the
+// destination or still can, except as part of the next attempt.
 type UploadAdmissionChecker interface {
 	CheckUploadAdmission(context.Context, Object, string) (bool, error)
 }

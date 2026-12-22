@@ -1120,27 +1120,27 @@ func (f *Fs) updateFileInformation(ctx context.Context, update *api.UpdateFileIn
 	return nil
 }
 
-func (f *Fs) putUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+func (f *Fs) putUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, *uploadInfo, error) {
 	if src.Size() < 0 {
 		writer, err := multipart.UploadMultipart(ctx, src, in, multipart.UploadMultipartOptions{
 			Open: f, OpenOptions: options,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		completed, ok := writer.(*objectChunkWriter)
 		if !ok || completed.o == nil {
-			return nil, errAdmissionUnresolved
+			return nil, nil, errAdmissionUnresolved
 		}
-		return completed.o, nil
+		return completed.o, completed.uploadInfo, nil
 	}
 	o := &Object{fs: f, remote: src.Remote()}
 	info, err := o.uploadMultipart(ctx, src.Remote(), in, src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	err = o.createFile(ctx, src, info)
-	return o, err
+	return o, info, err
 }
 
 // FindLeaf finds a directory of name leaf in the folder with ID pathID
@@ -1193,11 +1193,7 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 // This will create a duplicate if we upload a new file without
 // checking to see if there is one already - use Put() for that.
 func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	finished, err := f.admitStream(ctx, src, src.Remote())
-	if err != nil {
-		return nil, err
-	}
-	uploaded, err := f.putUnchecked(ctx, in, src, options...)
+	uploaded, info, err := f.putUnchecked(ctx, in, src, options...)
 	if err != nil {
 		return uploaded, err
 	}
@@ -1221,7 +1217,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	current.guardedResult = original.guardedResult
 	current.generation = original.generation
 	current.guardedEpoch = original.guardedEpoch
-	finished()
+	info.admission.finish()
 	return resolved, nil
 }
 
@@ -1294,13 +1290,7 @@ func (o *Object) GuardedWriteResult() (fs.GuardedWriteResult, bool) {
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
 	if src.Size() < 0 {
 		src = fs.NewOverrideRemote(src, o.Remote())
-	}
-	finished, err := o.fs.admitStream(ctx, src, o.Remote())
-	if err != nil {
-		return err
-	}
-	if src.Size() < 0 {
-		updated, err := o.fs.putUnchecked(ctx, in, src, options...)
+		updated, _, err := o.fs.putUnchecked(ctx, in, src, options...)
 		if err != nil {
 			return err
 		}
@@ -1309,7 +1299,6 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return errAdmissionUnresolved
 		}
 		o.assign(completed)
-		finished()
 		return nil
 	}
 	info, err := o.uploadMultipart(ctx, o.Remote(), in, src)
@@ -1320,25 +1309,10 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if _, err = o.completeUpload(ctx, info); err != nil {
 		return err
 	}
-	if !info.completed {
-		finished()
-		return nil
-	}
-	// A replayed receipt is adopted only while its file is still at this name.
-	current, err := o.fs.lookupAcknowledgedUpload(ctx, o.Remote())
-	if err == nil {
-		if found, ok := current.(*Object); !ok || found.id != info.completedFileID {
-			err = errCommittedConflict
-		}
-	} else if errors.Is(err, fs.ErrorObjectNotFound) {
-		err = errCommittedConflict
-	}
-	if err != nil {
+	if err = o.confirmUpload(ctx, info); err != nil {
 		o.assign(before)
-		return err
 	}
-	finished()
-	return nil
+	return err
 }
 
 // PutStream uploads to the remote path with the modTime given of indeterminate size
@@ -1987,7 +1961,14 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			}
 		}
 	}
+	if err == nil && selected.finished && (info.Name != selected.copyRequest.Name ||
+		parentIDOrRoot(info.ParentId) != parentIDOrRoot(selected.copyRequest.ParentId)) {
+		err = errCommittedConflict // the copy was moved since, so its receipt says nothing about this name
+	}
 	if err != nil {
+		if selected.finished || fresh && refusedOutright(err, attempts) {
+			admission.setCopied(false) // the next attempt is a new copy
+		}
 		return nil, err
 	}
 	result, err := f.newObjectWithInfo(ctx, remote, &info)
@@ -1999,6 +1980,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			return nil, &fs.UploadAdmissionError{Err: err}
 		}
 	}
+	admission.setCopied(true)
 	return result, nil
 }
 

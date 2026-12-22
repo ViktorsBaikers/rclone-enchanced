@@ -53,8 +53,10 @@ type wrapServer struct {
 	failPart func(session, part int) bool // by 1-based session and part
 	loseDone func(session int) bool       // completed, but the client gets only 503
 	copies   map[string]string            // result of each copy by Idempotency-Key, "" for a refusal
-	copyPost func(post int) int           // status sent instead of answering this copy request, 0 for none
+	copyPost func(post int) int           // status sent instead of the answer to this copy request, 0 for none; 4xx: not applied
 	posts    int                          // copy requests
+	refuse   func(name string) int        // status that refuses a new upload, 0 for none
+	onGet    func(session int)            // runs before a session is read, without the lock
 }
 
 func newWrapServer(t *testing.T) *wrapServer {
@@ -89,7 +91,9 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPut {
 		// A copy within the remote reads the body from this server.
 		body, err := io.ReadAll(r.Body)
-		assert.NoError(s.t, err)
+		if err != nil {
+			return // the client cancelled the part, so nothing is stored
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 	s.mu.Lock()
@@ -122,6 +126,14 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body api.FileCopy
 		assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
 		s.posts++
+		status := 0
+		if s.copyPost != nil {
+			status = s.copyPost(s.posts)
+		}
+		if status/100 == 4 {
+			apiErrorReply(w, status, "refused")
+			return
+		}
 		key := r.Header.Get("Idempotency-Key")
 		result, replay := s.copies[key]
 		if !replay {
@@ -130,11 +142,9 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			s.copies[key] = result
 		}
-		if s.copyPost != nil {
-			if status := s.copyPost(s.posts); status != 0 {
-				apiErrorReply(w, status, "conflict")
-				return
-			}
+		if status != 0 {
+			apiErrorReply(w, status, "unavailable")
+			return
 		}
 		if result == "" {
 			apiErrorReply(w, http.StatusConflict, "conflict")
@@ -185,6 +195,12 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		} else {
 			assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
 		}
+		if s.refuse != nil {
+			if status := s.refuse(body.Name); status != 0 {
+				apiErrorReply(w, status, "refused")
+				return
+			}
+		}
 		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
 			ID: uuid.NewString(), ParentId: body.ParentId, Name: body.Name, ExpectedSize: body.Size, MimeType: body.MimeType,
 			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",
@@ -204,6 +220,11 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 	number := slices.Index(s.order, session.ID) + 1
 	switch {
 	case r.Method == http.MethodGet && (len(segments) == 1 || segments[1] == ""):
+		if s.onGet != nil {
+			s.mu.Unlock()
+			s.onGet(number)
+			s.mu.Lock()
+		}
 		if guarded && session.State == "completed" && s.loseDone != nil && s.loseDone(number) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return
@@ -223,6 +244,14 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		assert.NoError(s.t, err)
 		if s.failPart != nil && s.failPart(number, part) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
+		if stored, ok := session.parts[part]; ok && !bytes.Equal(stored, data) {
+			apiErrorReply(w, http.StatusConflict, "upload_part_conflict")
+			return
+		}
+		if session.State != "open" && session.State != "completed" {
+			apiErrorReply(w, http.StatusConflict, "upload_invalid_state")
 			return
 		}
 		session.parts[part] = data

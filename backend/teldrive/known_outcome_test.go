@@ -3,14 +3,20 @@ package teldrive
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/operations"
@@ -175,6 +181,279 @@ func TestVFSFromRCJob(t *testing.T) {
 				check(map[string][]byte{"e/c": second, "e/b": first})
 				require.NoError(t, v.Remove("e/b"))
 				check(map[string][]byte{"e/c": second})
+			})
+		})
+	}
+}
+
+// retryPass is one pass of the --retries loop, on the same remotes.
+func retryPass(ctx context.Context, dst, src fs.Fs) error {
+	accounting.Stats(ctx).ResetErrors()
+	return fssync.Sync(ctx, dst, src, false)
+}
+
+// retrySource is a local folder with the files a, b and c.
+func retrySource(ctx context.Context, t *testing.T) (dir string, write func(name string, modTime int64, data []byte), src fs.Fs) {
+	dir = t.TempDir()
+	write = func(name string, modTime int64, data []byte) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))
+		require.NoError(t, os.Chtimes(filepath.Join(dir, name), time.Unix(modTime, 0), time.Unix(modTime, 0)))
+	}
+	src, err := fs.NewFs(ctx, dir)
+	require.NoError(t, err)
+	return dir, write, src
+}
+
+func TestRetryPassKnownOutcome(t *testing.T) {
+	old, a, b, c := bytes.Repeat([]byte("old"), 100), bytes.Repeat([]byte("a"), 2000), bytes.Repeat([]byte("b"), 3000), bytes.Repeat([]byte("c"), 4000)
+	large := bytes.Repeat([]byte("0123456789abcdef"), (16<<20)/16+1000)
+	for _, tc := range []struct {
+		name     string
+		b        []byte
+		broken   func(s *wrapServer) (repair func()) // nil: the first pass works
+		between  bool                                // b changes between the passes
+		sessions int                                 // for b, guard off
+	}{
+		{"first pass worked", b, nil, false, 1},
+		{"part fails", b, func(s *wrapServer) func() {
+			s.failPart = func(session, _ int) bool { return s.sessions[s.order[session-1]].Name == "b" }
+			return func() { s.failPart = nil }
+		}, false, 1},
+		{"part fails and the source changes", b, func(s *wrapServer) func() {
+			s.failPart = func(session, _ int) bool { return s.sessions[s.order[session-1]].Name == "b" }
+			return func() { s.failPart = nil }
+		}, true, 2},
+		{"part of a multi-thread copy fails", large, func(s *wrapServer) func() {
+			s.failPart = func(session, part int) bool { return s.sessions[s.order[session-1]].Name == "b" && part == 2 }
+			return func() { s.failPart = nil }
+		}, false, 0},
+		{"new upload refused", b, func(s *wrapServer) func() {
+			s.refuse = func(name string) int { return map[string]int{"b": http.StatusForbidden}[name] }
+			return func() { s.refuse = nil }
+		}, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				ci := fs.GetConfig(ctx)
+				ci.MultiThreadCutoff, ci.MultiThreadStreams, ci.MultiThreadSet = 17<<20, 2, true
+				if tc.name == "part of a multi-thread copy fails" {
+					ci.MultiThreadCutoff = 1 << 20
+				}
+				_, write, src := retrySource(ctx, t)
+				write("a", 2000, a)
+				write("b", 2000, tc.b)
+				write("c", 2000, c)
+				s.put("dst/b", 1000, old)
+				s.put("dst/extra", 1000, old)
+				dst := s.plain(ctx, "dst", guarded)
+				want := map[string][]byte{"a": a, "b": tc.b, "c": c}
+				if tc.broken != nil {
+					s.mu.Lock()
+					repair := tc.broken(s)
+					s.mu.Unlock()
+					require.Error(t, retryPass(ctx, dst, src))
+					requireWrapped(ctx, t, dst, map[string][]byte{"a": a, "b": old, "c": c, "extra": old})
+					s.mu.Lock()
+					repair()
+					s.mu.Unlock()
+				} else {
+					require.NoError(t, retryPass(ctx, dst, src))
+				}
+				if tc.between {
+					want["b"] = c
+					write("b", 3000, c)
+				}
+				require.NoError(t, retryPass(ctx, dst, src))
+				requireWrapped(ctx, t, dst, want)
+				count := 0
+				for _, session := range s.sessions {
+					if session.Name == "b" {
+						count++
+					}
+				}
+				if tc.sessions != 0 {
+					require.Equal(t, tc.sessions, count, "sessions for b")
+				}
+				require.NoError(t, retryPass(ctx, dst, src), "a pass after full success")
+				write("b", 4000, a)
+				want["b"] = a
+				require.NoError(t, retryPass(ctx, dst, src), "a new version after full success")
+				requireWrapped(ctx, t, dst, want)
+			})
+		})
+	}
+}
+
+func TestRetryPassServerCopy(t *testing.T) {
+	old, a, b := bytes.Repeat([]byte("old"), 100), bytes.Repeat([]byte("a"), 2000), bytes.Repeat([]byte("b"), 3000)
+	for _, name := range []string{"copy refused", "contents fail after a conflict"} {
+		t.Run(name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				fs.GetConfig(ctx).Transfers, fs.GetConfig(ctx).Checkers = 1, 1
+				s.put("src/a", 2000, a)
+				s.put("src/b", 2000, b)
+				s.put("dst/extra", 1000, old)
+				if name == "copy refused" {
+					s.copyPost = func(post int) int { return map[int]int{1: http.StatusForbidden}[post] }
+				} else {
+					s.put("dst/b", 1000, old)
+					s.failPart = func(int, int) bool { return true }
+				}
+				dst, src := s.plain(ctx, "dst", guarded), s.plain(ctx, "src", guarded)
+				require.Error(t, retryPass(ctx, dst, src))
+				s.mu.Lock()
+				require.NotNil(t, s.at("dst/extra"))
+				s.failPart = nil
+				s.mu.Unlock()
+				require.NoError(t, retryPass(ctx, dst, src))
+				requireWrapped(ctx, t, s.plain(ctx, "", guarded), map[string][]byte{"src/a": a, "src/b": b, "dst/a": a, "dst/b": b})
+				require.NoError(t, retryPass(ctx, dst, src))
+				s.put("src/b", 3000, a)
+				require.NoError(t, retryPass(ctx, dst, src), "a new version after full success")
+				requireWrapped(ctx, t, s.plain(ctx, "", guarded), map[string][]byte{"src/a": a, "src/b": a, "dst/a": a, "dst/b": a})
+			})
+		})
+	}
+}
+
+// The receipt of a finished copy says nothing about the name once the copy has
+// been moved.
+func TestServerCopyMovedSince(t *testing.T) {
+	data := bytes.Repeat([]byte("a"), 2000)
+	ctx, s := wrapContext(t), newWrapServer(t)
+	s.put("src/a", 2000, data)
+	f := s.plain(ctx, "", false)
+	require.NoError(t, operations.CopyFile(ctx, f, f, "dst/a", "src/a"))
+	s.mu.Lock()
+	s.at("dst/a").Name = "moved"
+	s.mu.Unlock()
+	src, err := f.NewObject(ctx, "src/a")
+	require.NoError(t, err)
+	_, err = f.Copy(ctx, src, "dst/a")
+	require.ErrorIs(t, err, errCommittedConflict)
+	require.NoError(t, operations.CopyFile(ctx, f, f, "dst/a", "src/a"))
+	requireWrapped(ctx, t, f, map[string][]byte{"src/a": data, "dst/moved": data, "dst/a": data})
+}
+
+// After a lost answer no pass may write to the name again: another client can
+// have changed the file since.
+func TestRetryPassUnknownOutcome(t *testing.T) {
+	old, b, foreign := bytes.Repeat([]byte("old"), 100), bytes.Repeat([]byte("b"), 3000), bytes.Repeat([]byte("foreign"), 100)
+	for _, name := range []string{"create", "completion", "server copy"} {
+		t.Run(name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				var src fs.Fs
+				want := b
+				if name != "server copy" {
+					var write func(string, int64, []byte)
+					_, write, src = retrySource(ctx, t)
+					write("b", 2000, b)
+					s.put("dst/b", 1000, old)
+					if name == "create" {
+						want = old
+						creates := 0
+						s.refuse = func(string) int {
+							creates++
+							return map[int]int{1: http.StatusServiceUnavailable, 2: http.StatusForbidden}[creates]
+						}
+					} else {
+						s.loseDone = func(int) bool { return true }
+					}
+				} else {
+					s.put("src/b", 2000, b)
+					src = s.plain(ctx, "src", guarded)
+					s.copyPost = func(int) int { return http.StatusServiceUnavailable }
+				}
+				s.put("dst/extra", 1000, old)
+				dst := s.plain(ctx, "dst", guarded)
+				require.True(t, fs.IsUploadAdmissionError(retryPass(ctx, dst, src)))
+				requireWrapped(ctx, t, dst, map[string][]byte{"b": want, "extra": old})
+				s.put("dst/b", 1500, foreign)
+				s.mu.Lock()
+				s.loseDone, s.copyPost, s.refuse = nil, nil, nil
+				sessions, posts := len(s.order), s.posts
+				s.mu.Unlock()
+				require.Error(t, retryPass(ctx, dst, src))
+				require.Len(t, s.order, sessions)
+				require.Equal(t, posts, s.posts)
+				requireWrapped(ctx, t, dst, map[string][]byte{"b": foreign, "extra": old})
+			})
+		})
+	}
+}
+
+// Two streams with the same size and time share one request while both run.
+func TestConcurrentStreamsSameName(t *testing.T) {
+	data := func(text string) []byte { return bytes.Repeat([]byte(text), 60000) }
+	for _, tc := range []struct {
+		name        string
+		contents    [2][]byte
+		waitForDone bool // the second stream reads the session after the first one finished
+	}{
+		{"same contents", [2][]byte{data("a"), data("a")}, true},
+		{"other contents", [2][]byte{data("a"), data("b")}, true},
+		{"same contents, any order", [2][]byte{data("a"), data("a")}, false},
+		{"other contents, any order", [2][]byte{data("a"), data("b")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				f := s.plain(ctx, "", guarded)
+				ended := make(chan struct{})
+				var once sync.Once
+				if tc.waitForDone {
+					s.onGet = func(int) {
+						select {
+						case <-ended:
+						case <-time.After(300 * time.Millisecond): // a guarded stream reads its own session
+						}
+					}
+				}
+				var errs [2]error
+				var wg sync.WaitGroup
+				for i := range errs {
+					wg.Go(func() {
+						_, errs[i] = operations.Rcat(ctx, f, "file", io.NopCloser(bytes.NewReader(tc.contents[i])), time.Unix(2000, 0), nil)
+						once.Do(func() { close(ended) })
+					})
+				}
+				wg.Wait()
+				require.False(t, errs[0] != nil && errs[1] != nil, "%v", errors.Join(errs[:]...))
+				o, err := f.NewObject(ctx, "file")
+				require.NoError(t, err)
+				s.mu.Lock()
+				var active int
+				published := map[string]bool{}
+				for id, file := range s.files {
+					published[string(s.content[id])] = true
+					if file.Status == "active" {
+						active++
+					}
+				}
+				current := s.content[o.(*Object).id]
+				s.mu.Unlock()
+				require.Equal(t, 1, active)
+				intact := false
+				for i, err := range errs {
+					if err == nil {
+						require.True(t, published[string(tc.contents[i])], "stream %d reported success but was never stored", i)
+						intact = intact || bytes.Equal(current, tc.contents[i])
+					}
+				}
+				require.True(t, intact, "the file is not one of the streams that reported success")
+				_, err = operations.Rcat(ctx, f, "file", io.NopCloser(bytes.NewReader(data("c"))), time.Unix(3000, 0), nil)
+				require.NoError(t, err, "the name is free again")
+				scope, err := admissionScopeForContext(ctx)
+				require.NoError(t, err)
+				commandAdmissions.Lock()
+				kept := len(scope.entries) + len(scope.destinations)
+				commandAdmissions.Unlock()
+				require.Zero(t, kept)
+				requireWrapped(ctx, t, f, map[string][]byte{"file": data("c")})
 			})
 		})
 	}
