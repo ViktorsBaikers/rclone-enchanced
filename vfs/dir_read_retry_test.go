@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/dircache"
@@ -12,8 +13,8 @@ import (
 )
 
 // A read of directory a that races with a file event in the unrelated
-// directory other is restarted and succeeds, through readdir and lookup.
-func TestDirReadRestartsAfterUnrelatedEvent(t *testing.T) {
+// directory other succeeds without a restart, through readdir and lookup.
+func TestDirReadIgnoresUnrelatedEvent(t *testing.T) {
 	for _, op := range []string{"readdir", "stat"} {
 		t.Run(op, func(t *testing.T) {
 			c := new(b3VFSCatalog)
@@ -53,7 +54,7 @@ func TestDirReadRestartsAfterUnrelatedEvent(t *testing.T) {
 			b3VFSApply(t, s, streams, 11, b3VFSChange(11, "file.created", b3Ghost, "file", "", b3VFSLocation(b3Other, "new")))
 			release()
 			require.NoError(t, b3VFSReceive(t, result))
-			require.LessOrEqual(t, c.requested(b3A), 1+2*maxDirReadRetries)
+			require.Equal(t, 1, c.requested(b3A))
 		})
 	}
 }
@@ -87,6 +88,8 @@ func TestDirReadBoundedUnderChurn(t *testing.T) {
 			f.features.ListP, f.features.ListR = nil, nil
 			f.features.ScopedChangeNotify, f.features.ChangeNotify = nil, nil
 			v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+			var waits []time.Duration
+			v.dirReadWait = func(d time.Duration) { waits = append(waits, d) }
 			_, err := v.Stat("a")
 			require.NoError(t, err)
 			if op == "readdir" {
@@ -96,6 +99,7 @@ func TestDirReadBoundedUnderChurn(t *testing.T) {
 			}
 			require.Error(t, err)
 			require.EqualValues(t, maxDirReadRetries, f.lists.Load())
+			require.Equal(t, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}, waits)
 		})
 	}
 }

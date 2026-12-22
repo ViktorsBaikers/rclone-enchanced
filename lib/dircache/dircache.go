@@ -128,6 +128,50 @@ func (dc *DirCache) CheckDir(globalEpoch uint64, dirID string, dirEpoch uint64) 
 	return nil
 }
 
+// Listing identifies one listing of the directory ID at Path, for CheckListing
+// and PutListed.
+type Listing struct {
+	Path, ID string
+	mark     uint64
+}
+
+// StartListing snapshots the fences before the directory is resolved; the
+// caller sets ID once it is known.
+func (dc *DirCache) StartListing(path string) Listing {
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return Listing{Path: path, mark: dc.dirSeq}
+}
+
+// CheckListing rejects a listing whose path no longer leads to its directory,
+// or whose directory may have changed since StartListing. A change limited to
+// other directories moves NamespaceEpoch but does not reject the listing.
+func (dc *DirCache) CheckListing(l Listing) error {
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return dc.checkListingLocked(l)
+}
+
+func (dc *DirCache) checkListingLocked(l Listing) error {
+	if id, ok := dc.cache[l.Path]; !ok || id != l.ID || dc.dirEpochLocked(l.ID) > l.mark {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
+// PutListed publishes the alias of a directory found in l if l is current.
+func (dc *DirCache) PutListed(path, id string, l Listing) error {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	if err := dc.checkListingLocked(l); err != nil {
+		return err
+	}
+	if !dc.putLocked(path, id) {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
 // BumpDir moves the content fences of dirIDs without touching aliases.
 func (dc *DirCache) BumpDir(dirIDs ...string) {
 	if !dc.pinRoot {
@@ -166,16 +210,6 @@ func (dc *DirCache) dropDirEpochsLocked() {
 	dc.dirFloor = dc.dirSeq
 }
 
-// dropDirEpochLocked keeps the floor at or above every dropped fence, so a
-// snapshot older than id's last bump still fails.
-func (dc *DirCache) dropDirEpochLocked(id string) {
-	id = strings.ToLower(id)
-	if e, ok := dc.dirEpochs[id]; ok {
-		delete(dc.dirEpochs, id)
-		dc.dirFloor = max(dc.dirFloor, e)
-	}
-}
-
 func (dc *DirCache) bumpGlobalLocked() {
 	dc.epoch++
 	dc.dirSeq++
@@ -186,6 +220,7 @@ func (dc *DirCache) bumpGlobalLocked() {
 type NamespaceView struct {
 	dc          *DirCache
 	contentOnly *bool
+	limited     *bool
 }
 
 // BumpDir declares the change content-only: only the fences of dirIDs move.
@@ -195,6 +230,13 @@ func (v NamespaceView) BumpDir(dirIDs ...string) {
 		return
 	}
 	*v.contentOnly = true
+	v.dc.bumpDirLocked(dirIDs)
+}
+
+// LimitTo declares that only the listings of dirIDs change and that the scope
+// returned by the resolver names every alias that may be stale.
+func (v NamespaceView) LimitTo(dirIDs ...string) {
+	*v.limited = true
 	v.dc.bumpDirLocked(dirIDs)
 }
 
@@ -225,9 +267,9 @@ func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeSco
 	dc.cacheMu.Lock()
 	defer dc.cacheMu.Unlock()
 	scope := fs.ChangeScope{All: true}
-	contentOnly := false
+	contentOnly, limited := false, false
 	if resolve != nil {
-		scope = resolve(NamespaceView{dc, &contentOnly})
+		scope = resolve(NamespaceView{dc, &contentOnly, &limited})
 	}
 	if contentOnly {
 		return scope
@@ -241,7 +283,11 @@ func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeSco
 		dc.cache = map[string]string{"": id}
 		dc.invCache = map[string]string{id: ""}
 	} else if len(scope.Parents) != 0 || len(scope.Subtrees) != 0 {
-		dc.bumpGlobalLocked()
+		if limited {
+			dc.epoch++
+		} else {
+			dc.bumpGlobalLocked()
+		}
 		for _, subtree := range scope.Subtrees {
 			dc.flushDirLocked(subtree)
 		}
@@ -361,7 +407,9 @@ func (dc *DirCache) SetRootIDAlias(rootID string) {
 // FlushDir flushes the map of all data starting with the path
 // dir.
 //
-// If dir is empty string then this is equivalent to calling ResetRoot
+// If dir is empty string then this is equivalent to calling ResetRoot.
+// Otherwise, with a pinned root, only the listings of dir, of what is below it
+// and of its parent become stale.
 func (dc *DirCache) FlushDir(dir string) {
 	if dir == "" {
 		dc.ResetRoot()
@@ -369,7 +417,13 @@ func (dc *DirCache) FlushDir(dir string) {
 	}
 	dc.cacheMu.Lock()
 	if dc.pinRoot {
-		dc.bumpGlobalLocked()
+		parent, _ := SplitPath(dir)
+		if id, ok := dc.cache[parent]; ok {
+			dc.epoch++
+			dc.bumpDirLocked([]string{id})
+		} else {
+			dc.bumpGlobalLocked()
+		}
 	}
 	dc.flushDirLocked(dir)
 	dc.cacheMu.Unlock()
@@ -412,7 +466,6 @@ func (dc *DirCache) flushDirLocked(dir string) {
 	if ok {
 		delete(dc.cache, dir)
 		delete(dc.invCache, ID)
-		dc.dropDirEpochLocked(ID)
 	}
 
 	// And any sub directories
@@ -421,7 +474,6 @@ func (dc *DirCache) flushDirLocked(dir string) {
 		if strings.HasPrefix(key, dir) {
 			delete(dc.cache, key)
 			delete(dc.invCache, ID)
-			dc.dropDirEpochLocked(ID)
 		}
 	}
 }

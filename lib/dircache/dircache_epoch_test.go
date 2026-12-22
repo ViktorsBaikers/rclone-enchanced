@@ -38,8 +38,7 @@ func TestDirEpochMonotonicAcrossDrops(t *testing.T) {
 	require.ErrorIs(t, dc.CheckDir(global, "A", mark), ErrNamespaceChanged)
 	require.NoError(t, dc.CheckDir(global, "B", mark))
 	bumped := dc.DirEpochMark()
-	dc.Put("a", "A2") // alias flush drops A's counter
-	assert.NotContains(t, dc.dirEpochs, "a")
+	dc.Put("a", "A2")
 	require.ErrorIs(t, dc.CheckDir(global, "A", mark), ErrNamespaceChanged)
 	require.NoError(t, dc.CheckDir(global, "A", bumped))
 	require.ErrorIs(t, dc.CheckDir(global+1, "B", dc.DirEpochMark()), ErrNamespaceChanged)
@@ -55,16 +54,15 @@ func TestDirEpochMonotonicAcrossDrops(t *testing.T) {
 	require.NoError(t, dc.CheckDir(global, "C", dc.DirEpochMark()))
 }
 
-// Dropping one directory's counter leaves marks on other directories valid.
-func TestDropDirEpochKeepsOtherFences(t *testing.T) {
+// Dropping the alias of a directory that changed after a mark leaves the mark
+// valid for other directories.
+func TestDropAliasKeepsOtherFences(t *testing.T) {
 	dc := NewPinned("", "root", nil)
 	global := dc.NamespaceEpoch()
-	dc.Put("a", "A")
-	dc.BumpDir("A")
+	dc.Put("c", "C")
 	mark := dc.DirEpochMark()
 	dc.BumpDir("C")
-	dc.Put("a", "A2") // alias flush drops A's counter
-	require.NotContains(t, dc.dirEpochs, "a")
+	dc.Put("c", "C2")
 	require.NoError(t, dc.CheckDir(global, "B", mark))
 	require.ErrorIs(t, dc.CheckDir(global, "C", mark), ErrNamespaceChanged)
 }
@@ -92,7 +90,7 @@ func TestDirEpochNeverMissesBump(t *testing.T) {
 				dc.BumpDir(dir)
 				bumps[dir]++
 			case op < 36:
-				dc.Put([]string{"x", "y"}[rnd.Intn(2)], dir) // drops the counter of a displaced alias
+				dc.Put([]string{"x", "y"}[rnd.Intn(2)], dir)
 			case op < 37:
 				dc.Flush()
 			case op < 38:
@@ -118,6 +116,75 @@ func TestDirEpochNeverMissesBump(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A listing is rejected by a change of its directory, by the loss of its alias
+// and by every barrier without limits, and only by those.
+func TestListingFence(t *testing.T) {
+	limited := func(scope fs.ChangeScope, ids ...string) func(*DirCache) {
+		return func(dc *DirCache) {
+			dc.InvalidateNamespace(func(v NamespaceView) fs.ChangeScope {
+				v.LimitTo(ids...)
+				return scope
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		change  func(*DirCache)
+		current bool
+	}{
+		{"nothing", func(*DirCache) {}, true},
+		{"folder elsewhere", limited(fs.ChangeScope{Parents: []string{"b"}, Subtrees: []string{"b/new"}}, "B"), true},
+		{"flush elsewhere", func(dc *DirCache) { dc.FlushDir("b/sub") }, true},
+		{"flush next to it", func(dc *DirCache) { dc.FlushDir("p/other") }, true},
+		{"folder in it", limited(fs.ChangeScope{Parents: []string{"p/a"}, Subtrees: []string{"p/a/new"}}, "a"), false},
+		{"parent moved", limited(fs.ChangeScope{Parents: []string{""}, Subtrees: []string{"p"}}, "root"), false},
+		{"content", func(dc *DirCache) { dc.BumpDir("A") }, false},
+		{"flush in it", func(dc *DirCache) { dc.FlushDir("p/a/sub") }, false},
+		{"flush below an unknown folder", func(dc *DirCache) { dc.FlushDir("x/y") }, false},
+		{"flush above it", func(dc *DirCache) { dc.FlushDir("p") }, false},
+		{"replaced", func(dc *DirCache) { dc.Put("p/a", "A2") }, false},
+		{"scope without limits", func(dc *DirCache) {
+			dc.InvalidateNamespace(func(NamespaceView) fs.ChangeScope { return fs.ChangeScope{Parents: []string{"b"}} })
+		}, false},
+		{"everything, resolved again", func(dc *DirCache) {
+			dc.InvalidateNamespace(nil)
+			dc.Put("p", "P")
+			dc.Put("p/a", "A")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dc := NewPinned("", "root", nil)
+			for p, id := range map[string]string{"": "root", "p": "P", "p/a": "A", "b": "B", "b/sub": "S"} {
+				dc.Put(p, id)
+			}
+			dc.BumpDir("A", "B")
+			listing := dc.StartListing("p/a")
+			listing.ID = "A"
+			require.NoError(t, dc.CheckListing(listing))
+			tc.change(dc)
+			if tc.current {
+				require.NoError(t, dc.CheckListing(listing))
+				require.NoError(t, dc.PutListed("p/a/child", "CHILD", listing))
+				return
+			}
+			require.ErrorIs(t, dc.CheckListing(listing), ErrNamespaceChanged)
+			require.ErrorIs(t, dc.PutListed("p/a/child", "CHILD", listing), ErrNamespaceChanged)
+			_, ok := dc.Get("p/a/child")
+			require.False(t, ok)
+		})
+	}
+	// Lookups and guarded receipts still see every barrier.
+	dc := NewPinned("", "root", nil)
+	epoch, mark := dc.NamespaceEpoch(), dc.DirEpochMark()
+	limited(fs.ChangeScope{Parents: []string{"b"}}, "B")(dc)
+	require.NotEqual(t, epoch, dc.NamespaceEpoch())
+	require.NotEqual(t, mark, dc.DirEpochMark())
+	epoch, mark = dc.NamespaceEpoch(), dc.DirEpochMark()
+	dc.FlushDir("b")
+	require.NotEqual(t, epoch, dc.NamespaceEpoch())
+	require.NotEqual(t, mark, dc.DirEpochMark())
 }
 
 type fixedDirs map[string]string

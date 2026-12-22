@@ -542,7 +542,7 @@ func (d *Dir) _readDir() (err error) {
 	dirPath := d.path
 	scoped := d.vfs.namespace != nil
 	if scoped {
-		if pending := d.listing; pending != nil && pending.epoch == epoch && pending.path == dirPath {
+		if pending := d.listing; pending != nil && d.vfs.namespace._joinable(pending, dirPath) {
 			d.mu.Unlock()
 			select {
 			case <-pending.done:
@@ -1045,9 +1045,9 @@ func (d *Dir) cachedNode(relativePath string) Node {
 // Stat need not to handle the names "." and "..".
 func (d *Dir) Stat(name string) (node Node, err error) {
 	// fs.Debugf(path, "Dir.Stat")
-	for attempt := range maxDirReadRetries {
+	for attempt := 1; ; attempt++ {
 		node, err = d.stat(name)
-		if !retryDirRead(err) || attempt+1 == maxDirReadRetries {
+		if !d.vfs.retryDirRead(attempt, err) {
 			break
 		}
 	}

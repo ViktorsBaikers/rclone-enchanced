@@ -622,6 +622,8 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 		}
 		if !global {
 			view.BumpDir(dirs...)
+		} else {
+			view.LimitTo(dirs...)
 		}
 		return scope
 	})

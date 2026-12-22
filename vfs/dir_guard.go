@@ -10,14 +10,61 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/lib/dircache"
+	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
 // dirNamespace tracks freshness without retaining directories or taking their locks.
 // A Dir may take mu while holding Dir.mu, never the reverse.
 type dirNamespace struct {
-	mu     sync.Mutex
-	epoch  uint64
-	listed map[string]uint64 // path -> inode of the published listing
+	mu      sync.Mutex
+	epoch   uint64
+	listed  map[string]uint64    // path -> inode of the published listing
+	all     uint64               // epoch of the last change that covers every directory
+	changed map[string]dirChange // path -> last changes, bounded
+}
+
+// dirChange holds the epochs of the last change of one directory's entries and
+// of the last change of the directory with everything below it.
+type dirChange struct {
+	entries, subtree uint64
+}
+
+// dirChangeLimit bounds dirNamespace.changed; overflow counts as a change of
+// every directory.
+const dirChangeLimit = 4096
+
+// _record notes a change at the current epoch. Call with n.mu held.
+func (n *dirNamespace) _record(dir string, subtree bool) {
+	change, ok := n.changed[dir]
+	if !ok && len(n.changed) >= dirChangeLimit {
+		clear(n.changed)
+		n.all = n.epoch
+	}
+	if n.changed == nil {
+		n.changed = make(map[string]dirChange)
+	}
+	if subtree {
+		change.subtree = n.epoch
+	} else {
+		change.entries = n.epoch
+	}
+	n.changed[dir] = change
+}
+
+// _crossed reports whether a change after epoch covers dir: its own entries,
+// or a folder at or above it. Call with n.mu held.
+func (n *dirNamespace) _crossed(dir string, epoch uint64) bool {
+	if n.all > epoch || n.changed[dir].entries > epoch {
+		return true
+	}
+	for ; ; dir = vfscommon.FindParent(dir) {
+		if n.changed[dir].subtree > epoch {
+			return true
+		}
+		if dir == "" {
+			return false
+		}
+	}
 }
 
 func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
@@ -28,13 +75,16 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 	defer n.mu.Unlock()
 	n.epoch++
 	if scope.All {
+		n.all = n.epoch
 		clear(n.listed)
 		return nil
 	}
 	for _, parent := range scope.Parents {
+		n._record(parent, false)
 		delete(n.listed, parent)
 	}
 	for _, subtree := range scope.Subtrees {
+		n._record(subtree, true)
 		if subtree == "" {
 			clear(n.listed)
 			break
@@ -60,21 +110,49 @@ var errDirReadInvalidated = errors.New("directory changed during read")
 
 const maxDirReadRetries = 3
 
-// retryDirRead reports whether a pure directory read crossed a namespace
+// dirReadRetryBase is the delay before the first repeated read; it doubles.
+const dirReadRetryBase = 100 * time.Millisecond
+
+// dirReadInvalidated reports whether a pure directory read crossed a namespace
 // event and may be repeated against a fresh epoch.
-func retryDirRead(err error) bool {
+func dirReadInvalidated(err error) bool {
 	return errors.Is(err, errDirReadInvalidated) || errors.Is(err, dircache.ErrNamespaceChanged)
 }
 
-// _readDirRetry reads the directory, repeating a read crossed by a namespace
-// event at most maxDirReadRetries times in all. Call with d.mu held.
-func (d *Dir) _readDirRetry() (err error) {
-	for range maxDirReadRetries {
-		if err = d._readDir(); !retryDirRead(err) {
-			break
+// retryDirRead reports whether a read that failed with err is to be repeated,
+// after waiting for it. attempt counts from 1. Call without Dir.mu held.
+func (vfs *VFS) retryDirRead(attempt int, err error) bool {
+	if !dirReadInvalidated(err) || attempt >= maxDirReadRetries {
+		return false
+	}
+	delay := dirReadRetryBase << (attempt - 1)
+	if vfs.dirReadWait != nil {
+		vfs.dirReadWait(delay)
+	} else {
+		select {
+		case <-vfs.ctx.Done():
+		case <-time.After(delay):
 		}
 	}
-	return err
+	return true
+}
+
+// _readDirRetry reads the directory, repeating a read crossed by a namespace
+// event at most maxDirReadRetries times in all. Call with d.mu held; it is
+// released during a delay, never after a successful read.
+func (d *Dir) _readDirRetry() error {
+	for attempt := 1; ; attempt++ {
+		err := d._readDir()
+		if err == nil {
+			return nil
+		}
+		d.mu.Unlock()
+		again := d.vfs.retryDirRead(attempt, err)
+		d.mu.Lock()
+		if !again {
+			return err
+		}
+	}
 }
 
 // _forgetListing removes this Dir's publication, without affecting a newer inode at the same path.
@@ -100,11 +178,19 @@ func (d *Dir) _readState(when time.Time) (age time.Duration, stale bool, epoch u
 	return
 }
 
+// _joinable reports whether an unfinished read of dir is not crossed by any
+// change so far. Call with Dir.mu held.
+func (n *dirNamespace) _joinable(r *dirRead, dir string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return r.path == dir && !n._crossed(dir, r.epoch)
+}
+
 // _beginReadPublication keeps a partially merged listing stale if an event wins the race.
 func (d *Dir) _beginReadPublication(epoch uint64) error {
 	if n := d.vfs.namespace; n != nil {
 		n.mu.Lock()
-		if epoch != n.epoch {
+		if n._crossed(d.path, epoch) {
 			n.mu.Unlock()
 			return errDirReadInvalidated
 		}
@@ -117,11 +203,11 @@ func (d *Dir) _beginReadPublication(epoch uint64) error {
 	return nil
 }
 
-// _publishRead commits freshness only if the origin read still belongs to this epoch.
+// _publishRead commits freshness only if no change since epoch covers this directory.
 func (d *Dir) _publishRead(when time.Time, epoch uint64) error {
 	if n := d.vfs.namespace; n != nil {
 		n.mu.Lock()
-		if epoch != n.epoch {
+		if n._crossed(d.path, epoch) {
 			n.mu.Unlock()
 			return errDirReadInvalidated
 		}

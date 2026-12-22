@@ -193,6 +193,8 @@ type VFS struct {
 	pollChan         chan time.Duration
 	namespace        *dirNamespace // only for backends with scoped notifications
 	inUse            atomic.Int32  // count of number of opens
+
+	dirReadWait func(time.Duration) // nil sleeps for real
 }
 
 // Keep track of active VFS keyed on fs.ConfigString(f)
