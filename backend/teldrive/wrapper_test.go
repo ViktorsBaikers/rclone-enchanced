@@ -56,6 +56,9 @@ type wrapServer struct {
 	copyPost func(post int) int           // status sent instead of the answer to this copy request, 0 for none; 4xx: not applied
 	posts    int                          // copy requests
 	refuse   func(name string) int        // status that refuses a new upload, 0 for none
+	loseNew  func(name string) bool       // session created, but the client gets only 503
+	dropDone func(session int) bool       // completion not applied, and the client gets only 504
+	dones    int                          // completions
 	onGet    func(session int)            // runs before a session is read, without the lock
 }
 
@@ -150,6 +153,10 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			apiErrorReply(w, http.StatusConflict, "conflict")
 			return
 		}
+		if s.files[result].Status != "active" {
+			apiErrorReply(w, http.StatusNotFound, "not_found")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(s.files[result])
 	default:
@@ -201,6 +208,16 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 				return
 			}
 		}
+		for _, id := range s.order {
+			if session := s.sessions[id]; session.key == r.Header.Get("Idempotency-Key") {
+				if s.loseNew != nil && s.loseNew(body.Name) {
+					apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+					return
+				}
+				_ = json.NewEncoder(w).Encode(session.UploadSession)
+				return
+			}
+		}
 		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
 			ID: uuid.NewString(), ParentId: body.ParentId, Name: body.Name, ExpectedSize: body.Size, MimeType: body.MimeType,
 			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",
@@ -208,6 +225,10 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		}}
 		s.sessions[session.ID] = session
 		s.order = append(s.order, session.ID)
+		if s.loseNew != nil && s.loseNew(body.Name) {
+			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
 		_ = json.NewEncoder(w).Encode(session.UploadSession)
 		return
 	}
@@ -259,6 +280,11 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 	case r.Method == http.MethodPost:
 		var body api.UploadCompleteRequest
 		assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
+		s.dones++
+		if s.dropDone != nil && s.dropDone(number) {
+			apiErrorReply(w, http.StatusGatewayTimeout, "timeout")
+			return
+		}
 		var data []byte
 		for part := 1; part <= len(session.parts); part++ {
 			data = append(data, session.parts[part]...)

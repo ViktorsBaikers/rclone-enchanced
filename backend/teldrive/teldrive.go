@@ -1907,7 +1907,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer func() { release() }()
 	selected := admission.snapshot()
 	fresh := selected.copyRequest == nil
 	if fresh {
@@ -1961,13 +1961,18 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			}
 		}
 	}
-	if err == nil && selected.finished && (info.Name != selected.copyRequest.Name ||
-		parentIDOrRoot(info.ParentId) != parentIDOrRoot(selected.copyRequest.ParentId)) {
-		err = errCommittedConflict // the copy was moved since, so its receipt says nothing about this name
+	moved := err == nil && (info.Name != selected.copyRequest.Name ||
+		parentIDOrRoot(info.ParentId) != parentIDOrRoot(selected.copyRequest.ParentId))
+	if selected.finished && (moved || refusedOutright(err, attempts)) {
+		// The file of the finished copy has left this name, so copy again.
+		admission.setCopied(false)
+		release()
+		release = func() {}
+		return f.Copy(ctx, src, remote)
 	}
 	if err != nil {
-		if selected.finished || fresh && refusedOutright(err, attempts) {
-			admission.setCopied(false) // the next attempt is a new copy
+		if fresh && refusedOutright(err, attempts) {
+			admission.finish()
 		}
 		return nil, err
 	}

@@ -582,6 +582,9 @@ func TestB2DurableAdmissionTransition(t *testing.T) {
 	require.Nil(t, a.snapshot().request)
 	store.err = nil
 	require.NoError(t, a.FreezeRequest(ctx, request))
+	admitted, err := x.o.fs.reconcileAdmissionEntry(ctx, a)
+	require.True(t, admitted, "a journal does not say what an earlier process sent")
+	require.ErrorIs(t, err, errAdmissionUnresolved)
 	require.NotEmpty(t, store.state.RequestKey)
 	require.NotEmpty(t, store.state.Request)
 	store.err = errors.New("metadata rename failed")
@@ -1939,10 +1942,26 @@ func b2DiscoveryCase(t *testing.T, mode string) {
 	if strings.Contains(mode, "fresh_fs") {
 		destination = x.fresh(ctx, "")
 	}
+	if mode == "frozen_create_unknown" {
+		// A lost create changed no file, so the same request is repeated. A
+		// destination that matches the source would be taken as already moved.
+		x.mu.Lock()
+		old := x.files[target]
+		old.ModTime = modTime.Add(-time.Hour)
+		x.files[target] = old
+		x.loseCreate = false
+		x.mu.Unlock()
+	}
 	retryCtx := filter.CopyConfig(fs.CopyConfig(context.Background(), ctx), ctx)
 	err = run(retryCtx, destination)
 	require.Error(t, err)
-	require.True(t, fs.IsUploadAdmissionError(err))
+	if mode == "frozen_create_unknown" {
+		require.Len(t, x.keys, 1)
+		require.Greater(t, x.creates, beforeCreates)
+		beforeCreates = x.creates
+	} else {
+		require.True(t, fs.IsUploadAdmissionError(err))
+	}
 	require.Equal(t, original.key, selected.snapshot().key)
 	require.Equal(t, original.uploadID, selected.snapshot().uploadID)
 	require.Equal(t, beforeCreates, x.creates)

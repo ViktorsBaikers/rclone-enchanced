@@ -19,6 +19,7 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fs/rc/jobs"
@@ -319,71 +320,190 @@ func TestRetryPassServerCopy(t *testing.T) {
 	}
 }
 
-// The receipt of a finished copy says nothing about the name once the copy has
-// been moved.
-func TestServerCopyMovedSince(t *testing.T) {
-	data := bytes.Repeat([]byte("a"), 2000)
-	ctx, s := wrapContext(t), newWrapServer(t)
-	s.put("src/a", 2000, data)
-	f := s.plain(ctx, "", false)
-	require.NoError(t, operations.CopyFile(ctx, f, f, "dst/a", "src/a"))
-	s.mu.Lock()
-	s.at("dst/a").Name = "moved"
-	s.mu.Unlock()
-	src, err := f.NewObject(ctx, "src/a")
-	require.NoError(t, err)
-	_, err = f.Copy(ctx, src, "dst/a")
-	require.ErrorIs(t, err, errCommittedConflict)
-	require.NoError(t, operations.CopyFile(ctx, f, f, "dst/a", "src/a"))
-	requireWrapped(ctx, t, f, map[string][]byte{"src/a": data, "dst/moved": data, "dst/a": data})
+// The receipt of a finished copy says nothing about the name once the copy was
+// moved or deleted, or once the source is another file.
+func TestServerCopyRepeated(t *testing.T) {
+	data, other := bytes.Repeat([]byte("a"), 2000), bytes.Repeat([]byte("b"), 2000)
+	for _, tc := range []struct {
+		name   string
+		change func(s *wrapServer, dst *api.FileInfo)
+		status int // of the next copy request
+		want   map[string][]byte
+	}{
+		{"moved", func(_ *wrapServer, dst *api.FileInfo) { dst.Name = "moved" }, 0,
+			map[string][]byte{"src/a": data, "dst/moved": data, "dst/a": data}},
+		{"deleted", func(_ *wrapServer, dst *api.FileInfo) { dst.Status = "trashed" }, 0,
+			map[string][]byte{"src/a": data, "dst/a": data}},
+		{"new source with the same metadata", func(s *wrapServer, dst *api.FileInfo) {
+			dst.Status = "trashed"
+			s.store(s.at("src/a").ParentId, "a", time.Unix(2000, 0), other)
+		}, 0, map[string][]byte{"src/a": other, "dst/a": other}},
+		{"no answer", func(_ *wrapServer, dst *api.FileInfo) { dst.Name = "moved" }, http.StatusServiceUnavailable,
+			map[string][]byte{"src/a": data, "dst/moved": data}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, s := wrapContext(t), newWrapServer(t)
+			s.put("src/a", 2000, data)
+			f := s.plain(ctx, "", false)
+			require.NoError(t, operations.CopyFile(ctx, f, f, "dst/a", "src/a"))
+			s.mu.Lock()
+			tc.change(s, s.at("dst/a"))
+			s.copyPost = func(int) int { return tc.status }
+			s.mu.Unlock()
+			src, err := s.plain(ctx, "", false).NewObject(ctx, "src/a")
+			require.NoError(t, err)
+			_, err = f.Copy(ctx, src, "dst/a")
+			if tc.status == 0 {
+				require.NoError(t, err)
+				require.Len(t, s.copies, 2)
+			} else {
+				require.Error(t, err)
+				require.Len(t, s.copies, 1, "a new key only after an answer")
+			}
+			requireWrapped(ctx, t, s.plain(ctx, "", false), tc.want)
+		})
+	}
+}
+
+// A lost create changes no file, so the next pass repeats it with the same key.
+func TestRetryPassLostCreate(t *testing.T) {
+	old, a, b, c := bytes.Repeat([]byte("old"), 100), bytes.Repeat([]byte("a"), 2000), bytes.Repeat([]byte("b"), 3000), bytes.Repeat([]byte("c"), 4000)
+	for _, tc := range []struct {
+		name    string
+		lose    func(s *wrapServer, down *bool)
+		changed bool
+	}{
+		{"server down", func(s *wrapServer, down *bool) {
+			s.refuse = func(name string) int {
+				if *down && name == "b" {
+					return http.StatusServiceUnavailable
+				}
+				return 0
+			}
+		}, false},
+		{"answer lost", func(s *wrapServer, down *bool) {
+			s.loseNew = func(name string) bool { return *down && name == "b" }
+		}, false},
+		{"answer lost and the source changes", func(s *wrapServer, down *bool) {
+			s.loseNew = func(name string) bool { return *down && name == "b" }
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				_, write, src := retrySource(ctx, t)
+				write("a", 2000, a)
+				write("b", 2000, b)
+				write("c", 2000, c)
+				s.put("dst/b", 1000, old)
+				s.put("dst/extra", 1000, old)
+				down := true
+				tc.lose(s, &down)
+				dst := s.plain(ctx, "dst", guarded)
+				require.Error(t, retryPass(ctx, dst, src))
+				requireWrapped(ctx, t, dst, map[string][]byte{"a": a, "b": old, "c": c, "extra": old})
+				s.mu.Lock()
+				down = false
+				s.mu.Unlock()
+				want, sessions := b, 3
+				if tc.changed {
+					write("b", 3000, a)
+					want, sessions = a, 4
+				}
+				require.NoError(t, retryPass(ctx, dst, src))
+				require.Len(t, s.order, sessions, "the same key gives the same session")
+				requireWrapped(ctx, t, dst, map[string][]byte{"a": a, "b": want, "c": c})
+			})
+		})
+	}
 }
 
 // After a lost answer no pass may write to the name again: another client can
 // have changed the file since.
 func TestRetryPassUnknownOutcome(t *testing.T) {
 	old, b, foreign := bytes.Repeat([]byte("old"), 100), bytes.Repeat([]byte("b"), 3000), bytes.Repeat([]byte("foreign"), 100)
-	for _, name := range []string{"create", "completion", "server copy"} {
+	for _, name := range []string{"completion", "completion of an open session", "expired session", "server copy"} {
 		t.Run(name, func(t *testing.T) {
 			eachGuard(t, func(t *testing.T, guarded bool) {
 				ctx, s := wrapContext(t), newWrapServer(t)
 				var src fs.Fs
-				want := b
-				if name != "server copy" {
+				first := old
+				if name == "server copy" {
+					first = b
+					s.put("src/b", 2000, b)
+					src = s.plain(ctx, "src", guarded)
+					s.copyPost = func(int) int { return http.StatusServiceUnavailable }
+				} else {
 					var write func(string, int64, []byte)
 					_, write, src = retrySource(ctx, t)
 					write("b", 2000, b)
 					s.put("dst/b", 1000, old)
-					if name == "create" {
-						want = old
-						creates := 0
-						s.refuse = func(string) int {
-							creates++
-							return map[int]int{1: http.StatusServiceUnavailable, 2: http.StatusForbidden}[creates]
-						}
-					} else {
-						s.loseDone = func(int) bool { return true }
-					}
-				} else {
-					s.put("src/b", 2000, b)
-					src = s.plain(ctx, "src", guarded)
-					s.copyPost = func(int) int { return http.StatusServiceUnavailable }
+				}
+				switch name {
+				case "completion":
+					first = b
+					s.loseDone = func(int) bool { return true }
+				case "completion of an open session":
+					s.dropDone = func(int) bool { return true }
+				case "expired session":
+					s.failPart = func(int, int) bool { return true }
 				}
 				s.put("dst/extra", 1000, old)
 				dst := s.plain(ctx, "dst", guarded)
-				require.True(t, fs.IsUploadAdmissionError(retryPass(ctx, dst, src)))
-				requireWrapped(ctx, t, dst, map[string][]byte{"b": want, "extra": old})
+				err := retryPass(ctx, dst, src)
+				require.Error(t, err)
+				require.Equal(t, name != "expired session", fs.IsUploadAdmissionError(err))
+				requireWrapped(ctx, t, dst, map[string][]byte{"b": first, "extra": old})
 				s.put("dst/b", 1500, foreign)
 				s.mu.Lock()
-				s.loseDone, s.copyPost, s.refuse = nil, nil, nil
-				sessions, posts := len(s.order), s.posts
+				s.loseDone, s.copyPost, s.dropDone, s.failPart = nil, nil, nil, nil
+				for _, session := range s.sessions {
+					if name == "expired session" {
+						session.ExpiresAt = time.Now().Add(-time.Second)
+					}
+				}
+				sessions, posts, dones := len(s.order), s.posts, s.dones
 				s.mu.Unlock()
-				require.Error(t, retryPass(ctx, dst, src))
+				for range 2 {
+					require.True(t, fs.IsUploadAdmissionError(retryPass(ctx, dst, src)))
+				}
 				require.Len(t, s.order, sessions)
 				require.Equal(t, posts, s.posts)
+				require.Equal(t, dones, s.dones)
 				requireWrapped(ctx, t, dst, map[string][]byte{"b": foreign, "extra": old})
 			})
 		})
 	}
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A stream that fails must not delete the session that another stream uses.
+func TestAbortKeepsSharedSession(t *testing.T) {
+	ctx, s := wrapContext(t), newWrapServer(t)
+	f := s.plain(ctx, "", false)
+	src := object.NewStaticObjectInfo("file", time.Unix(2000, 0), -1, true, nil, nil)
+	data := bytes.Repeat([]byte("a"), 3000)
+	reading, failed := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(failed)
+		_, err := f.PutStream(ctx, readerFunc(func([]byte) (int, error) {
+			<-reading
+			return 0, errors.New("broken source")
+		}), src)
+		assert.ErrorContains(t, err, "broken source")
+	}()
+	var once sync.Once
+	body := bytes.NewReader(data)
+	_, err := f.PutStream(ctx, readerFunc(func(p []byte) (int, error) {
+		once.Do(func() { close(reading); <-failed })
+		return body.Read(p)
+	}), src)
+	require.NoError(t, err)
+	require.Len(t, s.order, 1, "both streams used one session")
+	requireWrapped(ctx, t, f, map[string][]byte{"file": data})
 }
 
 // Two streams with the same size and time share one request while both run.

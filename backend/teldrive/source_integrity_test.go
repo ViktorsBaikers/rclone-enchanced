@@ -408,7 +408,11 @@ func TestB2CopyAdmissionPacer(t *testing.T) {
 					_, _ = io.WriteString(w, `{"error":{"code":"upload_parent_unavailable"}}`)
 					return
 				}
-				if posts == 1 && mode != "fingerprint_mismatch" && mode != "ordinary_retry_controls" {
+				if mode == "fingerprint_mismatch" {
+					_, _ = io.WriteString(w, `{"id":`)
+					return
+				}
+				if posts == 1 && mode != "ordinary_retry_controls" {
 					terminal = mode == "terminal_reply_lost"
 					_, _ = io.WriteString(w, `{"id":`)
 					return
@@ -430,7 +434,7 @@ func TestB2CopyAdmissionPacer(t *testing.T) {
 			assert.Equal(t, sourceSHA, readSHA(source))
 			assert.Equal(t, oldSHA, readSHA(old))
 			copied, err := o.fs.Copy(ctx, source, "file.txt")
-			if mode == "terminal_reply_lost" || mode == "current_result_access" {
+			if mode == "terminal_reply_lost" || mode == "current_result_access" || mode == "fingerprint_mismatch" {
 				require.Error(t, err)
 				assert.Equal(t, mode == "terminal_reply_lost", fserrors.IsFatalError(err))
 			} else {

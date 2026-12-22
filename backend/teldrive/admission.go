@@ -79,7 +79,7 @@ type uploadAdmission struct {
 	guarded            *guardedIntent
 	wrapped            bool   // the upload of a wrapping remote: never resumed, never guarded
 	finished           bool   // the outcome is known, so the next attempt is a new request
-	createSent         bool   // a session may exist although uploadID is empty
+	createSent         bool   // so a refusal may not be the answer to the only request
 	completes          int    // completions sent without a known outcome
 	users              int    // attempts that prepared this upload
 	copied             bool   // a finished copy: the same copy again replays its receipt
@@ -96,7 +96,6 @@ type admissionSnapshot struct {
 	source       admissionSourceFingerprint
 	finished     bool
 	createSent   bool
-	completes    int
 }
 
 type admissionScopeKey struct {
@@ -450,7 +449,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 		return nil, errAdmissionUnresolved
 	}
 	if retained := scope.entries[identity]; retained != nil && (!retained.isFinished() ||
-		kind == "copy" && retained.isCopied() && retained.logicalFingerprint == logicalFingerprint) {
+		kind == "copy" && retained.isCopied() && retained.fingerprint == fingerprint) {
 		retained.mu.Lock()
 		defer retained.mu.Unlock()
 		if kind == "copy" && retained.kind == "upload" && retained.request != nil &&
@@ -564,6 +563,13 @@ func (a *uploadAdmission) addCompletes(n int) {
 	a.completes += n
 }
 
+// completing reports a completion that was sent and has no known outcome.
+func (a *uploadAdmission) completing() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.completes != 0
+}
+
 // refusedOutright reports that the server answered the only request sent with
 // a refusal, so nothing changed. A 409 can also mean that an earlier request
 // still runs or that the parent folder is gone, and an answer without an error
@@ -639,7 +645,7 @@ func (a *uploadAdmission) snapshot() admissionSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	snapshot := admissionSnapshot{version: a.version, key: a.key, request: cloneAdmissionRequest(a.request), copySourceID: a.copySourceID, uploadID: a.uploadID, source: a.sourceFingerprint, finished: a.finished,
-		createSent: a.createSent, completes: a.completes}
+		createSent: a.createSent}
 	if a.copyRequest != nil {
 		copy := *a.copyRequest
 		snapshot.copyRequest = &copy
@@ -1022,8 +1028,8 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 }
 
 // reconcileAdmissionEntry returns false, nil if the destination is certainly
-// unchanged by entry: nothing was sent, or its session is still open and no
-// completion has an unknown outcome. The next attempt then continues entry.
+// unchanged by entry: no copy was sent, no completion has an unknown outcome,
+// and the session, if known, is still open. The next attempt then continues entry.
 func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission) (bool, error) {
 	snapshot := entry.snapshot()
 	if snapshot.finished {
@@ -1036,8 +1042,8 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 		return false, nil
 	}
 	if snapshot.uploadID == "" {
-		if snapshot.request != nil && entry.store == nil && !snapshot.createSent {
-			return false, nil
+		if snapshot.request != nil && entry.store == nil {
+			return false, nil // at most an empty session exists, and the same key finds it
 		}
 		return true, errAdmissionUnresolved
 	}
@@ -1059,7 +1065,7 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 		return true, errAdmissionConflict
 	}
 	// A journal does not say whether an earlier process sent a completion.
-	if entry.store == nil && entry.snapshot().completes == 0 && session.State == "open" && session.ExpiresAt.After(time.Now()) {
+	if entry.store == nil && !entry.completing() && session.State == "open" && session.ExpiresAt.After(time.Now()) {
 		return false, nil
 	}
 	// A read-only discovery has not read current source bytes through EOF or
