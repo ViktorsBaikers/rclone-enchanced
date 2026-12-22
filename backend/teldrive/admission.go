@@ -87,6 +87,7 @@ type uploadAdmission struct {
 	users              int  // attempts that prepared this upload
 	copied             bool // a finished copy: the same copy again replays its receipt
 	stream             bool // has no intent, so its entry is dropped when it finishes: a mount must not keep one per file
+	mount              bool // a stream of a mount without a cache
 	scope              *admissionScope
 }
 
@@ -473,7 +474,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	scope.live[selected] = struct{}{}
 	selected.scope = scope
 	_, intent := fs.UploadAdmissionIntentFromContext(ctx)
-	selected.stream = !intent
+	selected.stream, selected.mount = !intent, fs.IsMountStream(ctx)
 	return selected, nil
 }
 
@@ -859,7 +860,7 @@ func (f *Fs) reconcileAdmissions(ctx context.Context, source fs.Info, sourceRemo
 
 // heldError names the file that a refusal is about and tells the user what to do.
 type heldError struct {
-	path    string // from the top of the remote
+	path    string // from the top of the remote, empty for a mount
 	err     error
 	refused bool   // the server certainly did not store the file
 	advice  string // what to do after the check
@@ -867,11 +868,14 @@ type heldError struct {
 
 func (e *heldError) Error() string {
 	if e.refused {
-		return e.path + ": the upload was refused because the destination changed: check the file at the destination" + e.advice
+		return e.path + ": the upload was refused because the destination changed: check the file or its folder at the destination" + e.advice
 	}
 	cause := ""
 	if !errors.Is(e.err, errAdmissionUnresolved) && !errors.Is(e.err, errAdmissionConflict) {
 		cause = " (" + logCause(e.err) + ")" // the error itself can contain ids
+	}
+	if e.path == "" {
+		return "the outcome of an earlier transfer is unknown" + cause
 	}
 	return e.path + ": the outcome of an earlier transfer is unknown" + cause + ": check the file at the destination" + e.advice
 }
@@ -891,15 +895,19 @@ func (a *uploadAdmission) held(ctx context.Context, err error) error {
 	return a.heldLocked(ctx, err)
 }
 
+// heldLocked needs a.mu. The log of a mount names no files, and its user runs
+// no command again.
 func (a *uploadAdmission) heldLocked(ctx context.Context, err error) error {
+	if a.mount {
+		return &heldError{err: err}
+	}
 	return &heldError{a.effectiveTarget, err, a.refused, fs.NextCommandAdvice(ctx)}
 }
 
 // destinationChanged names the file in err if err says that its destination
-// changed. known reports that no request can have stored the file. The log of a
-// mount names no files, and its user runs no command again.
+// changed. known reports that no request can have stored the file.
 func (a *uploadAdmission) destinationChanged(ctx context.Context, err error, known bool) error {
-	if !errors.Is(err, errUploadDestinationChanged) || a.store != nil || fs.IsMountStream(ctx) {
+	if !errors.Is(err, errUploadDestinationChanged) || a.store != nil || a.mount {
 		return err
 	}
 	a.mu.Lock()

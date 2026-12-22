@@ -358,11 +358,11 @@ func (s *syncCopyMove) countHeld(src fs.Object, err error) error {
 	if errors.Is(err, context.Canceled) {
 		return fs.CountError(s.ctx, err) // the check was stopped, so nothing is known about src
 	}
-	outcome := "The outcome of the transfer is unknown"
+	outcome, check := "The outcome of the transfer is unknown", "it"
 	if errors.Is(err, fs.ErrGuardedRefused) {
-		outcome = "The transfer was refused because the destination changed"
+		outcome, check = "The transfer was refused because the destination changed", "the file or its folder"
 	}
-	fs.ErrorfCtx(s.ctx, src, "%s, so this command does not change the file again: check it at the destination%s", outcome, fs.NextCommandAdvice(s.ctx))
+	fs.ErrorfCtx(s.ctx, src, "%s, so this command does not change the file again: check %s at the destination%s", outcome, check, fs.NextCommandAdvice(s.ctx))
 	return fs.CountError(s.ctx, err)
 }
 

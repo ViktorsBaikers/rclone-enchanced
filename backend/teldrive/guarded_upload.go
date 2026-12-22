@@ -626,7 +626,7 @@ func (o *Object) captureGuardedDestination(ctx context.Context, request api.Uplo
 func (f *Fs) verifyGuardedAncestor(ctx context.Context, remote string) error {
 	mountRoot, err := f.guardedMountRoot(ctx)
 	if errors.Is(err, fs.ErrorDirNotFound) {
-		return nil // the root is missing too, so no folder of it was seen
+		return nil // the path of a missing root is resolved again when it is created
 	}
 	if err != nil {
 		return err

@@ -1019,6 +1019,9 @@ func CopyConfig(dstCtx, srcCtx context.Context) context.Context {
 	if scope, ok := srcCtx.Value(uploadAdmissionTransientKey{}).(uploadAdmissionTransientScope); ok {
 		dstCtx = context.WithValue(dstCtx, uploadAdmissionTransientKey{}, scope)
 	}
+	if IsMountStream(srcCtx) {
+		dstCtx = WithMountStream(dstCtx)
+	}
 	c := srcCtx.Value(configContextKey)
 	if c == nil {
 		return dstCtx

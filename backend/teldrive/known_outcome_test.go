@@ -868,6 +868,9 @@ func TestRefusalNamesChangedDestination(t *testing.T) {
 				require.Equal(t, 1, map[bool]int{false: s.dones, true: s.dones - 1}[lost], "completions that were refused")
 				for _, message := range logged() {
 					require.NotContains(t, message, other)
+					if strings.Contains(message, "refused") {
+						require.Contains(t, message, "check the file or its folder at the destination")
+					}
 					if strings.Contains(message, "destination") {
 						requireAdvice(t, message, move)
 					}

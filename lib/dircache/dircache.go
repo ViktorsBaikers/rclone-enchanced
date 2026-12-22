@@ -568,6 +568,9 @@ func (dc *DirCache) _findRoot(ctx context.Context, create bool, epoch uint64) er
 	if dc.foundRoot {
 		return dc.CheckNamespace(epoch)
 	}
+	if create {
+		dc.forgetAboveRoot()
+	}
 	rootID, err := dc._findDir(ctx, dc.root, create, epoch)
 	if err != nil {
 		return err
@@ -598,6 +601,19 @@ func (dc *DirCache) _findRoot(ctx context.Context, create bool, epoch uint64) er
 	dc.cache = map[string]string{"": rootID}
 	dc.invCache = map[string]string{rootID: ""}
 	return nil
+}
+
+// forgetAboveRoot drops the folders that an earlier lookup cached above a root
+// that is not found. They can have moved since, so nothing is created in them
+// before they are resolved again. Call with mu held.
+func (dc *DirCache) forgetAboveRoot() {
+	if !dc.pinRoot {
+		return
+	}
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	dc.cache = map[string]string{"": dc.trueRootID}
+	dc.invCache = map[string]string{dc.trueRootID: ""}
 }
 
 // FoundRoot returns whether the root directory has been found yet
@@ -634,6 +650,9 @@ func (dc *DirCache) RootParentID(ctx context.Context, create bool) (ID string, e
 		}
 		// Find the rootParentID without creating the root
 		rootParent, _ := SplitPath(dc.root)
+		if create {
+			dc.forgetAboveRoot()
+		}
 		rootParentID, err := dc._findDir(ctx, rootParent, create, epoch)
 		if err != nil {
 			return "", err

@@ -51,6 +51,7 @@ func TestRCRequestContext(t *testing.T) {
 	// and when there is
 	rcCtx, _ = AddConfig(rcCtx)
 	assert.True(t, IsRCRequest(CopyConfig(context.Background(), rcCtx)))
+	assert.True(t, IsMountStream(CopyConfig(context.Background(), WithMountStream(ctx))))
 	// An unmarked context stays unmarked
 	assert.False(t, IsRCRequest(CopyConfig(context.Background(), ctx)))
 }

@@ -689,6 +689,124 @@ func TestUploadIntoMissingFolder(t *testing.T) {
 	}
 }
 
+// The folders above a missing root were seen when the remote was opened. They
+// can change before the first file creates the root, so the path is resolved
+// again: the file must be under the requested path, not in the moved folder.
+func TestMissingRootIsResolvedAgain(t *testing.T) {
+	for _, root := range []string{"top/up/dst", "top/up/new/dst"} {
+		for _, change := range []string{"unchanged", "moved", "deleted", "replaced"} {
+			for _, op := range []string{"copy", "move", "copy one file", "move one file", "mkdir", "move folder"} {
+				if (change == "deleted" || change == "replaced") && op != "mkdir" && op != "move folder" {
+					continue // refused before this: the lookup of the destination fails
+				}
+				t.Run(root+" "+change+" "+op, func(t *testing.T) {
+					eachGuard(t, func(t *testing.T, guarded bool) {
+						ctx, s := wrapContext(t), newWrapServer(t)
+						dir, _, src := retrySource(ctx, t)
+						heldWrite(t, dir, "a", 2000, "own")
+						s.put("top/up", 0, nil)
+						if op == "move folder" {
+							s.put("from/a", 2000, []byte("own"))
+						}
+						dst := s.plain(ctx, root, guarded)
+						s.mu.Lock()
+						up := s.at("top/up")
+						switch change {
+						case "moved":
+							up.ParentId = ""
+						case "deleted", "replaced":
+							s.trash(up.Id)
+						}
+						if change == "replaced" {
+							s.add("top/up/")
+						}
+						s.mu.Unlock()
+						want := map[string]string{root + "/a": "own"}
+						switch op {
+						case "copy":
+							require.NoError(t, fssync.CopyDir(ctx, dst, src, false))
+						case "move":
+							require.NoError(t, fssync.MoveDir(ctx, dst, src, false, false))
+						case "copy one file":
+							require.NoError(t, operations.CopyFile(ctx, dst, src, "a", "a"))
+						case "move one file":
+							require.NoError(t, operations.MoveFile(ctx, dst, src, "a", "a"))
+						case "mkdir":
+							require.NoError(t, dst.Mkdir(ctx, ""))
+							want = nil
+						case "move folder":
+							require.NoError(t, fssync.MoveDir(ctx, dst, s.plain(ctx, "from", guarded), false, false))
+						}
+						folders := []string{"top", "top/up", root}
+						if root == "top/up/new/dst" {
+							folders = append(folders, "top/up/new")
+						}
+						if change == "moved" {
+							folders = append(folders, "up")
+						}
+						require.ElementsMatch(t, folders, s.folders())
+						requireWrapped(ctx, t, s.plain(ctx, "", guarded), text(want))
+						_, err := os.Stat(filepath.Join(dir, "a"))
+						require.Equal(t, op == "move" || op == "move one file", os.IsNotExist(err))
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestParallelUploadsCreateRootOnce(t *testing.T) {
+	eachGuard(t, func(t *testing.T, guarded bool) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		dir, _, src := retrySource(ctx, t)
+		heldWrite(t, dir, "a", 2000, "first")
+		heldWrite(t, dir, "b", 2000, "second")
+		s.put("top/up", 0, nil)
+		dst := s.plain(ctx, "top/up/new/dst", guarded)
+		s.mu.Lock()
+		s.at("top/up").ParentId = ""
+		s.mu.Unlock()
+		errs := make(chan error)
+		for _, name := range []string{"a", "b"} {
+			go func() { errs <- operations.CopyFile(ctx, dst, src, name, name) }()
+		}
+		require.NoError(t, <-errs)
+		require.NoError(t, <-errs)
+		created := 0
+		for _, request := range s.requests {
+			if request == "POST /api/v1/folders" {
+				created++
+			}
+		}
+		require.Equal(t, 3, created, "top/up, new and dst")
+		require.ElementsMatch(t, []string{"top", "top/up", "top/up/new", "top/up/new/dst", "up"}, s.folders())
+		requireWrapped(ctx, t, s.plain(ctx, "", guarded), text(map[string]string{"top/up/new/dst/a": "first", "top/up/new/dst/b": "second"}))
+	})
+}
+
+// A mount writes again to a name whose earlier upload has an unknown outcome.
+func TestMountConflictHasNoName(t *testing.T) {
+	eachGuard(t, func(t *testing.T, guarded bool) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		s.put("dst/d", 0, nil)
+		s.failPart = func(int, int) bool { return true }
+		f := s.plain(ctx, "dst", guarded)
+		mount := fs.CopyConfig(context.Background(), fs.WithMountStream(ctx))
+		write := func(data string) error {
+			_, err := f.Put(mount, strings.NewReader(data), object.NewMemoryObject("d/b", time.Unix(2000, 0), []byte(data)))
+			return err
+		}
+		require.Error(t, write("first"))
+		s.failPart = nil
+		for _, err := range []error{write("second one"), f.Mkdir(ctx, "d/b")} {
+			require.ErrorContains(t, err, "the outcome of an earlier transfer is unknown")
+			require.NotContains(t, err.Error(), "d/b")
+			require.NotContains(t, err.Error(), "command")
+		}
+		requireWrapped(ctx, t, s.plain(ctx, "", guarded), nil)
+	})
+}
+
 // The guard never follows a name: a folder that was seen and then moved away,
 // deleted or replaced is not created again, and nothing is written to the new one.
 func TestGuardedFolderChangesDuringRun(t *testing.T) {
@@ -720,7 +838,7 @@ func TestGuardedFolderChangesDuringRun(t *testing.T) {
 			require.Error(t, err)
 			if change == "moved out of the root" {
 				require.ErrorIs(t, err, errUploadDestinationChanged)
-				require.ErrorContains(t, err, "dst/"+name+": the upload was refused because the destination changed")
+				require.ErrorContains(t, err, "dst/"+name+": the upload was refused because the destination changed: check the file or its folder at the destination, then run the command again")
 				requireAdvice(t, err.Error(), false)
 				if name == "d/b" { // the request exists, so its name is still taken
 					require.ErrorContains(t, dst.Mkdir(ctx, name), "refused because the destination changed")
