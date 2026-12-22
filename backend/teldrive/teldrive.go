@@ -1414,6 +1414,9 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 	if root == "" {
 		return errors.New("can't purge root directory")
 	}
+	if err := f.checkHeld(ctx, dir, true); err != nil {
+		return err
+	}
 	// The cached ID may belong to a folder that another client moved away.
 	// A mount follows its root folder by ID, so only the root itself is looked
 	// up from the account root.
@@ -1500,6 +1503,9 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	err := f.retryNamespace(ctx, func() (err error) {
 		if err := f.reconcileAdmissions(ctx, srcObj.fs, src.Remote(), remote, false); err != nil {
 			return &fs.UploadAdmissionError{Err: err}
+		}
+		if err := srcObj.fs.checkHeld(ctx, src.Remote(), false); err != nil {
+			return err
 		}
 		if srcLeaf, srcParentID, err = srcObj.fs.dirCache.FindPath(ctx, src.Remote(), false); err != nil {
 			return err
@@ -1610,6 +1616,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if err := f.reconcileAdmissions(ctx, srcFs, srcRemote, dstRemote, true); err != nil {
 		return &fs.UploadAdmissionError{Err: err}
 	}
+	if err := srcFs.checkHeld(ctx, srcRemote, true); err != nil {
+		return err
+	}
 	srcPath, dstPath := path.Join(srcFs.root, srcRemote), path.Join(f.root, dstRemote)
 	last := f.dirMove.Load()
 	if last == nil || last.srcPath != srcPath || last.dstPath != dstPath ||
@@ -1698,6 +1707,9 @@ func (o *Object) Remove(ctx context.Context) error {
 				return &fs.UploadAdmissionError{Err: err}
 			}
 		}
+	}
+	if err := o.fs.checkHeld(ctx, o.remote, false); err != nil {
+		return err
 	}
 	opts := rest.Opts{Method: "DELETE", Path: "/api/v1/files/" + o.id, NoResponse: true}
 	return o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {

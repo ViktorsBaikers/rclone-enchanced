@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/object"
@@ -577,4 +580,193 @@ func TestConcurrentStreamsSameName(t *testing.T) {
 			})
 		})
 	}
+}
+
+// heldSync is a sync whose first pass loses the completion of d/b. It returns
+// with a healthy server and another client's version of d/b.
+func heldSync(t *testing.T, guarded bool, setup func(ctx context.Context, dir string)) (ctx context.Context, s *wrapServer, dir string, dst, src fs.Fs) {
+	ctx, s = wrapContext(t), newWrapServer(t)
+	dir, _, src = retrySource(ctx, t)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0o700))
+	heldWrite(t, dir, "d/b", 2000, "held")
+	s.put("dst/extra", 1000, []byte("extra"))
+	s.put("dst/d", 0, nil) // a guarded upload does not create folders
+	s.put("dst/e", 0, nil)
+	s.loseDone = func(int) bool { return true }
+	if setup != nil {
+		setup(ctx, dir)
+	}
+	dst = s.plain(ctx, "dst", guarded)
+	err := retryPass(ctx, dst, src)
+	require.True(t, fs.IsUploadAdmissionError(err), "%v", err)
+	s.put("dst/d/b", 1500, []byte("foreign"))
+	s.mu.Lock()
+	s.loseDone = nil
+	s.mu.Unlock()
+	return ctx, s, dir, dst, src
+}
+
+func heldWrite(t *testing.T, dir, name string, modTime int64, data string) {
+	t.Helper()
+	name = filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(name, []byte(data), 0o600))
+	require.NoError(t, os.Chtimes(name, time.Unix(modTime, 0), time.Unix(modTime, 0)))
+}
+
+func text(files map[string]string) map[string][]byte {
+	data := map[string][]byte{}
+	for name, body := range files {
+		data[name] = []byte(body)
+	}
+	return data
+}
+
+// A file with an unknown outcome blocks only itself.
+func TestHeldFileBlocksOnlyItself(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(ctx context.Context)
+	}{
+		{"default", func(context.Context) {}},
+		{"fast-list", func(ctx context.Context) { fs.GetConfig(ctx).UseListR = true }},
+		{"no-traverse", func(ctx context.Context) {
+			ci := fs.GetConfig(ctx)
+			ci.NoTraverse, ci.DeleteMode = true, fs.DeleteModeOff // a deletion needs the traversal
+		}},
+		{"check-first", func(ctx context.Context) { fs.GetConfig(ctx).CheckFirst = true }},
+		{"track-renames", func(ctx context.Context) {
+			ci := fs.GetConfig(ctx)
+			ci.TrackRenames, ci.TrackRenamesStrategy, ci.DeleteMode = true, "size", fs.DeleteModeAfter
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s, dir, dst, src := heldSync(t, guarded, func(ctx context.Context, _ string) { tc.set(ctx) })
+				heldWrite(t, dir, "d/sibling", 2000, "sibling file")
+				heldWrite(t, dir, "new", 2000, "new")
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "e"), 0o700))
+				heldWrite(t, dir, "e/file", 2000, "in another folder")
+				logs := &b4LogCapture{}
+				previous := slog.Default().Handler()
+				fs.SetLogger(logs)
+				defer fs.SetLogger(previous)
+				for range 2 {
+					err := retryPass(ctx, dst, src)
+					require.True(t, fs.IsUploadAdmissionError(err), "%v", err)
+					require.NotZero(t, accounting.Stats(ctx).GetErrors())
+				}
+				named := 0
+				for _, r := range logs.records {
+					r.Attrs(func(a slog.Attr) bool {
+						if a.Key == "object" && a.Value.String() == "d/b" && strings.Contains(r.Message, "run the command again") {
+							named++
+						}
+						return true
+					})
+				}
+				require.Equal(t, 2, named, "each pass names the file and says what to do")
+				requireWrapped(ctx, t, s.plain(ctx, "dst", guarded), text(map[string]string{
+					"d/b": "foreign", "d/sibling": "sibling file", "new": "new", "e/file": "in another folder", "extra": "extra"}))
+				// A new command has no unknown outcome.
+				fs.GetConfig(ctx).CommandRunID = fs.NewCommandRunID()
+				require.NoError(t, retryPass(ctx, s.plain(ctx, "dst", guarded), src))
+			})
+		})
+	}
+}
+
+// Deletions that do not wait for the end of the transfers would run before the
+// held file is found, so such a pass does nothing.
+func TestHeldFileStopsEarlyDeletion(t *testing.T) {
+	for _, mode := range []fs.DeleteMode{fs.DeleteModeBefore, fs.DeleteModeDuring} {
+		t.Run(strconv.Itoa(int(mode)), func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s, dir, dst, src := heldSync(t, guarded, nil)
+				heldWrite(t, dir, "new", 2000, "new")
+				fs.GetConfig(ctx).DeleteMode = mode
+				require.True(t, fs.IsUploadAdmissionError(retryPass(ctx, dst, src)))
+				requireWrapped(ctx, t, s.plain(ctx, "dst", guarded), text(map[string]string{"d/b": "foreign", "extra": "extra"}))
+			})
+		})
+	}
+}
+
+// Without its source the held name is an extra file at the destination.
+func TestHeldFileIsNotDeletedOrMoved(t *testing.T) {
+	for _, name := range []string{"delete", "backup-dir", "track-renames"} {
+		t.Run(name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s, dir, dst, src := heldSync(t, guarded, nil)
+				ci := fs.GetConfig(ctx)
+				want := map[string]string{"dst/d/b": "foreign"}
+				require.NoError(t, os.Remove(filepath.Join(dir, "d/b")))
+				switch name {
+				case "backup-dir":
+					remote := "backup" + s.key + ":backup"
+					cache.Put(remote, s.plain(ctx, "backup", guarded))
+					ci.BackupDir = remote
+					want["backup/extra"] = "extra"
+				case "track-renames":
+					ci.TrackRenames, ci.TrackRenamesStrategy = true, "size"
+					heldWrite(t, dir, "renamed", 2000, "FOREIGN")
+					want["dst/renamed"] = "FOREIGN"
+					want["dst/extra"] = "extra" // the refused rename counts as an error
+				}
+				require.Error(t, retryPass(ctx, dst, src))
+				requireWrapped(ctx, t, s.plain(ctx, "", guarded), text(want))
+			})
+		})
+	}
+	eachGuard(t, func(t *testing.T, guarded bool) {
+		ctx, s, _, _, _ := heldSync(t, guarded, nil)
+		root := s.plain(ctx, "", guarded)
+		o, err := root.NewObject(ctx, "dst/d/b")
+		require.NoError(t, err)
+		require.True(t, fs.IsUploadAdmissionError(o.Remove(ctx)))
+		_, err = root.Move(ctx, o, "elsewhere")
+		require.True(t, fs.IsUploadAdmissionError(err))
+		require.True(t, fs.IsUploadAdmissionError(root.DirMove(ctx, root, "dst/d", "elsewhere")))
+		require.True(t, fs.IsUploadAdmissionError(root.Purge(ctx, "dst/d")))
+		requireWrapped(ctx, t, root, text(map[string]string{"dst/d/b": "foreign", "dst/extra": "extra"}))
+	})
+}
+
+// A held file that another client deleted is not sent again.
+func TestHeldFileStaysDeleted(t *testing.T) {
+	eachGuard(t, func(t *testing.T, guarded bool) {
+		ctx, s, dir, dst, src := heldSync(t, guarded, nil)
+		heldWrite(t, dir, "new", 2000, "new")
+		s.mu.Lock()
+		s.at("dst/d/b").Status = "trashed"
+		s.mu.Unlock()
+		countError := fs.CountError
+		fs.CountError = func(ctx context.Context, err error) error { return accounting.Stats(ctx).Error(err) }
+		defer func() { fs.CountError = countError }()
+		require.True(t, fs.IsUploadAdmissionError(retryPass(ctx, dst, src)))
+		require.NotZero(t, accounting.Stats(ctx).GetErrors())
+		requireWrapped(ctx, t, s.plain(ctx, "dst", guarded), text(map[string]string{"new": "new", "extra": "extra"}))
+	})
+}
+
+// A mount is one long command, so a user must be able to delete a file whose
+// streamed upload has an unknown outcome. A job that ended proves nothing.
+func TestHeldStreamCanBeDeleted(t *testing.T) {
+	eachGuard(t, func(t *testing.T, guarded bool) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		s.loseDone = func(int) bool { return true }
+		f := s.plain(ctx, "", guarded)
+		_, err := operations.Rcat(ctx, f, "file", io.NopCloser(strings.NewReader("stream")), time.Unix(2000, 0), nil)
+		require.Error(t, err)
+		o, err := f.NewObject(ctx, "file")
+		require.NoError(t, err)
+		var ended context.Context
+		_, _, err = jobs.NewJob(context.Background(), func(ctx context.Context, _ rc.Params) (rc.Params, error) {
+			ended = context.WithoutCancel(ctx)
+			return nil, nil
+		}, rc.Params{})
+		require.NoError(t, err)
+		require.True(t, fs.IsUploadAdmissionError(o.Remove(ended)))
+		require.NoError(t, o.Remove(ctx))
+		requireWrapped(ctx, t, f, map[string][]byte{})
+	})
 }

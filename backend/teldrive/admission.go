@@ -2,6 +2,7 @@ package teldrive
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -862,6 +863,39 @@ func admissionPathContains(parent, child string) bool {
 // metadata-only completed results never authorize folder creation or a move.
 func (f *Fs) reconcileAdmissions(ctx context.Context, source fs.Info, sourceRemote, destinationRemote string, subtree bool) error {
 	return f.reconcileAdmissionTarget(ctx, source, sourceRemote, canonicalAdmissionPath(f.root, destinationRemote), subtree)
+}
+
+// checkHeld refuses to delete or move away the file at remote, or the folder
+// that contains it, while the outcome of its transfer is unknown. A stream, which
+// has no intent, is not covered: a mount is one long command, and its user must
+// be able to delete the file.
+func (f *Fs) checkHeld(ctx context.Context, remote string, subtree bool) error {
+	scope, err := admissionScopeForContext(ctx)
+	if err != nil {
+		return &fs.UploadAdmissionError{Err: err}
+	}
+	if scope == nil {
+		return nil
+	}
+	self := f.admissionRemoteIdentity()
+	target := canonicalAdmissionPath(f.root, remote)
+	var affected []*uploadAdmission
+	commandAdmissions.Lock()
+	for identity, entry := range scope.entries {
+		if identity.remote != self || entry.forget != nil {
+			continue
+		}
+		if entry.effectiveTarget == target || subtree && admissionPathContains(target, entry.effectiveTarget) {
+			affected = append(affected, entry)
+		}
+	}
+	commandAdmissions.Unlock()
+	for _, entry := range affected {
+		if admitted, err := f.reconcileAdmissionEntry(ctx, entry); admitted || err != nil {
+			return &fs.UploadAdmissionError{Err: cmp.Or(err, errAdmissionUnresolved)}
+		}
+	}
+	return nil
 }
 
 func (f *Fs) reconcileCreateDir(ctx context.Context, pathID, leaf string) error {

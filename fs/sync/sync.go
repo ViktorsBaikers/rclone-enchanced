@@ -307,7 +307,7 @@ func (s *syncCopyMove) processError(err error) {
 	}
 	s.errorMu.Lock()
 	defer s.errorMu.Unlock()
-	if fs.IsUploadAdmissionError(err) && !s.aborting() {
+	if fs.IsUploadAdmissionError(err) && s.deletesEarly() && !s.aborting() {
 		s.cancel()
 	}
 	switch {
@@ -341,6 +341,22 @@ func (s *syncCopyMove) currentError() error {
 	return s.noRetryErr
 }
 
+// deletesEarly reports that files are deleted before all transfers have ended,
+// when a file with an unknown outcome may not have been found yet.
+func (s *syncCopyMove) deletesEarly() bool {
+	return s.deleteMode == fs.DeleteModeDuring || s.deleteMode == fs.DeleteModeOnly
+}
+
+// countHeld tells the user what to do about src if err says that the outcome of
+// its transfer is unknown.
+func (s *syncCopyMove) countHeld(src fs.Object, err error) error {
+	if !fs.IsUploadAdmissionError(err) {
+		return err
+	}
+	fs.ErrorfCtx(s.ctx, src, "The outcome of the transfer is unknown, so this command does not change the file again: check it at the destination, then run the command again")
+	return fs.CountError(s.ctx, err)
+}
+
 // pairChecker reads Objects~s on in send to out if they need transferring.
 //
 // FIXME potentially doing lots of hashes at once
@@ -356,6 +372,7 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 		tr := accounting.Stats(s.ctx).NewCheckingTransfer(src, "checking")
 		err = operations.CheckUploadAdmission(s.ctx, s.fdst, pair.Src, pair.Src.Remote())
 		if err != nil {
+			err = s.countHeld(src, err)
 			s.processError(err)
 			s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, err)
 			tr.Done(s.ctx, err)
@@ -368,6 +385,7 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 				var NoNeedTransfer bool
 				NoNeedTransfer, err = operations.CompareOrCopyDest(s.ctx, s.fdst, pair.Dst, pair.Src, s.compareCopyDest, s.backupDir, pair.Src.Remote())
 				if err != nil {
+					err = s.countHeld(src, err)
 					s.processError(err)
 					s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, err)
 					if fs.IsUploadAdmissionError(err) {
@@ -505,6 +523,7 @@ func (s *syncCopyMove) pairCopyOrMove(ctx context.Context, in *pipe, fdst fs.Fs,
 		} else {
 			_, err = operations.Copy(ctx, fdst, dst, src.Remote(), src)
 		}
+		err = s.countHeld(src, err)
 		s.processError(err)
 		if err != nil {
 			s.logger(ctx, operations.TransferError, src, dst, err)
@@ -832,6 +851,7 @@ func (s *syncCopyMove) run() error {
 		Callback:               s,
 		DstIncludeAll:          s.fi.Opt.DeleteExcluded,
 		NoCheckDest:            s.noCheckDest,
+		AllowHeld:              !s.deletesEarly(),
 		NoUnicodeNormalization: s.noUnicodeNormalization,
 		NoProcessDstOnly:       s.deleteMode == fs.DeleteModeOff && !s.usingLogger,
 	}
@@ -1128,6 +1148,7 @@ func (s *syncCopyMove) SrcOnly(src fs.DirEntry) (recurse bool) {
 		s.logger(s.ctx, operations.MissingOnDst, x, nil, nil)
 		s.markParentNotEmpty(src)
 		if err := operations.CheckUploadAdmission(s.ctx, s.fdst, x, x.Remote()); err != nil {
+			err = s.countHeld(x, err)
 			s.processError(err)
 			s.logger(s.ctx, operations.TransferError, x, nil, err)
 			return false
@@ -1144,6 +1165,7 @@ func (s *syncCopyMove) SrcOnly(src fs.DirEntry) (recurse bool) {
 			// Check CompareDest && CopyDest
 			NoNeedTransfer, err := operations.CompareOrCopyDest(s.ctx, s.fdst, nil, x, s.compareCopyDest, s.backupDir, x.Remote())
 			if err != nil {
+				err = s.countHeld(x, err)
 				s.processError(err)
 				s.logger(s.ctx, operations.TransferError, x, nil, err)
 				if fs.IsUploadAdmissionError(err) {
