@@ -2355,8 +2355,8 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 			fs.DebugfCtx(ctx, srcObj, "Not removing source file as destination file exists and --ignore-existing is set")
 			logger(ctx, Match, srcObj, dstObj, nil)
 		} else if unverified {
-			err = fs.CountError(ctx, ErrorNotVerified)
-			fs.ErrorfCtx(ctx, srcObj, "%v", err)
+			fs.ErrorfCtx(ctx, srcObj, "%v", ErrorNotVerified)
+			err = fs.CountError(ctx, fmt.Errorf("%s: %w", srcObj.Remote(), ErrorNotVerified))
 			logger(ctx, TransferError, srcObj, dstObj, err)
 		} else if dstObj == nil || !SameObject(srcObj, dstObj) {
 			err = DeleteFile(ctx, srcObj)

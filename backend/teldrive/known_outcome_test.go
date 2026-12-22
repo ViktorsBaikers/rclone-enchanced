@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -685,11 +686,112 @@ func TestHeldFileStopsEarlyDeletion(t *testing.T) {
 				ctx, s, dir, dst, src := heldSync(t, guarded, nil)
 				heldWrite(t, dir, "new", 2000, "new")
 				fs.GetConfig(ctx).DeleteMode = mode
-				require.True(t, fs.IsUploadAdmissionError(retryPass(ctx, dst, src)))
+				err := retryPass(ctx, dst, src)
+				require.True(t, fs.IsUploadAdmissionError(err))
+				requireNamesHeld(t, s, err)
 				requireWrapped(ctx, t, s.plain(ctx, "dst", guarded), text(map[string]string{"d/b": "foreign", "extra": "extra"}))
 			})
 		})
 	}
+}
+
+// requireNamesHeld checks that err names dst/d/b and says what to do, without ids.
+func requireNamesHeld(t *testing.T, s *wrapServer, err error) {
+	t.Helper()
+	require.ErrorContains(t, err, "dst/d/b: ")
+	require.ErrorContains(t, err, "check the file at the destination, then run the command again")
+	require.NotContains(t, err.Error(), s.url)
+	require.NotContains(t, err.Error(), s.key)
+	for id, session := range s.sessions {
+		require.NotContains(t, err.Error(), id)
+		require.NotContains(t, err.Error(), session.key)
+	}
+}
+
+func TestRefusalNamesHeldFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(ctx context.Context, s *wrapServer, root *Fs, dst, src fs.Fs) error
+	}{
+		{"move folder", func(ctx context.Context, s *wrapServer, root *Fs, _, _ fs.Fs) error {
+			return fssync.MoveDir(ctx, s.plain(ctx, "elsewhere", root.opt.GuardedUpload), s.plain(ctx, "dst", root.opt.GuardedUpload), false, false)
+		}},
+		{"move onto folder", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			return root.DirMove(ctx, root, "dst/e", "dst/d")
+		}},
+		{"purge", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			return operations.Purge(ctx, root, "dst")
+		}},
+		{"rmdir", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			return root.Rmdir(ctx, "dst/d")
+		}},
+		{"mkdir", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			return root.Mkdir(ctx, "dst/d")
+		}},
+		{"new folder", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			_, err := root.CreateDir(ctx, rootID, "dst")
+			return err
+		}},
+		{"delete", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			o, err := root.NewObject(ctx, "dst/d/b")
+			require.NoError(t, err)
+			return operations.DeleteFile(ctx, o)
+		}},
+		{"move away", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			return operations.MoveFile(ctx, root, root, "elsewhere", "dst/d/b")
+		}},
+		{"move onto file", func(ctx context.Context, _ *wrapServer, root *Fs, _, _ fs.Fs) error {
+			return operations.MoveFile(ctx, root, root, "dst/d/b", "dst/extra")
+		}},
+		{"copy file", func(ctx context.Context, _ *wrapServer, _ *Fs, dst, src fs.Fs) error {
+			return operations.CopyFile(ctx, dst, src, "d/b", "d/b")
+		}},
+		{"copy file after a change of the source", func(ctx context.Context, _ *wrapServer, _ *Fs, dst, src fs.Fs) error {
+			require.NoError(t, os.WriteFile(filepath.Join(src.Root(), "d/b"), []byte("changed"), 0o600))
+			return operations.CopyFile(ctx, dst, src, "d/b", "d/b")
+		}},
+		{"discovery", func(ctx context.Context, _ *wrapServer, _ *Fs, dst, src fs.Fs) error {
+			remote := "d/b"
+			_, err := dst.NewObject(fs.WithUploadAdmissionDiscovery(ctx, src, &remote), remote)
+			return err
+		}},
+		{"upload", func(ctx context.Context, _ *wrapServer, _ *Fs, dst, src fs.Fs) error {
+			o, err := src.NewObject(ctx, "d/b")
+			require.NoError(t, err)
+			ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: o, Destination: dst, DestinationRemote: "d/b"})
+			_, err = dst.Put(ctx, strings.NewReader("foreign"), object.NewStaticObjectInfo("d/b", time.Unix(3000, 0), 7, true, nil, nil))
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s, _, dst, src := heldSync(t, guarded, nil)
+				requireNamesHeld(t, s, tc.run(ctx, s, s.plain(ctx, "", guarded), dst, src))
+				requireWrapped(ctx, t, s.plain(ctx, "", guarded), text(map[string]string{"dst/d/b": "foreign", "dst/extra": "extra"}))
+			})
+		})
+	}
+}
+
+func TestRefusalNamesLostCreate(t *testing.T) {
+	ctx, s := wrapContext(t), newWrapServer(t)
+	dir, _, src := retrySource(ctx, t)
+	heldWrite(t, dir, "b", 2000, "own")
+	s.put("dst", 0, nil)
+	s.loseNew = func(string) bool { return true }
+	root := s.plain(ctx, "", false)
+	require.Error(t, operations.CopyFile(ctx, root, src, "dst/b", "b"))
+	require.ErrorContains(t, root.Mkdir(ctx, "dst"), "dst/b: ")
+	requireWrapped(ctx, t, root, map[string][]byte{})
+}
+
+func TestHeldErrorHidesIDs(t *testing.T) {
+	err := (&uploadAdmission{effectiveTarget: "dst/b"}).held(&url.Error{Op: "Get", URL: "http://host/uploads/secret-id", Err: io.ErrUnexpectedEOF})
+	require.ErrorContains(t, err, "dst/b: ")
+	require.ErrorContains(t, err, "unexpected EOF")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NotContains(t, err.Error(), "secret-id")
+	require.NoError(t, (&uploadAdmission{}).held(nil))
 }
 
 // Without its source the held name is an extra file at the destination.
@@ -851,6 +953,10 @@ func TestMoveVerifiesUnfinishedUpload(t *testing.T) {
 					require.Equal(t, tc.name == "ignore-existing", err == nil, "%v", err)
 					require.NoError(t, readErr)
 					require.Equal(t, source, string(data))
+					if tc.name == "update and a newer file" {
+						require.ErrorIs(t, err, operations.ErrorNotVerified)
+						require.ErrorContains(t, err, "b: not removing source file")
+					}
 				})
 			})
 		}

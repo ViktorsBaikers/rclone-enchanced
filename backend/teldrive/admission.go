@@ -460,7 +460,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 			retained.sourceFingerprint = sourceFingerprint
 		}
 		if retained.kind != kind || retained.fingerprint != fingerprint || retained.effectiveTarget != effective {
-			return nil, errAdmissionConflict
+			return nil, retained.held(errAdmissionConflict)
 		}
 		return retained, nil
 	}
@@ -855,6 +855,30 @@ func (f *Fs) reconcileAdmissions(ctx context.Context, source fs.Info, sourceRemo
 	return f.reconcileAdmissionTarget(ctx, source, sourceRemote, canonicalAdmissionPath(f.root, destinationRemote), subtree)
 }
 
+// heldError names the file that a refusal is about and tells the user what to do.
+type heldError struct {
+	path string // from the top of the remote
+	err  error
+}
+
+func (e *heldError) Error() string {
+	cause := ""
+	if !errors.Is(e.err, errAdmissionUnresolved) && !errors.Is(e.err, errAdmissionConflict) {
+		cause = " (" + logCause(e.err) + ")" // the error itself can contain ids
+	}
+	return e.path + ": the outcome of an earlier transfer is unknown" + cause + ": check the file at the destination, then run the command again"
+}
+
+func (e *heldError) Unwrap() error { return e.err }
+
+// held wraps err, a refusal because of a.
+func (a *uploadAdmission) held(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &heldError{a.effectiveTarget, err}
+}
+
 // checkHeld refuses to delete or move away the file at remote, or the folder
 // that contains it, while the outcome of its transfer is unknown. A stream, which
 // has no intent, is not covered: a mount is one long command, and its user must
@@ -882,7 +906,7 @@ func (f *Fs) checkHeld(ctx context.Context, remote string, subtree bool) error {
 	commandAdmissions.Unlock()
 	for _, entry := range affected {
 		if admitted, err := f.reconcileAdmissionEntry(ctx, entry); admitted || err != nil {
-			return &fs.UploadAdmissionError{Err: cmp.Or(err, errAdmissionUnresolved)}
+			return &fs.UploadAdmissionError{Err: entry.held(cmp.Or(err, errAdmissionUnresolved))}
 		}
 	}
 	return nil
@@ -974,17 +998,14 @@ func (f *Fs) reconcileAdmissionTarget(ctx context.Context, source fs.Info, sourc
 			continue
 		}
 		if snapshot.uploadID == "" {
-			return errAdmissionUnresolved
+			return entry.held(errAdmissionUnresolved)
 		}
 		_, err := (&Object{fs: f}).getUploadSession(ctx, snapshot.uploadID)
 		if err != nil {
-			return err
-		}
-		if entry.selectionVersion() != snapshot.version {
-			return errAdmissionUnresolved
+			return entry.held(err)
 		}
 		// No body/manifest was verified by this directory or movement callback.
-		return errAdmissionUnresolved
+		return entry.held(errAdmissionUnresolved)
 	}
 	return nil
 }
@@ -1040,11 +1061,11 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 	admitted, err := f.reconcileAdmissionEntry(ctx, entry)
 	if current != original {
 		if admitted || err != nil {
-			return true, errAdmissionConflict
+			return true, entry.held(errAdmissionConflict)
 		}
 		entry.finish(false) // the old version was never published, so the new one is a new transfer
 	}
-	return admitted, err
+	return admitted, entry.held(err)
 }
 
 func (f *Fs) admissionEntry(scope *admissionScope, source fs.Object, destinationRemote string) (entry *uploadAdmission, closed bool) {
@@ -1194,7 +1215,7 @@ func (f *Fs) reconcileDiscovery(ctx context.Context, destinationRemote string, s
 			}
 		}
 		if _, err := f.reconcileAdmissionEntry(ctx, entry); err != nil {
-			return refuse(err)
+			return refuse(entry.held(err))
 		}
 	}
 	return nil

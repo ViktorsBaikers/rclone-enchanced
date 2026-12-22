@@ -319,6 +319,8 @@ func (s *syncCopyMove) processError(err error) {
 		s.fatalErr = err
 	case fserrors.IsNoRetryError(err):
 		s.noRetryErr = err
+	case errors.Is(err, context.Canceled) && fs.IsUploadAdmissionError(s.err):
+		// Keep the error that names the file and caused the cancel
 	default:
 		s.err = err
 	}
@@ -352,6 +354,9 @@ func (s *syncCopyMove) deletesEarly() bool {
 func (s *syncCopyMove) countHeld(src fs.Object, err error) error {
 	if !fs.IsUploadAdmissionError(err) {
 		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return fs.CountError(s.ctx, err) // the check was stopped, so nothing is known about src
 	}
 	fs.ErrorfCtx(s.ctx, src, "The outcome of the transfer is unknown, so this command does not change the file again: check it at the destination, then run the command again")
 	return fs.CountError(s.ctx, err)
@@ -466,8 +471,8 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 					} else if s.ci.IgnoreExisting {
 						fs.DebugfCtx(s.ctx, src, "Not removing source file as destination file exists and --ignore-existing is set")
 					} else if unverified {
-						err = fs.CountError(s.ctx, operations.ErrorNotVerified)
-						fs.ErrorfCtx(s.ctx, src, "%v", err)
+						fs.ErrorfCtx(s.ctx, src, "%v", operations.ErrorNotVerified)
+						err = fs.CountError(s.ctx, fmt.Errorf("%s: %w", src.Remote(), operations.ErrorNotVerified))
 						s.processError(err)
 						s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, err)
 					} else if s.checkFirst && s.ci.OrderBy != "" {

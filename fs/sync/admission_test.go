@@ -1,9 +1,12 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,6 +18,7 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/stretchr/testify/require"
 )
 
@@ -201,4 +205,31 @@ func TestB2AdmissionConsumerStops(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The refusal cancels the pass with --delete-during. The transfers that this
+// stops must not replace the error that names the file.
+func TestCancelKeepsAdmissionError(t *testing.T) {
+	ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+	f, err := local.NewFs(ctx, "local", t.TempDir(), configmap.Simple{})
+	require.NoError(t, err)
+	s, err := newSyncCopyMove(ctx, f, f, fs.DeleteModeDuring, false, false, false, true)
+	require.NoError(t, err)
+	defer s.inCancel()
+	s.processError(&fs.UploadAdmissionError{Err: errors.New("dir/file: unknown outcome")})
+	require.Error(t, s.ctx.Err())
+	s.processError(fmt.Errorf("upload: %w", context.Canceled))
+	require.ErrorContains(t, s.currentError(), "dir/file")
+	logs := &bytes.Buffer{}
+	previous := slog.Default().Handler()
+	fs.SetLogger(slog.NewTextHandler(logs, nil))
+	defer fs.SetLogger(previous)
+	src := mockobject.New("innocent")
+	require.Error(t, s.countHeld(src, &fs.UploadAdmissionError{Err: context.Canceled}))
+	require.NotContains(t, logs.String(), "innocent")
+	require.Error(t, s.countHeld(src, &fs.UploadAdmissionError{Err: errors.New("unknown")}))
+	require.Contains(t, logs.String(), "innocent")
+	other := errors.New("other")
+	s.processError(other)
+	require.ErrorIs(t, s.currentError(), other)
 }
