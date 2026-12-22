@@ -155,6 +155,13 @@ func (d *Dir) _readDirRetry() error {
 	}
 }
 
+// _sawRoot notes that the root was listed: from then on a missing root is an
+// error, not an empty folder, until the VFS removes it. Without real folders a
+// root goes missing with its last file. Call with d.mu held.
+func (d *Dir) _sawRoot() {
+	d.seen = d.parent == nil && d.f.Features().CanHaveEmptyDirectories
+}
+
 // _forgetListing removes this Dir's publication, without affecting a newer inode at the same path.
 func (d *Dir) _forgetListing() {
 	if n := d.vfs.namespace; n != nil {

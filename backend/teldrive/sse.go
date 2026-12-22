@@ -583,6 +583,7 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 		global := event.Payload.Kind != "file"
 		scope := fs.ChangeScope{All: event.Payload.Kind != "file" && event.Payload.Kind != "folder"}
 		var dirs []string
+		created := ""
 		for i, loc := range locations {
 			if sides[i] == nil && (i == 0 && eventName == "file.created" || i == 1 && eventName == "file.purged") {
 				continue
@@ -613,6 +614,9 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 			if !slices.Contains(change.paths, remote) {
 				change.paths = append(change.paths, remote)
 			}
+			if i == 1 {
+				created = remote
+			}
 		}
 		if cached, ok := view.Path(resource); ok && !slices.Contains(change.paths, cached) {
 			scope.All, global = true, true
@@ -624,6 +628,11 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 			view.BumpDir(dirs...)
 		} else {
 			view.LimitTo(dirs...)
+			// Without its alias, the first event inside a new folder has an
+			// unknown parent and drops everything.
+			if (eventName == "file.created" || eventName == "file.restored") && event.Payload.Status == "active" {
+				view.PutNew(created, resource)
+			}
 		}
 		return scope
 	})

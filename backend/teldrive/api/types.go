@@ -209,6 +209,7 @@ type CategorySize struct {
 
 type EventPayload struct {
 	Kind   string          `json:"kind,omitempty"`
+	Status string          `json:"status,omitempty"`
 	Before json.RawMessage `json:"before,omitempty"`
 	After  json.RawMessage `json:"after,omitempty"`
 }

@@ -5,13 +5,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/backend/teldrive"
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/require"
 )
@@ -266,4 +273,146 @@ func TestDirNamespaceCrossed(t *testing.T) {
 		require.LessOrEqual(t, len(n.changed), dirChangeLimit)
 		require.True(t, n._crossed("a", epoch))
 	}
+}
+
+// Once the root was listed, a missing root is an error, never an empty folder.
+func TestKnownRootIsNotEmptyAfterError(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, parent string
+		refresh            bool
+	}{{"account root", "", "", false}, {"folder", "a", b3A, false}, {"known from a tree read", "a", b3A, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := new(b3VFSCatalog)
+			c.replace(b3VFSNestedRows(false)...)
+			f, _ := b3VFSBackend(t, tc.root, c.serve)
+			v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+			v.dirReadWait = func(time.Duration) {}
+			if tc.refresh {
+				require.NoError(t, v.root.readDirTree())
+			} else {
+				items, err := v.ReadDir("")
+				require.NoError(t, err)
+				require.NotEmpty(t, items)
+			}
+			c.fail(tc.parent, http.StatusNotFound)
+			v.FlushDirCache()
+			for range 2 {
+				_, err := v.ReadDir("")
+				require.ErrorIs(t, err, fs.ErrorDirNotFound)
+			}
+			c.fail("", 0)
+			items, err := v.ReadDir("")
+			require.NoError(t, err)
+			require.NotEmpty(t, items)
+		})
+	}
+}
+
+// A root that was never there, or that the mount removed, is empty, and can be
+// written to.
+func TestMissingRootIsEmpty(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		t.Run(fmt.Sprint("removed ", removed), func(t *testing.T) {
+			var mu sync.Mutex
+			var rows []api.FileInfo
+			if removed {
+				rows = []api.FileInfo{b3VFSRow(b3A, "", "a", "folder"), b3VFSRow(b3B, b3A, "b", "folder")}
+			}
+			created := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				missing := func() {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"not found"}}`))
+				}
+				known := func(id string) bool {
+					return id == "" || slices.ContainsFunc(rows, func(row api.FileInfo) bool { return row.Id == id })
+				}
+				switch {
+				case r.URL.Path == "/api/v1/me":
+					_, _ = w.Write([]byte(`{"userId":1}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files":
+					q := r.URL.Query()
+					if !known(q.Get("parentId")) {
+						missing()
+						return
+					}
+					var reply api.ReadMetadataResponse
+					for _, row := range rows {
+						if row.ParentId == q.Get("parentId") && (q.Get("name") == "" || q.Get("name") == row.Name) {
+							reply.Files = append(reply.Files, row)
+						}
+					}
+					_ = json.NewEncoder(w).Encode(reply)
+				case r.Method == http.MethodDelete:
+					rows = slices.DeleteFunc(rows, func(row api.FileInfo) bool { return strings.HasSuffix(r.URL.Path, row.Id) })
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPost:
+					var body api.FolderCreateRequest
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					if !known(body.ParentId) {
+						missing()
+						return
+					}
+					created++
+					row := b3VFSRow(b3VFSResource(created), body.ParentId, body.Name, "folder")
+					rows = append(rows, row)
+					_ = json.NewEncoder(w).Encode(row)
+				default:
+					missing()
+				}
+			}))
+			t.Cleanup(server.Close)
+			ctx, ci := fs.AddConfig(t.Context())
+			ci.LowLevelRetries = 2
+			f, err := teldrive.NewFs(ctx, server.Listener.Addr().String(), "a", configmap.Simple{"api_host": server.URL, "api_key": "vfs-fixture-key"})
+			require.NoError(t, err)
+			v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+			v.dirReadWait = func(time.Duration) {}
+			if removed {
+				items, err := v.ReadDir("")
+				require.NoError(t, err)
+				require.Len(t, items, 1)
+				require.NoError(t, v.root.RemoveAll())
+				v.FlushDirCache()
+			}
+			items, err := v.ReadDir("")
+			require.NoError(t, err)
+			require.Empty(t, items)
+			require.NoError(t, v.Mkdir("new", 0o777))
+			v.FlushDirCache()
+			items, err = v.ReadDir("")
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+		})
+	}
+}
+
+// vanishingFs is a remote without real folders, whose root goes missing with
+// its last file.
+type vanishingFs struct {
+	fs.Fs
+	missing bool
+}
+
+func (f *vanishingFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if f.missing {
+		return nil, fs.ErrorDirNotFound
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+func TestVanishedRootWithoutFoldersIsEmpty(t *testing.T) {
+	base, err := mockfs.NewFs(t.Context(), "vanishing", "", nil)
+	require.NoError(t, err)
+	f := &vanishingFs{Fs: base}
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	_, err = v.ReadDir("")
+	require.NoError(t, err)
+	f.missing = true
+	v.FlushDirCache()
+	items, err := v.ReadDir("")
+	require.NoError(t, err)
+	require.Empty(t, items)
 }

@@ -699,7 +699,7 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 // read without a change of dir or of the folders above it; a listing crossed
 // by such a change is restarted after a backoff, at most --low-level-retries
 // times in all. A folder below the root is reported as missing only after its
-// path was resolved again.
+// path was resolved again and led nowhere.
 func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
 	attempts := max(fs.GetConfig(ctx).LowLevelRetries, 1)
 	wait := f.listWait
@@ -711,6 +711,9 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 		if dir != "" && (errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound)) {
 			if err = f.refreshPath(ctx, dir); err == nil {
 				entries, err = f.listEpoch(ctx, dir)
+				if errors.Is(err, fs.ErrorDirNotFound) {
+					err = dircache.ErrNamespaceChanged
+				}
 			}
 		}
 		if errors.Is(err, dircache.ErrNamespaceChanged) && attempt < attempts {
@@ -771,7 +774,7 @@ func (f *Fs) refreshPath(ctx context.Context, dir string) error {
 			if err := f.dirCache.CheckNamespace(epoch); err != nil {
 				return err
 			}
-			f.dirCache.FlushDir(p)
+			f.dirCache.FlushKnownDir(p)
 			return fs.ErrorDirNotFound
 		}
 		if err := f.dirCache.PutAtEpoch(p, id, epoch); err != nil {
@@ -916,7 +919,10 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 	}
 	orphans := 0
 	for i := range items {
-		remote, ok := f.recursiveRemote(dir, directoryID, byID, &items[i])
+		remote, ok, err := f.recursiveRemote(dir, directoryID, byID, &items[i])
+		if err != nil {
+			return err
+		}
 		if !ok {
 			orphans++
 			continue
@@ -955,21 +961,25 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 }
 
 // recursiveRemote rebuilds the remote path of an item from the recursive
-// listing by walking parent links up to directoryID.
-func (f *Fs) recursiveRemote(dir, directoryID string, byID map[string]*api.FileInfo, item *api.FileInfo) (string, bool) {
+// listing by walking parent links up to directoryID. Pages read while folders
+// moved can link folders in a circle; that fails with ErrNamespaceChanged.
+func (f *Fs) recursiveRemote(dir, directoryID string, byID map[string]*api.FileInfo, item *api.FileInfo) (string, bool, error) {
 	segs := []string{f.opt.Enc.ToStandardName(item.Name)}
 	for parentIDOrRoot(item.ParentId) != directoryID {
 		parent, ok := byID[parentIDOrRoot(item.ParentId)]
 		if !ok {
-			return "", false
+			return "", false, nil
 		}
 		item = parent
 		segs = append(segs, f.opt.Enc.ToStandardName(item.Name))
+		if len(segs) > len(byID) {
+			return "", false, dircache.ErrNamespaceChanged
+		}
 	}
 	for i, j := 0, len(segs)-1; i < j; i, j = i+1, j-1 {
 		segs[i], segs[j] = segs[j], segs[i]
 	}
-	return path.Join(append([]string{dir}, segs...)...), true
+	return path.Join(append([]string{dir}, segs...)...), true, nil
 }
 
 // Return an Object from a path
@@ -1503,6 +1513,11 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		return shouldRetry(ctx, resp, err)
 	}); err != nil {
 		return err
+	}
+	if dir == "" {
+		// The pinned ID is gone: the next use resolves or creates the root again.
+		f.dirCache.ForgetPath(root)
+		return nil
 	}
 	f.dirCache.FlushDir(dir)
 	return nil

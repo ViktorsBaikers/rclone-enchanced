@@ -221,6 +221,7 @@ type NamespaceView struct {
 	dc          *DirCache
 	contentOnly *bool
 	limited     *bool
+	added       map[string]string
 }
 
 // BumpDir declares the change content-only: only the fences of dirIDs move.
@@ -239,6 +240,11 @@ func (v NamespaceView) LimitTo(dirIDs ...string) {
 	*v.limited = true
 	v.dc.bumpDirLocked(dirIDs)
 }
+
+// PutNew publishes the alias of a directory that the change created, after the
+// aliases in its scope were dropped. It has no effect if the scope is All or
+// path is the root.
+func (v NamespaceView) PutNew(path, id string) { v.added[path] = id }
 
 // RootID returns the pinned mount root, or empty if not yet resolved.
 func (v NamespaceView) RootID() string { return v.dc.mountRootID }
@@ -268,8 +274,9 @@ func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeSco
 	defer dc.cacheMu.Unlock()
 	scope := fs.ChangeScope{All: true}
 	contentOnly, limited := false, false
+	added := make(map[string]string)
 	if resolve != nil {
-		scope = resolve(NamespaceView{dc, &contentOnly, &limited})
+		scope = resolve(NamespaceView{dc, &contentOnly, &limited, added})
 	}
 	if contentOnly {
 		return scope
@@ -290,6 +297,9 @@ func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeSco
 		}
 		for _, subtree := range scope.Subtrees {
 			dc.flushDirLocked(subtree)
+		}
+		for path, id := range added {
+			dc.putLocked(path, id)
 		}
 	}
 	return scope
@@ -416,6 +426,24 @@ func (dc *DirCache) FlushDir(dir string) {
 		return
 	}
 	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	dc.flushFencedLocked(dir)
+}
+
+// FlushKnownDir is FlushDir for a dir found to be missing: with no alias at or
+// below it there is nothing stale, and no listing is disturbed.
+func (dc *DirCache) FlushKnownDir(dir string) {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	for known := range dc.cache {
+		if known == dir || strings.HasPrefix(known, dir+"/") {
+			dc.flushFencedLocked(dir)
+			return
+		}
+	}
+}
+
+func (dc *DirCache) flushFencedLocked(dir string) {
 	if dc.pinRoot {
 		parent, _ := SplitPath(dir)
 		if id, ok := dc.cache[parent]; ok {
@@ -426,7 +454,6 @@ func (dc *DirCache) FlushDir(dir string) {
 		}
 	}
 	dc.flushDirLocked(dir)
-	dc.cacheMu.Unlock()
 }
 
 // ForgetPath drops every alias at or below p, a path from the true root. If p

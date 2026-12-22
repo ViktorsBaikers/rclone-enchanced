@@ -695,6 +695,7 @@ func TestB3VFSRereadFailure(t *testing.T) {
 		{"permission_error", http.StatusForbidden},
 		{"transient_error", http.StatusServiceUnavailable},
 		{"authoritative_missing", http.StatusNotFound},
+		{"missing_but_found", http.StatusNotFound},
 		{"successful_retry", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -706,6 +707,9 @@ func TestB3VFSRereadFailure(t *testing.T) {
 			s.send(t, b3VFSReady("replay", 10))
 			b3VFSID(t, v, "a/old-a", b3OldA)
 			c.replace(b3VFSNestedRows(true)...)
+			if tc.name == "authoritative_missing" {
+				c.replace()
+			}
 			c.fail(b3A, tc.status)
 			count := c.count()
 			b3VFSApply(t, s, streams, 11, b3VFSChange(11, "file.purged", b3OldA, "file", b3VFSLocation(b3A, "old-a"), ""))
@@ -713,6 +717,10 @@ func TestB3VFSRereadFailure(t *testing.T) {
 			_, err := v.Stat("a/old-a")
 			switch tc.status {
 			case http.StatusNotFound:
+				if tc.name == "missing_but_found" {
+					require.ErrorIs(t, err, dircache.ErrNamespaceChanged)
+					return
+				}
 				require.ErrorIs(t, err, ENOENT)
 				count = c.count()
 				b3VFSAbsent(t, v, "a/old-a")

@@ -40,6 +40,7 @@ type Dir struct {
 	virtual map[string]vState   // virtual directory entries - may be nil
 	local   map[string]struct{} // local-only entries which shadow the remote
 	listing *dirRead
+	seen    bool // the root was listed and the VFS did not remove it since
 
 	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime   time.Time
@@ -570,11 +571,13 @@ func (d *Dir) _readDir() (err error) {
 		}()
 	}
 	entries, err := d._listSorted(dirPath)
-	if errors.Is(err, fs.ErrorDirNotFound) {
+	if errors.Is(err, fs.ErrorDirNotFound) && !d.seen {
 		// We treat directory not found as empty because we
 		// create directories on the fly
 	} else if err != nil {
 		return err
+	} else {
+		d._sawRoot()
 	}
 	if d.path != dirPath {
 		return errDirReadInvalidated
@@ -623,6 +626,7 @@ func (d *Dir) _readDir() (err error) {
 // update d.items for each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
 func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time, epoch uint64) error {
+	d._sawRoot()
 	if err := d._beginReadPublication(epoch); err != nil {
 		return err
 	}
@@ -1219,6 +1223,7 @@ func (d *Dir) Remove() error {
 	for leaf := range d.virtual {
 		d._deleteVirtual(leaf)
 	}
+	d.seen = false
 	d.mu.Unlock()
 	// Remove the item from the parent directory listing
 	if d.parent != nil {
