@@ -716,6 +716,9 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 				}
 			}
 		}
+		if errors.Is(err, errRootMissing) || dir == "" && errors.Is(err, fs.ErrorDirNotFound) {
+			err = f.refreshRoot(ctx, err)
+		}
 		if errors.Is(err, dircache.ErrNamespaceChanged) && attempt < attempts {
 			fs.Debugf(f, "list crossed a namespace event, restarting (attempt %d/%d)", attempt, attempts)
 			if !wait(ctx, min(listRestartBase<<min(attempt-1, 5), time.Second)) {
@@ -730,11 +733,35 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 	}
 }
 
+var errRootMissing = errors.New("the root folder of this remote is missing on the server")
+
+// refreshRoot looks the root up again after the server reported it missing. A
+// root that is found makes the caller repeat with ErrNamespaceChanged. One that
+// is not found stays pinned to its old ID, and missing is returned: forgetting
+// it would let the next upload create it again.
+func (f *Fs) refreshRoot(ctx context.Context, missing error) error {
+	if f.root == "" || !f.dirCache.FoundRoot() {
+		return missing
+	}
+	id, err := f.findPathID(ctx, rootID, f.root)
+	if errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) {
+		return missing
+	}
+	if err != nil {
+		return err
+	}
+	if old, ok := f.dirCache.Get(""); ok && old != id {
+		f.dirCache.ForgetPath(f.root)
+	}
+	return dircache.ErrNamespaceChanged
+}
+
 // listRestartBase is the first ListP restart delay; it doubles up to 1s.
 const listRestartBase = 50 * time.Millisecond
 
 // retryNamespace reruns lookup when a namespace event crossed it, at most
-// postUploadLookupAttempts times in all. lookup must not mutate the remote.
+// postUploadLookupAttempts times in all. lookup may create missing folders,
+// which the next attempt finds, but must not change the remote otherwise.
 func (f *Fs) retryNamespace(ctx context.Context, lookup func() error) error {
 	wait := f.listWait
 	if wait == nil {
@@ -768,6 +795,9 @@ func (f *Fs) refreshPath(ctx context.Context, dir string) error {
 		p = path.Join(p, leaf)
 		var found bool
 		if id, found, err = f.FindLeaf(ctx, id, leaf); err != nil {
+			if p == leaf && errors.Is(err, fs.ErrorObjectNotFound) {
+				return errRootMissing
+			}
 			return err
 		}
 		if !found {
@@ -1432,8 +1462,10 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) (err error) {
 	if err := f.reconcileAdmissions(ctx, nil, "", dir, true); err != nil {
 		return err
 	}
-	_, err = f.dirCache.FindDir(ctx, dir, true)
-	return err
+	return f.retryNamespace(ctx, func() error {
+		_, err := f.dirCache.FindDir(ctx, dir, true)
+		return err
+	})
 }
 
 // forgetFromTop forgets p, a path from the account root, and its parents, as
@@ -1988,11 +2020,14 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	selected := admission.snapshot()
 	fresh := selected.copyRequest == nil
 	if fresh {
-		srcLeaf, srcParentID, err := srcObj.fs.dirCache.FindPath(ctx, src.Remote(), false)
-		if err != nil {
-			return nil, err
-		}
-		dstLeaf, directoryID, err := f.dirCache.FindPath(ctx, remote, true)
+		var srcLeaf, srcParentID, dstLeaf, directoryID string
+		err := f.retryNamespace(ctx, func() (err error) {
+			if srcLeaf, srcParentID, err = srcObj.fs.dirCache.FindPath(ctx, src.Remote(), false); err != nil {
+				return err
+			}
+			dstLeaf, directoryID, err = f.dirCache.FindPath(ctx, remote, true)
+			return err
+		})
 		if err != nil {
 			return nil, err
 		}

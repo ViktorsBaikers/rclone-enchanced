@@ -575,6 +575,12 @@ func (d *Dir) _readDir() (err error) {
 		// We treat directory not found as empty because we
 		// create directories on the fly
 	} else if err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			// Not the cause: a mount would translate it to ENOENT, which
+			// programs take for a deletion. Logging d would lock d.mu again.
+			err = errRootMissing
+			fs.Errorf(nil, "Dir.ReadDir failed: %v", err)
+		}
 		return err
 	} else {
 		d._sawRoot()

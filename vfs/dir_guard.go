@@ -106,6 +106,8 @@ type dirRead struct {
 	err   error
 }
 
+var errRootMissing = errors.New("root folder of the mount is missing on the server")
+
 var errDirReadInvalidated = errors.New("directory changed during read")
 
 const maxDirReadRetries = 3

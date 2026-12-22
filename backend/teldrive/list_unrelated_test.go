@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -81,6 +84,8 @@ type staleTree struct {
 	mu       sync.Mutex
 	rows     []api.FileInfo
 	requests []string
+	fail     map[string]int // listings of a parent still to be answered 404
+	deny     map[string]int // status of each request of this kind
 }
 
 func (s *staleTree) set(rows ...api.FileInfo) {
@@ -98,6 +103,10 @@ func (s *staleTree) serve(w http.ResponseWriter, r *http.Request) {
 		kind = "find "
 	}
 	s.requests = append(s.requests, kind+parent)
+	if status := s.deny[kind+parent]; status != 0 {
+		apiErrorReply(w, status, "denied")
+		return
+	}
 	known := parent == ""
 	var reply api.ReadMetadataResponse
 	for _, row := range s.rows {
@@ -105,6 +114,10 @@ func (s *staleTree) serve(w http.ResponseWriter, r *http.Request) {
 		if row.ParentId == parent && (name == "" || row.Name == name) {
 			reply.Files = append(reply.Files, row)
 		}
+	}
+	if name == "" && s.fail[parent] > 0 {
+		s.fail[parent]--
+		known = false
 	}
 	if !known {
 		apiErrorReply(w, http.StatusNotFound, "not_found")
@@ -397,4 +410,179 @@ func noWait(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil
 
 func countWaits(n *int) func(context.Context, time.Duration) bool {
 	return func(ctx context.Context, _ time.Duration) bool { *n++; return ctx.Err() == nil }
+}
+
+// folderServer is a staleTree that also creates folders and copies files.
+// onCreate runs after a folder was created and before the reply.
+type folderServer struct {
+	staleTree
+	posts    []string
+	onCreate func(row api.FileInfo)
+}
+
+func newFolderServer(t *testing.T, root string, rows ...api.FileInfo) (*folderServer, *Fs) {
+	t.Helper()
+	s := new(folderServer)
+	s.set(rows...)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/me":
+			_, _ = w.Write([]byte(`{"userId":1}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files":
+			s.serve(w, r)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/folders":
+			var body api.FolderCreateRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			row := api.FileInfo{Id: b3Child, ParentId: body.ParentId, Name: body.Name, Kind: "folder"}
+			s.mu.Lock()
+			if len(s.posts) > 0 {
+				row.Id = b3Resource
+			}
+			s.posts = append(s.posts, body.Name)
+			s.rows = append(s.rows, row)
+			s.mu.Unlock()
+			if s.onCreate != nil {
+				s.onCreate(row)
+			}
+			_ = json.NewEncoder(w).Encode(row)
+		case strings.HasSuffix(r.URL.Path, "/copy"):
+			var body api.FileCopy
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(api.FileInfo{Id: "copied", ParentId: body.ParentId, Name: body.Name, Kind: "file"})
+		default:
+			apiErrorReply(w, http.StatusNotFound, "not_found")
+		}
+	}))
+	t.Cleanup(server.Close)
+	f, err := NewFs(t.Context(), "folders", root, configmap.Simple{"api_host": server.URL, "api_key": b3Key})
+	require.NoError(t, err)
+	fl := f.(*Fs)
+	fl.listWait = noWait
+	return s, fl
+}
+
+func folderRow(id, parent, name string) api.FileInfo {
+	return api.FileInfo{Id: id, ParentId: parent, Name: name, Kind: "folder"}
+}
+
+// A deleted root is an error and stays pinned; once it exists again under
+// another ID the next listing shows it.
+func TestListPRecreatedRoot(t *testing.T) {
+	const newID = b3Right
+	for _, first := range []string{"", "sub"} {
+		t.Run("first listed "+first, func(t *testing.T) {
+			s, f := newFolderServer(t, "above/top", folderRow(b3Mount, "", "above"), folderRow(b3Left, b3Mount, "top"), folderRow(b3Child, b3Left, "sub"))
+			require.NoError(t, f.ListP(t.Context(), "", collectRemotes(new([]string))))
+
+			for _, rows := range [][]api.FileInfo{{folderRow(b3Mount, "", "above")}, nil} {
+				s.set(rows...)
+				require.ErrorIs(t, f.ListP(t.Context(), "", collectRemotes(new([]string))), fs.ErrorDirNotFound)
+				err := f.ListP(t.Context(), "sub", collectRemotes(new([]string)))
+				require.ErrorIs(t, err, errRootMissing)
+				require.NotErrorIs(t, err, fs.ErrorDirNotFound)
+				require.NotErrorIs(t, err, fs.ErrorObjectNotFound)
+				id, _ := f.dirCache.Get("")
+				require.Equal(t, b3Left, id)
+				for _, remote := range []string{"file", "sub/file", "new/file"} {
+					_, err = f.Put(t.Context(), strings.NewReader("data"), object.NewStaticObjectInfo(remote, time.Now(), 4, true, nil, nil))
+					require.Error(t, err)
+				}
+				require.Error(t, f.Mkdir(t.Context(), "new"))
+				require.Empty(t, s.posts, "created a folder for a missing root")
+			}
+
+			s.set(folderRow(b3Mount, "", "above"), folderRow(newID, b3Mount, "top"), folderRow(b3Resource, newID, "sub"), folderRow(b3Key, b3Resource, "below"))
+			var got []string
+			require.NoError(t, f.ListP(t.Context(), first, collectRemotes(&got)))
+			want := map[string][]string{"": {"sub"}, "sub": {"sub/below"}}
+			assert.Equal(t, want[first], got)
+			id, _ := f.dirCache.Get("")
+			assert.Equal(t, newID, id)
+			require.ErrorIs(t, f.ListP(t.Context(), "gone", collectRemotes(new([]string))), fs.ErrorDirNotFound)
+		})
+	}
+}
+
+// Only a 404 for the root itself, or on the way to it, says that it is missing.
+func TestListPRootLookupErrors(t *testing.T) {
+	above, top, sub := folderRow(b3Mount, "", "above"), folderRow(b3Left, b3Mount, "top"), folderRow(b3Child, b3Left, "sub")
+	for _, tc := range []struct {
+		name, root, dir string
+		deny            map[string]int
+		want            error
+	}{
+		{"404 on the way to the root", "above/top", "", map[string]int{"list " + b3Left: 404, "find " + b3Mount: 404}, fs.ErrorDirNotFound},
+		{"refused on the way to the root", "above/top", "", map[string]int{"list " + b3Left: 404, "find " + b3Mount: 403}, fs.ErrorPermissionDenied},
+		{"404 below the root", "above/top", "sub/below", map[string]int{"find " + b3Child: 404}, fs.ErrorObjectNotFound},
+		{"refused in the root", "above/top", "gone", map[string]int{"list " + b3Resource: 404, "find " + b3Left: 403}, fs.ErrorPermissionDenied},
+		{"account root", "", "", map[string]int{"list ": 404}, fs.ErrorDirNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newFolderServer(t, tc.root, above, top, sub)
+			f.dirCache.Put("gone", b3Resource)
+			s.set(above, top, sub)
+			s.deny = tc.deny
+			require.ErrorIs(t, f.ListP(t.Context(), tc.dir, collectRemotes(new([]string))), tc.want)
+			if tc.root == "" {
+				assert.Equal(t, []string{"list "}, s.requests)
+			}
+		})
+	}
+}
+
+// A root that a fresh lookup finds under the same ID is not forgotten.
+func TestListPFoundRootIsNotMissing(t *testing.T) {
+	s, f := newFolderServer(t, "top", folderRow(b3Left, "", "top"))
+	f.dirCache.Put("sub", b3Child)
+	s.fail = map[string]int{b3Left: 1}
+	require.NoError(t, f.ListP(t.Context(), "", collectRemotes(new([]string))))
+	_, ok := f.dirCache.Get("sub")
+	assert.True(t, ok)
+	s.fail[b3Left] = 1 << 30
+	require.ErrorIs(t, f.ListP(t.Context(), "", collectRemotes(new([]string))), dircache.ErrNamespaceChanged)
+}
+
+// A root that was never found is looked up once.
+func TestListPUnknownRoot(t *testing.T) {
+	s, f := newFolderServer(t, "top")
+	s.set()
+	require.ErrorIs(t, f.ListP(t.Context(), "", collectRemotes(new([]string))), fs.ErrorDirNotFound)
+	assert.Equal(t, []string{"find "}, s.requests)
+}
+
+// An event that arrives while a folder is created does not fail the operation,
+// and no folder is created twice.
+func TestCreateFolderCrossedByEvent(t *testing.T) {
+	own := func(f *Fs, row api.FileInfo) {
+		parent := row.ParentId
+		event := api.EventEnvelope{ResourceID: row.Id, After: json.RawMessage(b3Location(parent, row.Name))}
+		event.Payload.Kind, event.Payload.Status = "folder", "active"
+		f.orderedEventChange("file.created", event)
+	}
+	other := func(f *Fs, _ api.FileInfo) {
+		own(f, folderRow(b3Mount, b3Left, "other"))
+	}
+	everything := func(f *Fs, _ api.FileInfo) { f.dirCache.InvalidateNamespace(nil) }
+	late := func(f *Fs, row api.FileInfo) {
+		if row.Name == "b" {
+			own(f, folderRow(b3Child, b3Left, "a"))
+		}
+	}
+	ops := map[string]func(f *Fs) error{
+		"mkdir": func(f *Fs) error { return f.Mkdir(t.Context(), "a/b") },
+		"copy": func(f *Fs) error {
+			_, err := f.Copy(t.Context(), &Object{fs: f, remote: "file", id: "file-id", name: "file", parentId: b3Left}, "a/b/file")
+			return err
+		},
+	}
+	for name, event := range map[string]func(*Fs, api.FileInfo){"own": own, "other": other, "everything": everything, "first during second": late} {
+		for op, run := range ops {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				s, f := newFolderServer(t, "top", folderRow(b3Left, "", "top"))
+				s.onCreate = func(row api.FileInfo) { event(f, row) }
+				require.NoError(t, run(f))
+				assert.Equal(t, []string{"a", "b"}, s.posts)
+			})
+		}
+	}
 }

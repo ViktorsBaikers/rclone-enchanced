@@ -1,9 +1,11 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -294,12 +296,28 @@ func TestKnownRootIsNotEmptyAfterError(t *testing.T) {
 				require.NoError(t, err)
 				require.NotEmpty(t, items)
 			}
+			var logged bytes.Buffer
+			fs.SetLogger(slog.NewTextHandler(&logged, nil))
+			t.Cleanup(func() { fs.SetLogger(slog.Default().Handler()) })
+			if tc.root != "" {
+				c.replace(b3VFSRow(b3Other, "", "other", "folder"))
+			}
 			c.fail(tc.parent, http.StatusNotFound)
 			v.FlushDirCache()
 			for range 2 {
 				_, err := v.ReadDir("")
-				require.ErrorIs(t, err, fs.ErrorDirNotFound)
+				require.ErrorIs(t, err, errRootMissing)
+				require.NotErrorIs(t, err, fs.ErrorDirNotFound)
+				_, err = v.Stat("a/old-a")
+				require.ErrorIs(t, err, errRootMissing)
+				require.NotErrorIs(t, err, ENOENT)
 			}
+			fs.SetLogger(slog.Default().Handler())
+			require.Contains(t, logged.String(), "Dir.ReadDir failed: root folder of the mount is missing on the server")
+			c.replace(b3VFSNestedRows(false)...)
+			c.fail(tc.parent, http.StatusForbidden)
+			_, err := v.ReadDir("")
+			require.ErrorIs(t, err, fs.ErrorPermissionDenied)
 			c.fail("", 0)
 			items, err := v.ReadDir("")
 			require.NoError(t, err)
@@ -415,4 +433,66 @@ func TestVanishedRootWithoutFoldersIsEmpty(t *testing.T) {
 	items, err := v.ReadDir("")
 	require.NoError(t, err)
 	require.Empty(t, items)
+}
+
+// A write-back that comes due while the root is missing on the server neither
+// creates the root again nor loses the file.
+func TestWritebackDoesNotRecreateMissingRoot(t *testing.T) {
+	var missing atomic.Bool
+	var folders atomic.Int32
+	attempts := make(chan string, 100)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		var reply api.ReadMetadataResponse
+		switch {
+		case r.URL.Path == "/api/v1/me":
+			_, _ = w.Write([]byte(`{"userId":1}`))
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files" && q.Get("parentId") == "":
+			if !missing.Load() {
+				reply.Files = []api.FileInfo{b3VFSRow(b3A, "", "a", "folder")}
+			}
+			_ = json.NewEncoder(w).Encode(reply)
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files" && !missing.Load():
+			_ = json.NewEncoder(w).Encode(reply)
+			return
+		case r.URL.Path == "/api/v1/folders":
+			folders.Add(1)
+		case q.Get("name") == "new":
+			attempts <- q.Get("parentId")
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"not found"}}`))
+	}))
+	t.Cleanup(server.Close)
+	ctx, ci := fs.AddConfig(t.Context())
+	ci.LowLevelRetries = 2
+	f, err := teldrive.NewFs(ctx, server.Listener.Addr().String(), "a", configmap.Simple{"api_host": server.URL, "api_key": "vfs-fixture-key"})
+	require.NoError(t, err)
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeWrites
+	opt.WriteBack = fs.Duration(10 * time.Millisecond)
+	v := New(ctx, f, &opt)
+	t.Cleanup(v.Shutdown)
+	v.dirReadWait = func(time.Duration) {}
+	_, err = v.ReadDir("")
+	require.NoError(t, err)
+	fd, err := v.Create("new")
+	require.NoError(t, err)
+	_, err = fd.WriteString("data")
+	require.NoError(t, err)
+	missing.Store(true)
+	v.root.mu.Lock()
+	v.root.read = time.Time{}
+	v.root.mu.Unlock()
+	_, err = v.ReadDir("")
+	require.ErrorIs(t, err, errRootMissing)
+	require.NoError(t, fd.Close())
+	// The second attempt starts only after the first failed.
+	for range 2 {
+		require.Equal(t, b3A, b3VFSReceive(t, attempts))
+	}
+	require.Zero(t, folders.Load())
+	require.NotNil(t, v.cache.DirtyItem("new"))
 }
