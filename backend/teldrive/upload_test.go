@@ -248,6 +248,10 @@ func TestObjectChunkWriterAbortDeletesSession(t *testing.T) {
 			called = true
 			assert.Equal(t, http.MethodDelete, r.Method)
 			assert.Equal(t, "/api/v1/uploads/upload", r.URL.Path)
+			if status == http.StatusNotFound {
+				apiErrorReply(w, status, "not_found")
+				return
+			}
 			w.WriteHeader(status)
 		})
 		writer := &objectChunkWriter{o: o, uploadInfo: &uploadInfo{uploadID: "upload"}}
@@ -842,7 +846,8 @@ func TestB2ParentFailurePropagation(t *testing.T) {
 		{503, `{"error":{"code":"upload_parent_unavailable"}}`, true, nil},
 		{401, `{}`, false, fs.ErrorPermissionDenied},
 		{403, `{}`, false, fs.ErrorPermissionDenied},
-		{404, `{}`, false, fs.ErrorObjectNotFound},
+		{404, `{}`, true, nil},
+		{404, `{"error":{"code":"not_found"}}`, false, fs.ErrorObjectNotFound},
 		{412, `{}`, false, fs.ErrorImmutableModified},
 		{409, `{"error":`, true, nil},
 		{409, `not json`, false, nil},

@@ -451,13 +451,20 @@ func (f *Fs) discoverGuarded(ctx context.Context) (string, error) {
 	}
 	opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/uploads/guarded"}
 	var resp *http.Response
+	// An older server has no such route: its 404 or 405 carries no error.code.
+	noRoute := func() bool {
+		return resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed)
+	}
 	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		_, resp, callErr = callUploadResponse[guardedDiscovery](ctx, f.srv, &opts, nil)
+		if noRoute() {
+			return false, callErr
+		}
 		return shouldRetry(ctx, resp, callErr)
 	})
 	if err != nil {
-		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+		if noRoute() {
 			return "", errors.Join(errGuardedUnavailable, err)
 		}
 		return "", err

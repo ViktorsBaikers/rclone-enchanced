@@ -190,7 +190,7 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 	}
 	err := w.o.fs.pacer.CallRetryAfter(cleanupCtx, func() (bool, error) {
 		resp, err := w.o.fs.srv.Call(cleanupCtx, &opts)
-		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict) {
+		if resp != nil && (resp.StatusCode == http.StatusNotFound && errors.Is(err, fs.ErrorObjectNotFound) || resp.StatusCode == http.StatusConflict) {
 			return false, nil
 		}
 		return shouldRetry(cleanupCtx, resp, err)

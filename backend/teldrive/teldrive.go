@@ -335,6 +335,13 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("TelDrive API error %d", e.StatusCode)
 }
 
+// foreignMissing reports a 404 or 410 without TelDrive's error.code. A proxy
+// can send one while TelDrive restarts, so it does not prove that a file or
+// folder is missing.
+func (e *apiError) foreignMissing() bool {
+	return e.Code == "" && (e.StatusCode == http.StatusNotFound || e.StatusCode == http.StatusGone)
+}
+
 func (e *apiError) Unwrap() error {
 	if e == nil {
 		return nil
@@ -344,7 +351,9 @@ func (e *apiError) Unwrap() error {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		statusErr = fs.ErrorPermissionDenied
 	case http.StatusNotFound, http.StatusGone:
-		statusErr = fs.ErrorObjectNotFound
+		if !e.foreignMissing() {
+			statusErr = fs.ErrorObjectNotFound
+		}
 	case http.StatusPreconditionFailed:
 		statusErr = fs.ErrorImmutableModified
 	}
@@ -438,6 +447,9 @@ func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, err
 		if delay, ok := retryAfter(resp); ok {
 			return true, pacer.RetryAfterError(err, delay)
 		}
+	}
+	if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.foreignMissing() {
+		return true, err
 	}
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
 }
@@ -640,16 +652,11 @@ func (f *Fs) getFileShares(ctx context.Context, id string) ([]api.FileShare, err
 			Method: "GET", Path: "/api/v1/files/" + id + "/shares", Parameters: parameters,
 		}
 		var page api.FileSharePage
-		var resp *http.Response
 		err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-			var callErr error
-			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
+			resp, callErr := f.srv.CallJSON(ctx, &opts, nil, &page)
 			return shouldRetry(ctx, resp, callErr)
 		})
 		if err != nil {
-			if resp != nil && resp.StatusCode == http.StatusNotFound {
-				return nil, fs.ErrorObjectNotFound
-			}
 			return nil, err
 		}
 		shares = append(shares, page.Items...)

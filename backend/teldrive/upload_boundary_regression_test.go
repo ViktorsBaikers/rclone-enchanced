@@ -109,7 +109,7 @@ func TestB2UploadErrorCauses(t *testing.T) {
 		name     string
 		status   int
 		sentinel error
-	}{{"unauthorized", 401, fs.ErrorPermissionDenied}, {"forbidden", 403, fs.ErrorPermissionDenied}, {"missing", 404, fs.ErrorObjectNotFound}, {"immutable", 412, fs.ErrorImmutableModified}} {
+	}{{"unauthorized", 401, fs.ErrorPermissionDenied}, {"forbidden", 403, fs.ErrorPermissionDenied}, {"immutable", 412, fs.ErrorImmutableModified}} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := errorHandler(&http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(`{"error":`))})
 			require.ErrorIs(t, err, tc.sentinel)
