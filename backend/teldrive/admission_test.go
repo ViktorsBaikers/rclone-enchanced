@@ -1776,10 +1776,10 @@ func b2DiscoveryCase(t *testing.T, mode string) {
 		admissionSourcePath(source), canonicalAdmissionPath(x.f.root, target)}
 	commandAdmissions.Lock()
 	selected := scope.entries[identity]
-	requestedIndex := len(scope.destinations[admissionDestination{identity.remote, identity.source, identity.requestedTarget}])
+	_, indexed := scope.live[selected]
 	commandAdmissions.Unlock()
 	require.NotNil(t, selected)
-	require.NotZero(t, requestedIndex)
+	require.True(t, indexed)
 	original := selected.snapshot()
 	if firstPresent {
 		require.Contains(t, x.copyRequests, original.key)
@@ -2087,7 +2087,7 @@ func b2RawDiscoveryCase(t *testing.T, mode string) {
 				commandAdmissions.Lock()
 				defer commandAdmissions.Unlock()
 				_, retained := commandAdmissions.scopes[admissionScopeKey{"transient", firstID}]
-				return !retained && firstScope.closed && len(firstScope.destinations) == 0
+				return !retained && firstScope.closed && len(firstScope.live) == 0
 			}, time.Second, time.Millisecond)
 			f.scopeID = 0
 			_, err := run()
@@ -2122,7 +2122,7 @@ func b2RawDiscoveryCase(t *testing.T, mode string) {
 		commandAdmissions.Lock()
 		defer commandAdmissions.Unlock()
 		_, retained := commandAdmissions.scopes[admissionScopeKey{"transient", f.scopeID}]
-		return !retained && f.scope != nil && f.scope.closed && len(f.scope.entries) == 0 && len(f.scope.destinations) == 0
+		return !retained && f.scope != nil && f.scope.closed && len(f.scope.entries) == 0 && len(f.scope.live) == 0
 	}, time.Second, time.Millisecond)
 }
 
@@ -2166,7 +2166,7 @@ func b2UnscopedCopyFailure(t *testing.T) {
 		require.Eventually(t, func() bool {
 			commandAdmissions.Lock()
 			defer commandAdmissions.Unlock()
-			return scope.closed && len(scope.entries) == 0 && len(scope.destinations) == 0
+			return scope.closed && len(scope.entries) == 0 && len(scope.live) == 0
 		}, time.Second, time.Millisecond)
 	}
 	body, err := os.ReadFile(file)
@@ -2201,7 +2201,7 @@ func b2UnscopedUploadFailure(t *testing.T) {
 		require.Eventually(t, func() bool {
 			commandAdmissions.Lock()
 			defer commandAdmissions.Unlock()
-			return scope.closed && len(scope.entries) == 0 && len(scope.destinations) == 0
+			return scope.closed && len(scope.entries) == 0 && len(scope.live) == 0
 		}, time.Second, time.Millisecond)
 	}
 	body, err := os.ReadFile(file)
@@ -2238,7 +2238,7 @@ func b2UnscopedStreamControl(t *testing.T, stream bool) {
 				commandAdmissions.Lock()
 				defer commandAdmissions.Unlock()
 				_, retained := commandAdmissions.scopes[key]
-				return !retained && scope.closed && len(scope.entries) == 0 && len(scope.destinations) == 0
+				return !retained && scope.closed && len(scope.entries) == 0 && len(scope.live) == 0
 			}, time.Second, time.Millisecond)
 		}
 	}

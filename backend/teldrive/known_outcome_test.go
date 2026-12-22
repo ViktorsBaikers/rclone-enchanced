@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -573,7 +574,7 @@ func TestConcurrentStreamsSameName(t *testing.T) {
 				scope, err := admissionScopeForContext(ctx)
 				require.NoError(t, err)
 				commandAdmissions.Lock()
-				kept := len(scope.entries) + len(scope.destinations)
+				kept := len(scope.entries) + len(scope.live)
 				commandAdmissions.Unlock()
 				require.Zero(t, kept)
 				requireWrapped(ctx, t, f, map[string][]byte{"file": data("c")})
@@ -895,6 +896,69 @@ func TestEqualFileIsNotVerified(t *testing.T) {
 				s.mu.Unlock()
 				requireWrapped(ctx, t, dst, text(map[string]string{"b": "strangers"}))
 			})
+		})
+	}
+}
+
+// The checks before a delete or move look at unfinished files only, however
+// many files the command has transferred.
+func TestFinishedFilesLeaveIndex(t *testing.T) {
+	eachGuard(t, func(t *testing.T, guarded bool) {
+		live := func(ctx context.Context) (targets []string) {
+			scope, err := admissionScopeForContext(ctx)
+			require.NoError(t, err)
+			commandAdmissions.Lock()
+			defer commandAdmissions.Unlock()
+			for entry := range scope.live {
+				targets = append(targets, entry.effectiveTarget)
+			}
+			return targets
+		}
+		ctx, s, dir, dst, src := heldSync(t, guarded, nil)
+		s.mu.Lock()
+		s.refuse = func(name string) int { return map[string]int{"refused": http.StatusForbidden}[name] }
+		s.mu.Unlock()
+		heldWrite(t, dir, "sent", 2000, "sent")
+		heldWrite(t, dir, "refused", 2000, "refused")
+		require.Error(t, retryPass(ctx, dst, src))
+		require.NoError(t, operations.CopyFile(ctx, dst, dst, "copied", "sent"))
+		require.Equal(t, []string{"dst/d/b"}, live(ctx))
+		requireWrapped(ctx, t, dst, text(map[string]string{"d/b": "foreign", "extra": "extra", "sent": "sent", "copied": "sent"}))
+	})
+}
+
+// finishedFiles registers n files that this command has transferred.
+func finishedFiles(ctx context.Context, tb testing.TB, f *Fs, n int) {
+	for i := range n {
+		src := object.NewMemoryObject("d"+strconv.Itoa(i/1000)+"/file"+strconv.Itoa(i), time.Unix(2000, 0), nil)
+		intent := fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: src, Destination: f, DestinationRemote: src.Remote()})
+		admission, err := f.selectUploadAdmission(intent, "upload", src, src.Remote(), src.Remote(), [32]byte{})
+		require.NoError(tb, err)
+		require.NoError(tb, admission.FreezeRequest(ctx, api.UploadCreateRequest{Name: path.Base(src.Remote())}))
+		admission.finish(true)
+	}
+}
+
+// BenchmarkCheckHeld measures the check before each delete, rmdir and move.
+func BenchmarkCheckHeld(b *testing.B) {
+	for _, n := range []int{1000, 100000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			ctx, ci := fs.AddConfig(b.Context())
+			ci.CommandRunID = fs.NewCommandRunID()
+			f := &Fs{name: "bench", root: "dst"}
+			_, err := admissionScopeForContext(ctx) // drops the entries of the last run
+			require.NoError(b, err)
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			finishedFiles(ctx, b, f, n)
+			runtime.GC()
+			runtime.ReadMemStats(&after)
+			for b.Loop() {
+				require.NoError(b, f.checkHeld(ctx, "other/file", false))
+				require.NoError(b, f.reconcileAdmissions(ctx, f, "other/file", "other/moved", false))
+			}
+			b.ReportMetric(float64(after.HeapAlloc-before.HeapAlloc)/float64(n), "B/file")
 		})
 	}
 }

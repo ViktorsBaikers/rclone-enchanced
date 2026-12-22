@@ -78,14 +78,15 @@ type uploadAdmission struct {
 	store              fs.UploadAdmissionStore
 	durable            fs.UploadAdmissionState
 	guarded            *guardedIntent
-	wrapped            bool   // the upload of a wrapping remote: never resumed, never guarded
-	finished           bool   // the outcome is known, so the next attempt is a new request
-	stored             bool   // finished with success
-	createSent         bool   // so a refusal may not be the answer to the only request
-	completes          int    // completions sent without a known outcome
-	users              int    // attempts that prepared this upload
-	copied             bool   // a finished copy: the same copy again replays its receipt
-	forget             func() // drops the entry of a finished stream, so a mount does not keep one per file
+	wrapped            bool // the upload of a wrapping remote: never resumed, never guarded
+	finished           bool // the outcome is known, so the next attempt is a new request
+	stored             bool // finished with success
+	createSent         bool // so a refusal may not be the answer to the only request
+	completes          int  // completions sent without a known outcome
+	users              int  // attempts that prepared this upload
+	copied             bool // a finished copy: the same copy again replays its receipt
+	stream             bool // has no intent, so its entry is dropped when it finishes: a mount must not keep one per file
+	scope              *admissionScope
 }
 
 type admissionSnapshot struct {
@@ -105,18 +106,12 @@ type admissionScopeKey struct {
 	id   uint64
 }
 
-type admissionDestination struct {
-	remote [32]byte
-	source [32]byte
-	target string
-}
-
 type admissionScope struct {
-	entries      map[admissionIdentity]*uploadAdmission
-	destinations map[admissionDestination]map[admissionIdentity]*uploadAdmission
-	ready        chan struct{}
-	closed       bool
-	err          error
+	entries map[admissionIdentity]*uploadAdmission
+	live    map[*uploadAdmission]struct{} // the entries that are not finished, the only ones that can hold a file
+	ready   chan struct{}
+	closed  bool
+	err     error
 }
 
 // One registry owns all ephemeral entries. Live jobs are never evicted by age.
@@ -176,7 +171,7 @@ func admissionScopeForContext(ctx context.Context) (*admissionScope, error) {
 			}
 		}
 		scope = &admissionScope{entries: make(map[admissionIdentity]*uploadAdmission),
-			destinations: make(map[admissionDestination]map[admissionIdentity]*uploadAdmission), ready: make(chan struct{})}
+			live: make(map[*uploadAdmission]struct{}), ready: make(chan struct{})}
 		commandAdmissions.scopes[key] = scope
 		commandAdmissions.Unlock()
 		var err error
@@ -185,7 +180,7 @@ func admissionScopeForContext(ctx context.Context) (*admissionScope, error) {
 				commandAdmissions.Lock()
 				scope.closed = true
 				scope.entries = nil
-				scope.destinations = nil
+				scope.live = nil
 				delete(commandAdmissions.scopes, key)
 				commandAdmissions.Unlock()
 			})
@@ -197,7 +192,7 @@ func admissionScopeForContext(ctx context.Context) (*admissionScope, error) {
 			context.AfterFunc(lifetime, func() {
 				commandAdmissions.Lock()
 				scope.closed = true
-				scope.entries, scope.destinations = nil, nil
+				scope.entries, scope.live = nil, nil
 				delete(commandAdmissions.scopes, key)
 				commandAdmissions.Unlock()
 			})
@@ -474,30 +469,10 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	scope.entries[identity] = selected
 	// Index pending selections too; a snapshot becomes admitted atomically when
 	// FreezeRequest/SelectUploadID publishes its immutable request under entry.mu.
-	for _, target := range []string{identity.requestedTarget, effective} {
-		key := admissionDestination{identity.remote, identity.source, target}
-		if scope.destinations[key] == nil {
-			scope.destinations[key] = make(map[admissionIdentity]*uploadAdmission)
-		}
-		scope.destinations[key][identity] = selected
-	}
-	if _, intent := fs.UploadAdmissionIntentFromContext(ctx); !intent {
-		selected.forget = func() {
-			commandAdmissions.Lock()
-			defer commandAdmissions.Unlock()
-			if scope.entries[identity] != selected {
-				return
-			}
-			delete(scope.entries, identity)
-			for _, target := range []string{identity.requestedTarget, effective} {
-				key := admissionDestination{identity.remote, identity.source, target}
-				delete(scope.destinations[key], identity)
-				if len(scope.destinations[key]) == 0 {
-					delete(scope.destinations, key)
-				}
-			}
-		}
-	}
+	scope.live[selected] = struct{}{}
+	selected.scope = scope
+	_, intent := fs.UploadAdmissionIntentFromContext(ctx)
+	selected.stream = !intent
 	return selected, nil
 }
 
@@ -510,8 +485,20 @@ func (a *uploadAdmission) finish(stored bool) {
 	a.mu.Lock()
 	a.finished, a.stored = true, stored
 	a.mu.Unlock()
-	if a.forget != nil {
-		a.forget()
+	a.leave(a.stream)
+}
+
+// leave takes a finished entry out of the index of its scope, and out of the
+// scope if it is not needed again.
+func (a *uploadAdmission) leave(forget bool) {
+	if a.scope == nil {
+		return
+	}
+	commandAdmissions.Lock()
+	defer commandAdmissions.Unlock()
+	delete(a.scope.live, a)
+	if forget && a.scope.entries[a.identity] == a {
+		delete(a.scope.entries, a.identity)
 	}
 }
 
@@ -529,8 +516,9 @@ func (a *uploadAdmission) isCopied() bool {
 
 func (a *uploadAdmission) setCopied(copied bool) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.finished, a.stored, a.copied = true, copied, copied
+	a.mu.Unlock()
+	a.leave(false)
 }
 
 func (a *uploadAdmission) addUser() {
@@ -883,8 +871,8 @@ func (f *Fs) checkHeld(ctx context.Context, remote string, subtree bool) error {
 	target := canonicalAdmissionPath(f.root, remote)
 	var affected []*uploadAdmission
 	commandAdmissions.Lock()
-	for identity, entry := range scope.entries {
-		if identity.remote != self || entry.forget != nil {
+	for entry := range scope.live {
+		if entry.identity.remote != self || entry.stream {
 			continue
 		}
 		if entry.effectiveTarget == target || subtree && admissionPathContains(target, entry.effectiveTarget) {
@@ -957,7 +945,8 @@ func (f *Fs) reconcileAdmissionTarget(ctx context.Context, source fs.Info, sourc
 	}
 	var affected []*uploadAdmission
 	{
-		for identity, entry := range scope.entries {
+		for entry := range scope.live {
+			identity := entry.identity
 			if identity.remote != remote {
 				continue
 			}
@@ -1167,32 +1156,32 @@ func (f *Fs) reconcileDiscovery(ctx context.Context, destinationRemote string, s
 		commandAdmissions.Unlock()
 		return refuse(errAdmissionUnresolved)
 	}
-	affected := make(map[admissionIdentity]*uploadAdmission)
-	for key, entries := range scope.destinations {
-		if key.remote != remote || key.source != sourceID {
+	var affected []*uploadAdmission
+	for entry := range scope.live {
+		identity := entry.identity
+		if identity.remote != remote || identity.source != sourceID {
 			continue
 		}
-		if key.target != target && !(subtree && admissionPathContains(target, key.target)) {
+		if identity.requestedTarget != target && entry.effectiveTarget != target &&
+			!(subtree && (admissionPathContains(target, identity.requestedTarget) || admissionPathContains(target, entry.effectiveTarget))) {
 			continue
 		}
-		for identity, entry := range entries {
-			if exact != nil && identity.sourcePath != canonicalAdmissionPath(source.Root(), *exact) {
-				continue
-			}
-			if !admissionPathContains(sourceRoot, identity.sourcePath) {
-				continue
-			}
-			affected[identity] = entry
+		if exact != nil && identity.sourcePath != canonicalAdmissionPath(source.Root(), *exact) {
+			continue
 		}
+		if !admissionPathContains(sourceRoot, identity.sourcePath) {
+			continue
+		}
+		affected = append(affected, entry)
 	}
 	commandAdmissions.Unlock()
-	for identity, entry := range affected {
+	for _, entry := range affected {
 		if exact == nil {
 			owner, ok := source.(fs.Fs)
 			if !ok {
 				return refuse(errAdmissionUnresolved)
 			}
-			sourceRemote := strings.TrimPrefix(strings.TrimPrefix(identity.sourcePath, sourceRoot), "/")
+			sourceRemote := strings.TrimPrefix(strings.TrimPrefix(entry.identity.sourcePath, sourceRoot), "/")
 			current, err := owner.NewObject(context.WithValue(ctx, admissionSourceReadKey{}, true), sourceRemote)
 			if errors.Is(err, fs.ErrorObjectNotFound) && !fs.IsUploadAdmissionError(err) {
 				continue
