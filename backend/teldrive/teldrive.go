@@ -1494,7 +1494,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		fs.Debugf(nil, "Can't move - not same remote type: %T", src)
 		return nil, fs.ErrorCantMove
 	}
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+	if intent, ok := admissionIntent(ctx); ok {
 		primary, usable := intent.Destination.(*Fs)
 		if !usable || intent.Source == nil {
 			return nil, &fs.UploadAdmissionError{Err: errAdmissionUnresolved}
@@ -1698,6 +1698,14 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 }
 
 func (o *Object) Remove(ctx context.Context) error {
+	if intent, ok := admissionIntent(ctx); ok {
+		// A move deletes its destination first; do not if Move will refuse it.
+		if source, ok := intent.Source.(*Object); ok && source.id != o.id {
+			if err := o.fs.reconcileAdmissions(ctx, source.fs, source.remote, o.remote, false); err != nil {
+				return &fs.UploadAdmissionError{Err: err}
+			}
+		}
+	}
 	opts := rest.Opts{Method: "DELETE", Path: "/api/v1/files/" + o.id, NoResponse: true}
 	return o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := o.fs.srv.Call(ctx, &opts)
@@ -1899,7 +1907,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		Path, FileID string
 	}{srcObj.fs.admissionRemoteIdentity(), admissionSourcePath(srcObj), srcObj.id})
 	requestedRemote := remote
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+	if intent, ok := admissionIntent(ctx); ok {
 		requestedRemote = intent.DestinationRemote
 	}
 	admission, err := f.selectUploadAdmission(ctx, "copy", src, requestedRemote, remote, transport)
@@ -1942,6 +1950,11 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
 		return shouldRetry(ctx, resp, err)
 	})
+	var status *apiError
+	if admission.wrapped && errors.As(err, &status) && status.StatusCode == http.StatusConflict {
+		// The copy never replaces a file, so send the contents instead.
+		return nil, fs.ErrorCantCopy
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1949,7 +1962,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, err
 	}
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+	if intent, ok := admissionIntent(ctx); ok {
 		if err := f.verifyAdmissionCopy(ctx, intent.Source, result); err != nil {
 			return nil, &fs.UploadAdmissionError{Err: err}
 		}

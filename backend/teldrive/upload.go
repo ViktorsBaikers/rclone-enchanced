@@ -168,7 +168,7 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 
 func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.ObjectInfo) (*uploadInfo, error) {
 	requestedRemote := remote
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+	if intent, ok := admissionIntent(ctx); ok {
 		requestedRemote = intent.DestinationRemote
 	}
 	admission, err := o.fs.selectUploadAdmission(ctx, "upload", src, requestedRemote, remote, [32]byte{})
@@ -181,7 +181,9 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	}
 	defer release()
 	selected := admission.snapshot()
-	if o.fs.opt.GuardedUpload {
+	if o.fs.opt.GuardedUpload && admission.wrapped {
+		o.fs.noteUnguardedWrapper()
+	} else if o.fs.opt.GuardedUpload {
 		return o.prepareGuardedUpload(ctx, admission, selected, remote, src)
 	}
 	if selected.request == nil {
@@ -205,7 +207,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 			Size: selected.source.Size, MimeType: selected.source.MIME, ModTime: selected.source.ModTime,
 			Encryption: o.fs.opt.EncryptFiles, ConflictPolicy: "replace", PreferredPartSize: int64(o.fs.opt.ChunkSize),
 		}
-		if existingParent {
+		if existingParent && !admission.wrapped {
 			resumed, err := o.findResumableUpload(ctx, request, leaf, directoryID, admission)
 			if err != nil {
 				return nil, err
@@ -831,12 +833,14 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	if err != nil {
 		return nil, err
 	}
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+	if intent, ok := admissionIntent(ctx); ok {
 		if err := verifyAdmissionUploadSource(ctx, intent.Source, manifest); err != nil {
 			return nil, err
 		}
-	} else if err := info.verifyLocalSource(ctx, manifest); err != nil {
-		return nil, err
+	} else if !wrappedIntent(ctx) { // the bytes sent need not be those of a local source
+		if err := info.verifyLocalSource(ctx, manifest); err != nil {
+			return nil, err
+		}
 	}
 	if info.completedHash != "" && (manifest.Hash == nil || !strings.EqualFold(info.completedHash, manifest.Hash.Value)) {
 		return nil, errCommittedConflict

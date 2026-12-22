@@ -132,6 +132,19 @@ func (f *Fs) GuardedWriteEnabled() bool {
 	return f.opt.GuardedUpload
 }
 
+// unguardedWrappers holds the names of remotes whose NOTICE was logged. One
+// command or mount can open a remote several times.
+var unguardedWrappers sync.Map
+
+// noteUnguardedWrapper says once per remote that uploads of a wrapping remote
+// are not guarded. The guard keeps the version that the writer saw across
+// retries and a journal, and a wrapping remote passes on neither.
+func (f *Fs) noteUnguardedWrapper() {
+	if _, logged := unguardedWrappers.LoadOrStore(f.name, true); !logged {
+		fs.Logf(nil, "%s: guarded upload does not apply to uploads through a wrapping remote, sending them unguarded", f.name)
+	}
+}
+
 // partOrigin is the exact origin which receives guarded part bodies.
 func (f *Fs) partOrigin() string {
 	if f.opt.UploadHost != "" {

@@ -76,6 +76,7 @@ type uploadAdmission struct {
 	store              fs.UploadAdmissionStore
 	durable            fs.UploadAdmissionState
 	guarded            *guardedIntent
+	wrapped            bool // the upload of a wrapping remote: never resumed, never guarded
 }
 
 type admissionSnapshot struct {
@@ -304,6 +305,45 @@ func commandAdmissionRun(ctx context.Context) uint64 {
 	return fs.GetConfig(ctx).CommandRunID
 }
 
+// wrappedIntent reports an intent whose destination is another remote that
+// stores its objects here. Its source, name, size and hash describe the
+// logical file, so they must not be compared with an object of this backend.
+func wrappedIntent(ctx context.Context) bool {
+	intent, ok := fs.UploadAdmissionIntentFromContext(ctx)
+	if !ok || intent.Destination == nil {
+		return false
+	}
+	_, plain := intent.Destination.(*Fs)
+	return !plain
+}
+
+// admissionIntent returns the transfer intent if it is for this backend.
+func admissionIntent(ctx context.Context) (fs.UploadAdmissionIntent, bool) {
+	if wrappedIntent(ctx) {
+		return fs.UploadAdmissionIntent{}, false
+	}
+	return fs.UploadAdmissionIntentFromContext(ctx)
+}
+
+// admissionStore returns the journal of the transfer if it is for this
+// backend. A wrapping remote can send several objects for one journal.
+func admissionStore(ctx context.Context) (fs.UploadAdmissionStore, bool) {
+	if wrappedIntent(ctx) {
+		return nil, false
+	}
+	return fs.UploadAdmissionStoreFromContext(ctx)
+}
+
+// isWrappedUpload reports whether source comes from a remote that wraps this
+// one. A stream has no intent; then only the owner of source can show it.
+func isWrappedUpload(ctx context.Context, source fs.ObjectInfo) bool {
+	if _, ok := fs.UploadAdmissionIntentFromContext(ctx); ok || source == nil {
+		return wrappedIntent(ctx)
+	}
+	_, ok := source.Fs().(fs.UnWrapper)
+	return ok
+}
+
 // selectUploadAdmission is the single selector for upload and copy. Kind is a
 // transport discriminator: a retained copy vetoes a replacement upload as well.
 func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.ObjectInfo, requestedRemote, effectiveRemote string, transport [32]byte) (*uploadAdmission, error) {
@@ -312,7 +352,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	}
 	logical := source
 	destinationRoot := f.root
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+	if intent, ok := admissionIntent(ctx); ok {
 		primary, usable := intent.Destination.(*Fs)
 		if !usable || primary.admissionRemoteIdentity() != f.admissionRemoteIdentity() || intent.Source == nil {
 			return nil, errAdmissionConflict
@@ -350,7 +390,14 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 		return &uploadAdmission{identity: identity, effectiveTarget: effective, kind: kind, fingerprint: fingerprint,
 			sourceFingerprint: sourceFingerprint, logicalFingerprint: logicalFingerprint}
 	}
-	if store, ok := fs.UploadAdmissionStoreFromContext(ctx); ok {
+	if isWrappedUpload(ctx, source) {
+		// Every attempt can send other bytes, so it shares no key, session or
+		// request with an earlier attempt.
+		selected := newAdmission()
+		selected.key, selected.wrapped = uuid.NewString(), true
+		return selected, nil
+	}
+	if store, ok := admissionStore(ctx); ok {
 		if kind != "upload" {
 			return nil, errAdmissionConflict
 		}
@@ -696,6 +743,9 @@ func (f *Fs) reconcileAdmissionTarget(ctx context.Context, source fs.Info, sourc
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	if wrappedIntent(ctx) {
+		return nil // an earlier stream through the wrapper left an entry that no retry resolves
+	}
 	if store, ok := fs.UploadAdmissionStoreFromContext(ctx); ok {
 		state, request, err := loadDurableAdmission(ctx, store)
 		if err != nil {
@@ -783,14 +833,14 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 	if source == nil {
 		return false, errAdmissionUnresolved
 	}
-	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+	if intent, ok := admissionIntent(ctx); ok {
 		primary, usable := intent.Destination.(*Fs)
 		if !usable || primary.admissionRemoteIdentity() != f.admissionRemoteIdentity() || intent.Source == nil {
 			return false, errAdmissionConflict
 		}
 		f, source, destinationRemote = primary, intent.Source, intent.DestinationRemote
 	}
-	if store, ok := fs.UploadAdmissionStoreFromContext(ctx); ok {
+	if store, ok := admissionStore(ctx); ok {
 		state, request, err := loadDurableAdmission(ctx, store)
 		if err != nil {
 			return false, err
@@ -879,8 +929,8 @@ func (f *Fs) reconcileDiscovery(ctx context.Context, destinationRemote string, s
 	if source == nil {
 		return refuse(errAdmissionUnresolved)
 	}
-	if _, durable := fs.UploadAdmissionStoreFromContext(ctx); durable {
-		intent, ok := fs.UploadAdmissionIntentFromContext(ctx)
+	if _, durable := admissionStore(ctx); durable {
+		intent, ok := admissionIntent(ctx)
 		if !ok || intent.Source == nil {
 			return refuse(errAdmissionUnresolved)
 		}
