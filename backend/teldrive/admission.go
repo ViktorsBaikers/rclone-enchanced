@@ -77,6 +77,7 @@ type uploadAdmission struct {
 	durable            fs.UploadAdmissionState
 	guarded            *guardedIntent
 	wrapped            bool // the upload of a wrapping remote: never resumed, never guarded
+	finished           bool // the outcome is known, so the next attempt is a new request
 }
 
 type admissionSnapshot struct {
@@ -87,6 +88,7 @@ type admissionSnapshot struct {
 	copySourceID string
 	uploadID     string
 	source       admissionSourceFingerprint
+	finished     bool
 }
 
 type admissionScopeKey struct {
@@ -439,7 +441,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	if scope.closed {
 		return nil, errAdmissionUnresolved
 	}
-	if retained := scope.entries[identity]; retained != nil {
+	if retained := scope.entries[identity]; retained != nil && !retained.isFinished() {
 		retained.mu.Lock()
 		defer retained.mu.Unlock()
 		// Only an unfrozen preflight may take ordinary manual-copy fallback.
@@ -505,6 +507,38 @@ func (f *Fs) admitStream(ctx context.Context, source fs.ObjectInfo, remote strin
 	}, nil
 }
 
+// finish records that the outcome of the request is known.
+func (a *uploadAdmission) finish() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.finished = true
+}
+
+func (a *uploadAdmission) isFinished() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.finished
+}
+
+// acquireUploadAdmission selects an admission and waits for its turn to prepare
+// it. If the request finished while this attempt waited, it selects a new one.
+func (f *Fs) acquireUploadAdmission(ctx context.Context, kind string, source fs.ObjectInfo, requestedRemote, effectiveRemote string, transport [32]byte) (*uploadAdmission, func(), error) {
+	for {
+		admission, err := f.selectUploadAdmission(ctx, kind, source, requestedRemote, effectiveRemote, transport)
+		if err != nil {
+			return nil, nil, err
+		}
+		release, err := admission.acquire(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !admission.isFinished() {
+			return admission, release, nil
+		}
+		release()
+	}
+}
+
 // acquire serializes duplicate preparation without holding a mutex over IO.
 func (a *uploadAdmission) acquire(ctx context.Context) (func(), error) {
 	for {
@@ -543,7 +577,7 @@ func cloneAdmissionRequest(request *api.UploadCreateRequest) *api.UploadCreateRe
 func (a *uploadAdmission) snapshot() admissionSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	snapshot := admissionSnapshot{version: a.version, key: a.key, request: cloneAdmissionRequest(a.request), copySourceID: a.copySourceID, uploadID: a.uploadID, source: a.sourceFingerprint}
+	snapshot := admissionSnapshot{version: a.version, key: a.key, request: cloneAdmissionRequest(a.request), copySourceID: a.copySourceID, uploadID: a.uploadID, source: a.sourceFingerprint, finished: a.finished}
 	if a.copyRequest != nil {
 		copy := *a.copyRequest
 		snapshot.copyRequest = &copy
@@ -843,7 +877,7 @@ func (f *Fs) reconcileAdmissionTarget(ctx context.Context, source fs.Info, sourc
 		}
 		snapshot := entry.snapshot()
 		// A selector with no frozen request has not admitted any remote work.
-		if snapshot.request == nil && snapshot.copyRequest == nil {
+		if snapshot.finished || snapshot.request == nil && snapshot.copyRequest == nil {
 			continue
 		}
 		if snapshot.uploadID == "" {
@@ -908,7 +942,7 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 	if closed {
 		return false, errAdmissionUnresolved
 	}
-	if entry == nil {
+	if entry == nil || entry.isFinished() {
 		return false, nil
 	}
 	entry.mu.Lock()
@@ -923,6 +957,9 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 
 func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission) (bool, error) {
 	snapshot := entry.snapshot()
+	if snapshot.finished {
+		return false, nil
+	}
 	if snapshot.request == nil && snapshot.copyRequest == nil {
 		if entry.selectionVersion() != snapshot.version {
 			return false, errAdmissionUnresolved

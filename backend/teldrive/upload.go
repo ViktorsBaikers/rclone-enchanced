@@ -171,11 +171,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	if intent, ok := admissionIntent(ctx); ok {
 		requestedRemote = intent.DestinationRemote
 	}
-	admission, err := o.fs.selectUploadAdmission(ctx, "upload", src, requestedRemote, remote, [32]byte{})
-	if err != nil {
-		return nil, err
-	}
-	release, err := admission.acquire(ctx)
+	admission, release, err := o.fs.acquireUploadAdmission(ctx, "upload", src, requestedRemote, remote, [32]byte{})
 	if err != nil {
 		return nil, err
 	}

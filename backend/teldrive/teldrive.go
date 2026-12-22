@@ -1929,17 +1929,14 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if intent, ok := admissionIntent(ctx); ok {
 		requestedRemote = intent.DestinationRemote
 	}
-	admission, err := f.selectUploadAdmission(ctx, "copy", src, requestedRemote, remote, transport)
-	if err != nil {
-		return nil, err
-	}
-	release, err := admission.acquire(ctx)
+	admission, release, err := f.acquireUploadAdmission(ctx, "copy", src, requestedRemote, remote, transport)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 	selected := admission.snapshot()
-	if selected.copyRequest == nil {
+	fresh := selected.copyRequest == nil
+	if fresh {
 		srcLeaf, srcParentID, err := srcObj.fs.dirCache.FindPath(ctx, src.Remote(), false)
 		if err != nil {
 			return nil, err
@@ -1965,14 +1962,30 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		ExtraHeaders: map[string]string{"Idempotency-Key": selected.key},
 	}
 	var info api.FileInfo
+	attempts := 0
 	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		attempts++
 		resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
 		return shouldRetry(ctx, resp, err)
 	})
 	var status *apiError
-	if admission.wrapped && errors.As(err, &status) && status.StatusCode == http.StatusConflict {
+	conflict := errors.As(err, &status) && status.StatusCode == http.StatusConflict
+	if admission.wrapped && conflict {
 		// The copy never replaces a file, so send the contents instead.
 		return nil, fs.ErrorCantCopy
+	}
+	// After a lost answer a conflict can also mean that the first request still runs.
+	if fresh && attempts == 1 && conflict && status.Code == "conflict" {
+		found, lookupErr := f.findObject(ctx, parentIDOrRoot(selected.copyRequest.ParentId), f.opt.Enc.ToStandardName(selected.copyRequest.Name))
+		if lookupErr != nil {
+			return nil, errors.Join(err, lookupErr)
+		}
+		if len(found) != 0 {
+			admission.finish()
+			if found[0].Kind == "file" {
+				return nil, fs.ErrorCantCopy
+			}
+		}
 	}
 	if err != nil {
 		return nil, err

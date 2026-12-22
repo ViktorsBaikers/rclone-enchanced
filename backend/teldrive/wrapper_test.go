@@ -52,6 +52,9 @@ type wrapServer struct {
 	resumed  int                          // part listings, which only a resumed upload needs
 	failPart func(session, part int) bool // by 1-based session and part
 	loseDone func(session int) bool       // completed, but the client gets only 503
+	copies   map[string]string            // result of each copy by Idempotency-Key, "" for a refusal
+	copyPost func(post int) int           // status sent instead of answering this copy request, 0 for none
+	posts    int                          // copy requests
 }
 
 func newWrapServer(t *testing.T) *wrapServer {
@@ -59,6 +62,7 @@ func newWrapServer(t *testing.T) *wrapServer {
 		moveServer: &moveServer{t: t, files: map[string]*api.FileInfo{}},
 		key:        uuid.NewString(),
 		content:    map[string][]byte{}, sessions: map[string]*wrapSession{},
+		copies: map[string]string{},
 	}
 	server := httptest.NewServer(s)
 	t.Cleanup(server.Close)
@@ -117,12 +121,27 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer s.mu.Unlock()
 		var body api.FileCopy
 		assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
-		if s.child(body.ParentId, body.Name) != nil {
+		s.posts++
+		key := r.Header.Get("Idempotency-Key")
+		result, replay := s.copies[key]
+		if !replay {
+			if s.child(body.ParentId, body.Name) == nil {
+				result = s.store(body.ParentId, body.Name, s.files[source].ModTime, s.content[source]).Id
+			}
+			s.copies[key] = result
+		}
+		if s.copyPost != nil {
+			if status := s.copyPost(s.posts); status != 0 {
+				apiErrorReply(w, status, "conflict")
+				return
+			}
+		}
+		if result == "" {
 			apiErrorReply(w, http.StatusConflict, "conflict")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(s.store(body.ParentId, body.Name, s.files[source].ModTime, s.content[source]))
+		_ = json.NewEncoder(w).Encode(s.files[result])
 	default:
 		s.mu.Unlock()
 		s.moveServer.ServeHTTP(w, r)
