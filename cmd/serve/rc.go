@@ -133,6 +133,7 @@ func startRc(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	newCtx := context.Background()
 	newCtx = fs.CopyConfig(newCtx, ctx)
 	newCtx = filter.CopyConfig(newCtx, ctx)
+	newCtx = fs.WithoutUploadAdmissionJob(newCtx) // the server outlives this job
 
 	// Start the server
 	h, err := serveFn(newCtx, f, in)

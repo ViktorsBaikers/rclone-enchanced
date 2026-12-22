@@ -213,6 +213,7 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	newCtx := context.Background()
 	newCtx = fs.CopyConfig(newCtx, ctx)
 	newCtx = filter.CopyConfig(newCtx, ctx)
+	newCtx = fs.WithoutUploadAdmissionJob(newCtx) // a VFS outlives the rc job that made it
 	ctx, cancel := context.WithCancel(newCtx)
 	vfs := &VFS{
 		f:      f,

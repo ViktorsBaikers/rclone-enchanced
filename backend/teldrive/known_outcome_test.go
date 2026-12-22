@@ -11,9 +11,14 @@ import (
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/rc"
+	"github.com/rclone/rclone/fs/rc/jobs"
 	fssync "github.com/rclone/rclone/fs/sync"
+	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -130,4 +135,47 @@ func TestServerCopyOntoExisting(t *testing.T) {
 			requireWrapped(ctx, t, f, map[string][]byte{"src/a": second, "dst/a": first})
 		})
 	})
+}
+
+// A mount or server started through rc outlives the job that started it.
+func TestVFSFromRCJob(t *testing.T) {
+	first, second := bytes.Repeat([]byte("first "), 200), bytes.Repeat([]byte("second"), 30000)
+	cases := []wrapCase{{name: "plain", backend: "teldrive"}, wrapCases()[0]}
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeFull} {
+		t.Run(mode.String(), func(t *testing.T) {
+			eachCase(t, cases, func(t *testing.T, tc wrapCase, guarded bool) {
+				oldCacheDir := config.GetCacheDir()
+				require.NoError(t, config.SetCacheDir(t.TempDir()))
+				t.Cleanup(func() { _ = config.SetCacheDir(oldCacheDir) })
+				ctx := wrapContext(t)
+				fs.GetConfig(ctx).CommandRunID = 0
+				s := newWrapServer(t)
+				opt := vfscommon.Opt
+				opt.PollInterval, opt.CacheMode, opt.WriteBack = 0, mode, fs.Duration(10*time.Millisecond)
+				var v *vfs.VFS
+				_, _, err := jobs.NewJob(ctx, func(ctx context.Context, _ rc.Params) (rc.Params, error) {
+					v = vfs.New(ctx, s.wrap(ctx, tc, guarded), &opt)
+					return nil, nil
+				}, rc.Params{})
+				require.NoError(t, err)
+				defer v.Shutdown()
+				check := func(want map[string][]byte) {
+					t.Helper()
+					v.WaitForWriters(10 * time.Second)
+					requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), want)
+				}
+				require.NoError(t, v.Mkdir("d", 0o700))
+				require.NoError(t, v.WriteFile("d/a", first, 0o600))
+				require.NoError(t, v.WriteFile("d/a", second, 0o600))
+				require.NoError(t, v.WriteFile("d/b", first, 0o600))
+				check(map[string][]byte{"d/a": second, "d/b": first})
+				require.NoError(t, v.Rename("d/a", "d/c"))
+				check(map[string][]byte{"d/c": second, "d/b": first})
+				require.NoError(t, v.Rename("d", "e"))
+				check(map[string][]byte{"e/c": second, "e/b": first})
+				require.NoError(t, v.Remove("e/b"))
+				check(map[string][]byte{"e/c": second})
+			})
+		})
+	}
 }

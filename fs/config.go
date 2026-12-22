@@ -869,6 +869,12 @@ func UploadAdmissionJobContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+// WithoutUploadAdmissionJob detaches ctx from the job that created it, for work
+// that outlives the job. Everything else in ctx stays.
+func WithoutUploadAdmissionJob(ctx context.Context) context.Context {
+	return context.WithValue(ctx, uploadAdmissionJobContextKey{}, context.Background())
+}
+
 // UploadAdmissionIntent retains the original source and primary requested target.
 type UploadAdmissionIntent struct {
 	Source            Object

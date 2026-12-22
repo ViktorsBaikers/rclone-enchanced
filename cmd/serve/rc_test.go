@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/rc"
+	"github.com/rclone/rclone/fs/rc/jobs"
 	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -116,6 +118,21 @@ func TestRcStartAndStop(t *testing.T) {
 	_, err = serveStop.Fn(context.Background(), rc.Params{"id": id})
 	require.NoError(t, err)
 	assert.Equal(t, 0, len(servers))
+}
+
+// A server outlives the rc job that starts it.
+func TestRcStartDetachesJob(t *testing.T) {
+	newTest(t)
+	AddRc("dummy", func(ctx context.Context, f fs.Fs, in rc.Params) (Handle, error) {
+		_, ok := cache.JobGetJobID(fs.UploadAdmissionJobContext(ctx))
+		assert.False(t, ok)
+		assert.True(t, fs.IsRCRequest(ctx))
+		return newServer(ctx, f, in)
+	})
+	_, out, err := jobs.NewJob(context.Background(), rc.Calls.Get("serve/start").Fn, rc.Params{"fs": ":mockfs:", "type": "dummy"})
+	require.NoError(t, err)
+	_, err = rc.Calls.Get("serve/stop").Fn(context.Background(), rc.Params{"id": out["id"]})
+	require.NoError(t, err)
 }
 
 func TestRcStopNonexistent(t *testing.T) {
