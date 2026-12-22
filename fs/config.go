@@ -953,6 +953,19 @@ func UploadAdmissionTransientScopeFromContext(ctx context.Context) (uint64, cont
 	return scope.id, scope.lifetime, ok
 }
 
+type mountStreamKey struct{}
+
+// WithMountStream marks an upload that a mount without a cache streams. Its
+// writer has seen the folder of the file, so the backend must not create one.
+func WithMountStream(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mountStreamKey{}, true)
+}
+
+// IsMountStream reports whether ctx was marked by WithMountStream.
+func IsMountStream(ctx context.Context) bool {
+	return ctx.Value(mountStreamKey{}) != nil
+}
+
 // GetConfig returns the global or context sensitive context
 func GetConfig(ctx context.Context) *ConfigInfo {
 	if ctx == nil {

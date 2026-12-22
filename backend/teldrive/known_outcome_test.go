@@ -794,6 +794,19 @@ func TestHeldErrorHidesIDs(t *testing.T) {
 	require.NoError(t, (&uploadAdmission{}).held(nil))
 }
 
+// Another attempt can change the target while a refusal is written.
+func TestHeldErrorReadsTargetUnderLock(t *testing.T) {
+	entry, done := &uploadAdmission{effectiveTarget: "dst/b"}, make(chan struct{})
+	go func() {
+		defer close(done)
+		entry.mu.Lock()
+		entry.effectiveTarget = "dst/B"
+		entry.mu.Unlock()
+	}()
+	require.ErrorContains(t, entry.held(errAdmissionUnresolved), "dst/")
+	<-done
+}
+
 // Without its source the held name is an extra file at the destination.
 func TestHeldFileIsNotDeletedOrMoved(t *testing.T) {
 	for _, name := range []string{"delete", "backup-dir", "track-renames"} {

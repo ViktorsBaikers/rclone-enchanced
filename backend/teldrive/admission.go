@@ -460,7 +460,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 			retained.sourceFingerprint = sourceFingerprint
 		}
 		if retained.kind != kind || retained.fingerprint != fingerprint || retained.effectiveTarget != effective {
-			return nil, retained.held(errAdmissionConflict)
+			return nil, &heldError{retained.effectiveTarget, errAdmissionConflict} // held would lock retained.mu again
 		}
 		return retained, nil
 	}
@@ -876,6 +876,8 @@ func (a *uploadAdmission) held(err error) error {
 	if err == nil {
 		return nil
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return &heldError{a.effectiveTarget, err}
 }
 

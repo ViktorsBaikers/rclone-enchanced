@@ -21,13 +21,17 @@ import (
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/rc"
 	fssync "github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/rclone/rclone/lib/transform"
+	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -688,16 +692,16 @@ func TestUploadIntoMissingFolder(t *testing.T) {
 // The guard never follows a name: a folder that was seen and then moved away,
 // deleted or replaced is not created again, and nothing is written to the new one.
 func TestGuardedFolderChangesDuringRun(t *testing.T) {
-	for _, change := range []string{"deleted", "replaced", "moved out of the root"} {
-		t.Run(change, func(t *testing.T) {
+	run := func(change, name string) {
+		t.Run(change+" "+name, func(t *testing.T) {
 			ctx, s := wrapContext(t), newWrapServer(t)
 			dir, _, src := retrySource(ctx, t)
-			require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0o700))
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "d", "new", "deep"), 0o700))
 			heldWrite(t, dir, "d/a", 2000, "first")
 			s.put("dst/d", 0, nil)
 			dst := s.plain(ctx, "dst", true)
 			require.NoError(t, retryPass(ctx, dst, src))
-			heldWrite(t, dir, "d/b", 2000, "second")
+			heldWrite(t, dir, name, 2000, "second")
 			s.mu.Lock()
 			d := s.at("dst/d")
 			if change == "moved out of the root" {
@@ -710,9 +714,9 @@ func TestGuardedFolderChangesDuringRun(t *testing.T) {
 			}
 			s.mu.Unlock()
 			before, sessions := s.folders(), len(s.order)
-			o, err := src.NewObject(ctx, "d/b")
+			o, err := src.NewObject(ctx, name)
 			require.NoError(t, err)
-			_, err = operations.Copy(ctx, dst, nil, "d/b", o)
+			_, err = operations.Copy(ctx, dst, nil, name, o)
 			require.Error(t, err)
 			require.Equal(t, before, s.folders())
 			require.Len(t, s.order, sessions)
@@ -723,26 +727,117 @@ func TestGuardedFolderChangesDuringRun(t *testing.T) {
 			requireWrapped(ctx, t, s.plain(ctx, "", true), text(want))
 		})
 	}
+	for _, change := range []string{"deleted", "replaced", "moved out of the root"} {
+		for _, name := range []string{"d/b", "d/new/b", "d/new/deep/b"} {
+			run(change, name)
+		}
+	}
 }
 
-// Only a transfer creates folders. A mounted file belongs to the folder that
-// its writer saw, whether it comes from the cache or is a stream.
+// A mounted file belongs to the folder that its writer saw, whether it comes
+// from the cache or is a stream.
 func TestGuardedMountCreatesNoFolder(t *testing.T) {
 	src := object.NewMemoryObject("d/b", time.Unix(2000, 0), []byte("second"))
 	for _, cached := range []bool{false, true} {
 		t.Run("cached="+strconv.FormatBool(cached), func(t *testing.T) {
 			ctx, s := wrapContext(t), newWrapServer(t)
-			s.put("dst", 0, nil)
+			s.put("dst/d", 0, nil)
 			f := s.plain(ctx, "dst", true)
+			opt := vfscommon.Opt
+			opt.PollInterval = 0
+			v := vfs.New(ctx, f, &opt)
+			defer v.Shutdown()
+			_, err := v.Stat("d")
+			require.NoError(t, err)
+			s.mu.Lock()
+			s.trash(s.at("dst/d").Id)
+			s.mu.Unlock()
+			f.dirCache.InvalidateNamespace(nil)
 			if cached {
 				ctx = fs.WithUploadAdmissionStore(ctx, &b2AdmissionJournal{state: fs.UploadAdmissionState{Generation: uuid.NewString()}})
 				ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: src, Destination: f, DestinationRemote: "d/b"})
+				_, err = f.Put(ctx, bytes.NewReader([]byte("second")), src)
+			} else {
+				err = v.WriteFile("d/b", []byte("second"), 0o600)
 			}
-			_, err := f.Put(ctx, bytes.NewReader([]byte("second")), src)
 			require.ErrorIs(t, err, fs.ErrorDirNotFound)
 			require.Equal(t, []string{"dst"}, s.folders())
 			require.Empty(t, s.order)
 			requireWrapped(ctx, t, f, map[string][]byte{})
 		})
 	}
+}
+
+// A stream that does not come from a mount is a transfer, so it creates the
+// folder, unless a folder that was seen above it changed.
+func TestStreamIntoMissingFolder(t *testing.T) {
+	small, large := []byte("second"), bytes.Repeat([]byte("second"), 30000)
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(small)
+	}))
+	defer web.Close()
+	streams := map[string]func(ctx context.Context, f fs.Fs) ([]byte, error){
+		"rcat small": func(ctx context.Context, f fs.Fs) ([]byte, error) {
+			_, err := operations.Rcat(ctx, f, "d/new/b", io.NopCloser(bytes.NewReader(small)), time.Unix(2000, 0), nil)
+			return small, err
+		},
+		"rcat large": func(ctx context.Context, f fs.Fs) ([]byte, error) {
+			_, err := operations.Rcat(ctx, f, "d/new/b", io.NopCloser(bytes.NewReader(large)), time.Unix(2000, 0), nil)
+			return large, err
+		},
+		"copyurl": func(ctx context.Context, f fs.Fs) ([]byte, error) {
+			_, err := operations.CopyURL(ctx, f, "d/new/b", web.URL, false, false, false)
+			return small, err
+		},
+	}
+	for name, stream := range streams {
+		t.Run(name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				want, err := stream(ctx, s.plain(ctx, "up/dst", guarded))
+				require.NoError(t, err)
+				require.Equal(t, []string{"up", "up/dst", "up/dst/d", "up/dst/d/new"}, s.folders())
+				require.Equal(t, guarded, s.guarded != 0)
+				requireWrapped(ctx, t, s.plain(ctx, "up/dst", guarded), map[string][]byte{"d/new/b": want})
+			})
+			t.Run("moved out of the root", func(t *testing.T) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				s.put("dst/d", 0, nil)
+				f := s.plain(ctx, "dst", true)
+				_, err := f.dirCache.FindDir(ctx, "d", false)
+				require.NoError(t, err)
+				s.mu.Lock()
+				s.at("dst/d").ParentId = ""
+				s.mu.Unlock()
+				_, err = stream(ctx, f)
+				require.ErrorIs(t, err, errUploadDestinationChanged)
+				require.Equal(t, []string{"d", "dst"}, s.folders())
+				requireWrapped(ctx, t, s.plain(ctx, "", true), map[string][]byte{})
+			})
+		})
+	}
+}
+
+// The journal of a mounted file pins its name, so --name-transform does not
+// change the name that is sent.
+func TestGuardedMountNameTransform(t *testing.T) {
+	oldCacheDir := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { _ = config.SetCacheDir(oldCacheDir) })
+	ctx, s := wrapContext(t), newWrapServer(t)
+	require.NoError(t, transform.SetOptions(ctx, "all,uppercase"))
+	s.put("dst/d", 0, nil)
+	v := wrapVFS(ctx, s.plain(ctx, "dst", true), 10*time.Millisecond)
+	defer v.Shutdown()
+	for i, data := range []string{"first", "second one"} {
+		require.NoError(t, v.WriteFile("d/a", []byte(data), 0o600))
+		v.WaitForWriters(10 * time.Second)
+		require.Eventually(t, func() bool {
+			stats := v.Stats()["diskCache"].(rc.Params)
+			return stats["uploadsQueued"] == 0 && stats["uploadsInProgress"] == 0
+		}, 10*time.Second, 10*time.Millisecond)
+		require.Len(t, s.order, i+1)
+		requireWrapped(ctx, t, s.plain(ctx, "dst", true), map[string][]byte{"d/a": []byte(data)})
+	}
+	require.Equal(t, []string{"dst", "dst/d"}, s.folders())
 }

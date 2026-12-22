@@ -822,7 +822,10 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		if saveErr := item._save(); saveErr != nil {
 			return item._holdLocked("vfs cache: guarded proof save failed")
 		}
-		ctx = fs.WithGuardedWriteIntent(ctx, journal.Intent)
+		// The journal pins the name, so --name-transform must not change it.
+		var ci *fs.ConfigInfo
+		ctx, ci = fs.AddConfig(fs.WithGuardedWriteIntent(ctx, journal.Intent))
+		ci.NameTransform = nil
 	}
 	o, name := item.o, item.name
 	unlockMutexForCall(&item.mu, func() {

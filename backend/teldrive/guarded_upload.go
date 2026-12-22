@@ -479,11 +479,13 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 	fresh := !selected.createSent
 	if selected.request == nil {
 		leaf, directoryID, err := o.fs.dirCache.FindPath(ctx, remote, false)
-		// The writer of a mounted file, which has a journal or is a stream, has
-		// seen its folder: if that is gone, a new one is another destination.
-		_, transfer := fs.UploadAdmissionIntentFromContext(ctx)
-		if _, mounted := fs.UploadAdmissionStoreFromContext(ctx); transfer && !mounted && errors.Is(err, fs.ErrorDirNotFound) {
+		// The writer of a mounted file, which has a journal or is a marked stream,
+		// has seen its folder: if that is gone, a new one is another destination.
+		if _, journaled := fs.UploadAdmissionStoreFromContext(ctx); !journaled && !fs.IsMountStream(ctx) && errors.Is(err, fs.ErrorDirNotFound) {
 			err = o.fs.retryNamespace(ctx, func() (err error) {
+				if err = o.fs.verifyGuardedAncestor(ctx, remote); err != nil {
+					return o.fs.noteGuardedError(err)
+				}
 				leaf, directoryID, err = o.fs.dirCache.FindPath(ctx, remote, true)
 				return err
 			})
@@ -617,6 +619,32 @@ func (o *Object) captureGuardedDestination(ctx context.Context, request api.Uplo
 	}
 	destination.Expected = expected
 	return destination, nil
+}
+
+// verifyGuardedAncestor proves the nearest existing folder above remote, in
+// which the missing ones are created.
+func (f *Fs) verifyGuardedAncestor(ctx context.Context, remote string) error {
+	mountRoot, err := f.guardedMountRoot(ctx)
+	if errors.Is(err, fs.ErrorDirNotFound) {
+		return nil // the root is missing too, so no folder of it was seen
+	}
+	if err != nil {
+		return err
+	}
+	for dir, _ := dircache.SplitPath(remote); ; dir, _ = dircache.SplitPath(dir) {
+		id, err := f.dirCache.FindDir(ctx, dir, false)
+		if dir != "" && errors.Is(err, fs.ErrorDirNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		destination := api.GuardedUploadDestination{MountRoot: mountRoot}
+		if id != rootID {
+			destination.ParentID = &id
+		}
+		return f.verifyGuardedParent(ctx, destination)
+	}
 }
 
 func (f *Fs) guardedMountRoot(ctx context.Context) (*string, error) {
