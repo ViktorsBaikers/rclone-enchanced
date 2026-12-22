@@ -718,6 +718,14 @@ func TestGuardedFolderChangesDuringRun(t *testing.T) {
 			require.NoError(t, err)
 			_, err = operations.Copy(ctx, dst, nil, name, o)
 			require.Error(t, err)
+			if change == "moved out of the root" {
+				require.ErrorIs(t, err, errUploadDestinationChanged)
+				require.ErrorContains(t, err, "dst/"+name+": the upload was refused because the destination changed")
+				requireAdvice(t, err.Error(), false)
+				if name == "d/b" { // the request exists, so its name is still taken
+					require.ErrorContains(t, dst.Mkdir(ctx, name), "refused because the destination changed")
+				}
+			}
 			require.Equal(t, before, s.folders())
 			require.Len(t, s.order, sessions)
 			want := map[string]string{}
@@ -814,6 +822,34 @@ func TestStreamIntoMissingFolder(t *testing.T) {
 				require.Equal(t, []string{"d", "dst"}, s.folders())
 				requireWrapped(ctx, t, s.plain(ctx, "", true), map[string][]byte{})
 			})
+		})
+	}
+}
+
+// The log of a mount names no files, and its user runs no command again.
+func TestGuardedMountRefusalHasNoName(t *testing.T) {
+	src := object.NewMemoryObject("d/b", time.Unix(2000, 0), []byte("second"))
+	for _, cached := range []bool{false, true} {
+		t.Run("cached="+strconv.FormatBool(cached), func(t *testing.T) {
+			ctx, s := wrapContext(t), newWrapServer(t)
+			s.put("dst/d", 0, nil)
+			s.failPart = func(int, int) bool {
+				s.store(s.at("dst/d").Id, "b", time.Unix(1000, 0), []byte("foreign"))
+				return false
+			}
+			f := s.plain(ctx, "dst", true)
+			if cached {
+				ctx = fs.WithUploadAdmissionStore(ctx, &b2AdmissionJournal{state: fs.UploadAdmissionState{Generation: uuid.NewString()}})
+				ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: src, Destination: f, DestinationRemote: "d/b"})
+			} else {
+				ctx = fs.WithMountStream(ctx)
+			}
+			_, err := f.Put(ctx, bytes.NewReader([]byte("second")), src)
+			require.ErrorIs(t, err, errUploadDestinationChanged)
+			require.False(t, fs.IsUploadAdmissionError(err))
+			require.NotContains(t, err.Error(), "d/b")
+			require.NotContains(t, err.Error(), "command")
+			requireWrapped(t.Context(), t, s.plain(ctx, "", true), map[string][]byte{"dst/d/b": []byte("foreign")})
 		})
 	}
 }

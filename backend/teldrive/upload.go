@@ -222,7 +222,8 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	if o.fs.opt.GuardedUpload && admission.wrapped {
 		o.fs.noteUnguardedWrapper()
 	} else if o.fs.opt.GuardedUpload {
-		return o.prepareGuardedUpload(ctx, admission, selected, remote, src)
+		info, err = o.prepareGuardedUpload(ctx, admission, selected, remote, src)
+		return info, admission.destinationChanged(ctx, err, !admission.completing())
 	}
 	if selected.request == nil {
 		// Inspect an existing parent before adoption; create a missing path only

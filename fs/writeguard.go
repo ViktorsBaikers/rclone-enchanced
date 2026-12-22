@@ -16,6 +16,9 @@ var (
 	// ErrGuardedConflict means the authoritative destination no longer matches
 	// the captured intent, or the completed result is not the exact one.
 	ErrGuardedConflict = errors.New("fs: guarded write conflicts with the destination")
+	// ErrGuardedRefused means the server certainly did not write the file,
+	// because its destination changed.
+	ErrGuardedRefused = errors.New("fs: guarded write was refused")
 	// ErrGuardedProofUnavailable means the required original-content proof is
 	// missing or malformed.
 	ErrGuardedProofUnavailable = errors.New("fs: guarded original content proof is unavailable")

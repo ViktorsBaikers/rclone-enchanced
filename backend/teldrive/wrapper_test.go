@@ -252,6 +252,10 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return
 		}
+		if session.State == "changed" {
+			apiErrorReply(w, http.StatusConflict, "upload_destination_changed")
+			return
+		}
 		_ = json.NewEncoder(w).Encode(session.UploadSession)
 	case r.Method == http.MethodGet:
 		s.resumed++

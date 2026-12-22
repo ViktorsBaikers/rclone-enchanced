@@ -83,6 +83,7 @@ type uploadAdmission struct {
 	stored             bool // finished with success
 	createSent         bool // so a refusal may not be the answer to the only request
 	completes          int  // completions sent without a known outcome
+	refused            bool // the last attempt failed because the destination changed, and stored nothing
 	users              int  // attempts that prepared this upload
 	copied             bool // a finished copy: the same copy again replays its receipt
 	stream             bool // has no intent, so its entry is dropped when it finishes: a mount must not keep one per file
@@ -460,7 +461,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 			retained.sourceFingerprint = sourceFingerprint
 		}
 		if retained.kind != kind || retained.fingerprint != fingerprint || retained.effectiveTarget != effective {
-			return nil, &heldError{retained.effectiveTarget, errAdmissionConflict} // held would lock retained.mu again
+			return nil, retained.heldLocked(ctx, errAdmissionConflict)
 		}
 		return retained, nil
 	}
@@ -552,6 +553,7 @@ func (a *uploadAdmission) addCompletes(n int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.completes += n
+	a.refused = false
 }
 
 // completing reports a completion that was sent and has no known outcome.
@@ -857,28 +859,53 @@ func (f *Fs) reconcileAdmissions(ctx context.Context, source fs.Info, sourceRemo
 
 // heldError names the file that a refusal is about and tells the user what to do.
 type heldError struct {
-	path string // from the top of the remote
-	err  error
+	path    string // from the top of the remote
+	err     error
+	refused bool   // the server certainly did not store the file
+	advice  string // what to do after the check
 }
 
 func (e *heldError) Error() string {
+	if e.refused {
+		return e.path + ": the upload was refused because the destination changed: check the file at the destination" + e.advice
+	}
 	cause := ""
 	if !errors.Is(e.err, errAdmissionUnresolved) && !errors.Is(e.err, errAdmissionConflict) {
 		cause = " (" + logCause(e.err) + ")" // the error itself can contain ids
 	}
-	return e.path + ": the outcome of an earlier transfer is unknown" + cause + ": check the file at the destination, then run the command again"
+	return e.path + ": the outcome of an earlier transfer is unknown" + cause + ": check the file at the destination" + e.advice
 }
 
 func (e *heldError) Unwrap() error { return e.err }
 
+// Is lets a caller outside the backend see that the outcome is known.
+func (e *heldError) Is(target error) bool { return e.refused && target == fs.ErrGuardedRefused }
+
 // held wraps err, a refusal because of a.
-func (a *uploadAdmission) held(err error) error {
+func (a *uploadAdmission) held(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return &heldError{a.effectiveTarget, err}
+	return a.heldLocked(ctx, err)
+}
+
+func (a *uploadAdmission) heldLocked(ctx context.Context, err error) error {
+	return &heldError{a.effectiveTarget, err, a.refused, fs.NextCommandAdvice(ctx)}
+}
+
+// destinationChanged names the file in err if err says that its destination
+// changed. known reports that no request can have stored the file. The log of a
+// mount names no files, and its user runs no command again.
+func (a *uploadAdmission) destinationChanged(ctx context.Context, err error, known bool) error {
+	if !errors.Is(err, errUploadDestinationChanged) || a.store != nil || fs.IsMountStream(ctx) {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.refused = known
+	return a.heldLocked(ctx, err)
 }
 
 // checkHeld refuses to delete or move away the file at remote, or the folder
@@ -908,7 +935,7 @@ func (f *Fs) checkHeld(ctx context.Context, remote string, subtree bool) error {
 	commandAdmissions.Unlock()
 	for _, entry := range affected {
 		if admitted, err := f.reconcileAdmissionEntry(ctx, entry); admitted || err != nil {
-			return &fs.UploadAdmissionError{Err: entry.held(cmp.Or(err, errAdmissionUnresolved))}
+			return &fs.UploadAdmissionError{Err: entry.held(ctx, cmp.Or(err, errAdmissionUnresolved))}
 		}
 	}
 	return nil
@@ -1000,14 +1027,14 @@ func (f *Fs) reconcileAdmissionTarget(ctx context.Context, source fs.Info, sourc
 			continue
 		}
 		if snapshot.uploadID == "" {
-			return entry.held(errAdmissionUnresolved)
+			return entry.held(ctx, errAdmissionUnresolved)
 		}
 		_, err := (&Object{fs: f}).getUploadSession(ctx, snapshot.uploadID)
 		if err != nil {
-			return entry.held(err)
+			return entry.held(ctx, err)
 		}
 		// No body/manifest was verified by this directory or movement callback.
-		return entry.held(errAdmissionUnresolved)
+		return entry.held(ctx, errAdmissionUnresolved)
 	}
 	return nil
 }
@@ -1063,11 +1090,11 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 	admitted, err := f.reconcileAdmissionEntry(ctx, entry)
 	if current != original {
 		if admitted || err != nil {
-			return true, entry.held(errAdmissionConflict)
+			return true, entry.held(ctx, errAdmissionConflict)
 		}
 		entry.finish(false) // the old version was never published, so the new one is a new transfer
 	}
-	return admitted, entry.held(err)
+	return admitted, entry.held(ctx, err)
 }
 
 func (f *Fs) admissionEntry(scope *admissionScope, source fs.Object, destinationRemote string) (entry *uploadAdmission, closed bool) {
@@ -1217,7 +1244,7 @@ func (f *Fs) reconcileDiscovery(ctx context.Context, destinationRemote string, s
 			}
 		}
 		if _, err := f.reconcileAdmissionEntry(ctx, entry); err != nil {
-			return refuse(entry.held(err))
+			return refuse(entry.held(ctx, err))
 		}
 	}
 	return nil

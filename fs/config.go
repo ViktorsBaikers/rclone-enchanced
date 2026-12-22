@@ -953,6 +953,25 @@ func UploadAdmissionTransientScopeFromContext(ctx context.Context) (uint64, cont
 	return scope.id, scope.lifetime, ok
 }
 
+// MoveAdvice follows "check the file at the destination" in the messages of a
+// move. A new command knows nothing of an unknown outcome in this one.
+const MoveAdvice = " before a new move: it deletes the source file if the destination file looks equal in size and time (or is newer, with --update), so first remove or rename a wrong destination file"
+
+type moveKey struct{}
+
+// WithMove marks a command that deletes the source of each file it transfers.
+func WithMove(ctx context.Context) context.Context {
+	return context.WithValue(ctx, moveKey{}, true)
+}
+
+// NextCommandAdvice follows "check the file at the destination" in a message.
+func NextCommandAdvice(ctx context.Context) string {
+	if ctx.Value(moveKey{}) != nil {
+		return MoveAdvice
+	}
+	return ", then run the command again"
+}
+
 type mountStreamKey struct{}
 
 // WithMountStream marks an upload that a mount without a cache streams. Its

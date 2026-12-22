@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -688,7 +689,7 @@ func TestHeldFileStopsEarlyDeletion(t *testing.T) {
 				fs.GetConfig(ctx).DeleteMode = mode
 				err := retryPass(ctx, dst, src)
 				require.True(t, fs.IsUploadAdmissionError(err))
-				requireNamesHeld(t, s, err)
+				requireNamesHeld(t, s, err, false)
 				requireWrapped(ctx, t, s.plain(ctx, "dst", guarded), text(map[string]string{"d/b": "foreign", "extra": "extra"}))
 			})
 		})
@@ -696,15 +697,39 @@ func TestHeldFileStopsEarlyDeletion(t *testing.T) {
 }
 
 // requireNamesHeld checks that err names dst/d/b and says what to do, without ids.
-func requireNamesHeld(t *testing.T, s *wrapServer, err error) {
+func requireNamesHeld(t *testing.T, s *wrapServer, err error, move bool) {
 	t.Helper()
 	require.ErrorContains(t, err, "dst/d/b: ")
-	require.ErrorContains(t, err, "check the file at the destination, then run the command again")
+	requireAdvice(t, err.Error(), move)
 	require.NotContains(t, err.Error(), s.url)
 	require.NotContains(t, err.Error(), s.key)
 	for id, session := range s.sessions {
 		require.NotContains(t, err.Error(), id)
 		require.NotContains(t, err.Error(), session.key)
+	}
+}
+
+// requireAdvice checks what message says about the next command. A new move has
+// no unknown outcome, so it deletes the source if a wrong file looks equal.
+func requireAdvice(t *testing.T, message string, move bool) {
+	t.Helper()
+	require.Equal(t, !move, strings.Contains(message, "at the destination, then run the command again"), message)
+	require.Equal(t, move, strings.Contains(message, "at the destination before a new move: it deletes the source file if the destination file looks equal in size and time (or is newer, with --update)"), message)
+}
+
+// captureLogs returns the messages of the errors that are logged.
+func captureLogs(t *testing.T) func() []string {
+	logs := &b4LogCapture{}
+	previous := slog.Default().Handler()
+	fs.SetLogger(logs)
+	t.Cleanup(func() { fs.SetLogger(previous) })
+	return func() (messages []string) {
+		for _, r := range logs.records {
+			if r.Level >= slog.LevelError {
+				messages = append(messages, r.Message)
+			}
+		}
+		return messages
 	}
 }
 
@@ -766,11 +791,125 @@ func TestRefusalNamesHeldFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			eachGuard(t, func(t *testing.T, guarded bool) {
 				ctx, s, _, dst, src := heldSync(t, guarded, nil)
-				requireNamesHeld(t, s, tc.run(ctx, s, s.plain(ctx, "", guarded), dst, src))
+				move := slices.Contains([]string{"move folder", "move away", "move onto file"}, tc.name)
+				requireNamesHeld(t, s, tc.run(ctx, s, s.plain(ctx, "", guarded), dst, src), move)
 				requireWrapped(ctx, t, s.plain(ctx, "", guarded), text(map[string]string{"dst/d/b": "foreign", "dst/extra": "extra"}))
 			})
 		})
 	}
+}
+
+// The server refuses a file that another client changed during the upload. That
+// outcome is known, unless an earlier answer to the same request was lost.
+func TestRefusalNamesChangedDestination(t *testing.T) {
+	const foreign, known, unknown = "foreign", "refused because the destination changed", "is unknown"
+	runs := map[string]func(ctx context.Context, dst, src fs.Fs) error{
+		"sync": retryPass,
+		"copy file": func(ctx context.Context, dst, src fs.Fs) error {
+			return operations.CopyFile(ctx, dst, src, "d/b", "d/b")
+		},
+		"move": func(ctx context.Context, dst, src fs.Fs) error { return fssync.MoveDir(ctx, dst, src, false, false) },
+		"move file": func(ctx context.Context, dst, src fs.Fs) error {
+			return operations.MoveFile(ctx, dst, src, "d/b", "d/b")
+		},
+		"rcat": func(ctx context.Context, dst, _ fs.Fs) error {
+			_, err := operations.Rcat(ctx, dst, "d/b", io.NopCloser(strings.NewReader("own")), time.Unix(2000, 0), nil)
+			return err
+		},
+	}
+	for name, run := range runs {
+		for _, lost := range []bool{false, true} {
+			t.Run(name+" lost="+strconv.FormatBool(lost), func(t *testing.T) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				fs.GetConfig(ctx).LowLevelRetries = 3
+				dir, _, src := retrySource(ctx, t)
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0o700))
+				heldWrite(t, dir, "d/b", 2000, "own")
+				s.put("dst/d", 0, nil)
+				change := func() { s.store(s.at("dst/d").Id, "b", time.Unix(1000, 0), []byte(foreign)) }
+				if lost {
+					s.dropDone = func(int) bool {
+						if s.dones == 1 {
+							change()
+						}
+						return s.dones == 1
+					}
+				} else {
+					s.failPart = func(int, int) bool {
+						change()
+						return false
+					}
+				}
+				word, other := known, unknown
+				if lost {
+					word, other = unknown, known
+				}
+				dst, move := s.plain(ctx, "dst", true), strings.HasPrefix(name, "move")
+				logged := captureLogs(t)
+				for pass := range 2 {
+					if pass == 1 && name == "rcat" {
+						break // a new stream has other bytes
+					}
+					accounting.Stats(ctx).ResetErrors()
+					err := run(ctx, dst, src)
+					requireNamesHeld(t, s, err, move)
+					require.ErrorContains(t, err, word)
+					require.NotContains(t, err.Error(), other)
+					require.Equal(t, 1, strings.Count(err.Error(), "dst/d/b: "), err.Error())
+					if pass == 0 {
+						require.ErrorIs(t, err, errUploadDestinationChanged)
+						require.ErrorIs(t, err, fs.ErrGuardedConflict)
+					}
+					requireWrapped(ctx, t, s.plain(ctx, "", true), map[string][]byte{"dst/d/b": []byte(foreign)})
+					data, err := os.ReadFile(filepath.Join(dir, "d", "b"))
+					require.NoError(t, err)
+					require.Equal(t, "own", string(data))
+				}
+				require.Equal(t, 1, map[bool]int{false: s.dones, true: s.dones - 1}[lost], "completions that were refused")
+				for _, message := range logged() {
+					require.NotContains(t, message, other)
+					if strings.Contains(message, "destination") {
+						requireAdvice(t, message, move)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A refusal says nothing about a completion that was sent before or after it.
+func TestRefusalAndLostCompletion(t *testing.T) {
+	const known, unknown = "refused because the destination changed", "is unknown"
+	ctx, s := wrapContext(t), newWrapServer(t)
+	dir, _, src := retrySource(ctx, t)
+	heldWrite(t, dir, "b", 2000, "own")
+	s.put("dst", 0, nil)
+	dst := s.plain(ctx, "dst", true)
+	o, err := src.NewObject(ctx, "b")
+	require.NoError(t, err)
+	ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: o, Destination: dst, DestinationRemote: "b"})
+	put := func(state string, lost bool) error {
+		s.mu.Lock()
+		s.sessions[s.order[0]].State = state
+		s.dropDone = func(int) bool { return lost }
+		s.mu.Unlock()
+		_, err := dst.Put(ctx, strings.NewReader("own"), o)
+		require.Error(t, err)
+		return err
+	}
+	s.failPart = func(int, int) bool { return true }
+	_, err = dst.Put(ctx, strings.NewReader("own"), o)
+	require.Error(t, err)
+	s.failPart = nil
+	require.ErrorContains(t, put("changed", false), known)
+	require.ErrorContains(t, dst.Mkdir(ctx, "b"), known)
+	require.NotContains(t, put("open", true).Error(), known)
+	require.ErrorContains(t, dst.Mkdir(ctx, "b"), unknown)
+	require.ErrorContains(t, put("changed", false), unknown)
+	s.put("dst/b", 1000, []byte("foreign"))
+	require.ErrorContains(t, put("open", false), unknown)
+	require.Len(t, s.order, 1)
+	requireWrapped(ctx, t, s.plain(t.Context(), "dst", true), map[string][]byte{"b": []byte("foreign")})
 }
 
 func TestRefusalNamesLostCreate(t *testing.T) {
@@ -786,12 +925,12 @@ func TestRefusalNamesLostCreate(t *testing.T) {
 }
 
 func TestHeldErrorHidesIDs(t *testing.T) {
-	err := (&uploadAdmission{effectiveTarget: "dst/b"}).held(&url.Error{Op: "Get", URL: "http://host/uploads/secret-id", Err: io.ErrUnexpectedEOF})
+	err := (&uploadAdmission{effectiveTarget: "dst/b"}).held(t.Context(), &url.Error{Op: "Get", URL: "http://host/uploads/secret-id", Err: io.ErrUnexpectedEOF})
 	require.ErrorContains(t, err, "dst/b: ")
 	require.ErrorContains(t, err, "unexpected EOF")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.NotContains(t, err.Error(), "secret-id")
-	require.NoError(t, (&uploadAdmission{}).held(nil))
+	require.NoError(t, (&uploadAdmission{}).held(t.Context(), nil))
 }
 
 // Another attempt can change the target while a refusal is written.
@@ -803,7 +942,7 @@ func TestHeldErrorReadsTargetUnderLock(t *testing.T) {
 		entry.effectiveTarget = "dst/B"
 		entry.mu.Unlock()
 	}()
-	require.ErrorContains(t, entry.held(errAdmissionUnresolved), "dst/")
+	require.ErrorContains(t, entry.held(t.Context(), errAdmissionUnresolved), "dst/")
 	<-done
 }
 
@@ -954,7 +1093,7 @@ func TestMoveVerifiesUnfinishedUpload(t *testing.T) {
 					if guarded {
 						want = tc.guarded
 					}
-					moved := want["dst/b"] == source
+					moved, logged := want["dst/b"] == source, captureLogs(t)
 					err := pass()
 					requireWrapped(ctx, t, s.plain(ctx, "", guarded), text(want))
 					data, readErr := os.ReadFile(filepath.Join(dir, "b"))
@@ -964,6 +1103,12 @@ func TestMoveVerifiesUnfinishedUpload(t *testing.T) {
 						return
 					}
 					require.Equal(t, tc.name == "ignore-existing", err == nil, "%v", err)
+					if err != nil {
+						requireAdvice(t, err.Error(), true)
+					}
+					for _, message := range logged() {
+						requireAdvice(t, message, true)
+					}
 					require.NoError(t, readErr)
 					require.Equal(t, source, string(data))
 					if tc.name == "update and a newer file" {

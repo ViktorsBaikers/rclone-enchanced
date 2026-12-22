@@ -358,7 +358,11 @@ func (s *syncCopyMove) countHeld(src fs.Object, err error) error {
 	if errors.Is(err, context.Canceled) {
 		return fs.CountError(s.ctx, err) // the check was stopped, so nothing is known about src
 	}
-	fs.ErrorfCtx(s.ctx, src, "The outcome of the transfer is unknown, so this command does not change the file again: check it at the destination, then run the command again")
+	outcome := "The outcome of the transfer is unknown"
+	if errors.Is(err, fs.ErrGuardedRefused) {
+		outcome = "The transfer was refused because the destination changed"
+	}
+	fs.ErrorfCtx(s.ctx, src, "%s, so this command does not change the file again: check it at the destination%s", outcome, fs.NextCommandAdvice(s.ctx))
 	return fs.CountError(s.ctx, err)
 }
 
@@ -1281,6 +1285,9 @@ func (s *syncCopyMove) Match(ctx context.Context, dst, src fs.DirEntry) (recurse
 // dir is the start directory, "" for root
 func runSyncCopyMove(ctx context.Context, fdst, fsrc fs.Fs, deleteMode fs.DeleteMode, DoMove bool, deleteEmptySrcDirs bool, copyEmptySrcDirs bool, allowOverlap bool) error {
 	ci := fs.GetConfig(ctx)
+	if DoMove {
+		ctx = fs.WithMove(ctx)
+	}
 	if deleteMode != fs.DeleteModeOff && DoMove {
 		return fserrors.FatalError(errors.New("can't delete and move at the same time"))
 	}
@@ -1343,7 +1350,7 @@ func MoveDir(ctx context.Context, fdst, fsrc fs.Fs, deleteEmptySrcDirs bool, cop
 			return nil
 		}
 		fs.DebugfCtx(ctx, fdst, "Using server-side directory move")
-		err := fdstDirMove(ctx, fsrc, "", "")
+		err := fdstDirMove(fs.WithMove(ctx), fsrc, "", "")
 		switch err {
 		case fs.ErrorCantDirMove, fs.ErrorDirExists:
 			fs.InfofCtx(ctx, fdst, "Server side directory move failed - fallback to file moves: %v", err)

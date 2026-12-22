@@ -938,7 +938,7 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	}
 	var resp *http.Response
 	var result api.GuardedFileEntry
-	attempts := 0
+	attempts, completing := 0, info.admission.completing()
 	info.admission.addCompletes(1)
 	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		attempts++
@@ -952,7 +952,12 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 		if refusedOutright(err, attempts) {
 			info.admission.addCompletes(-1)
 		}
-		return nil, o.fs.noteGuardedError(err)
+		err = o.fs.noteGuardedError(err)
+		err = info.admission.destinationChanged(ctx, err, attempts == 1 && !completing)
+		if held := (*heldError)(nil); errors.As(err, &held) {
+			err = &fs.UploadAdmissionError{Err: err} // so the caller does not ask for the outcome
+		}
+		return nil, err
 	}
 	if resp == nil || resp.Header.Get("Etag") == "" || resp.Header.Get("Location") == "" {
 		return nil, errors.New("guarded completion is missing its exact result identity")

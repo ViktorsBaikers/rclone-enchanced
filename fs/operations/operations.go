@@ -480,7 +480,7 @@ func checkUploadAdmission(ctx context.Context, fdst fs.Fs, source fs.Object, des
 }
 
 // ErrorNotVerified is returned instead of deleting the source of a move
-var ErrorNotVerified = errors.New("not removing source file: its upload did not finish and the destination has a newer file that was not verified: check the file at the destination, then run the command again")
+var ErrorNotVerified = errors.New("not removing source file: its upload did not finish and the destination has a newer file that was not verified: check the file at the destination" + fs.MoveAdvice)
 
 // UnverifiedMove reports whether an upload of src to remote started in this
 // command and did not succeed, so equal size and time do not prove that dst is
@@ -2252,6 +2252,10 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 	Op := MoveTransfer
 	if cp {
 		Op = Copy
+	}
+
+	if !cp {
+		ctx = fs.WithMove(ctx)
 	}
 
 	// Find src object
