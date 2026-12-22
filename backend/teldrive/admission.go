@@ -80,6 +80,7 @@ type uploadAdmission struct {
 	guarded            *guardedIntent
 	wrapped            bool   // the upload of a wrapping remote: never resumed, never guarded
 	finished           bool   // the outcome is known, so the next attempt is a new request
+	stored             bool   // finished with success
 	createSent         bool   // so a refusal may not be the answer to the only request
 	completes          int    // completions sent without a known outcome
 	users              int    // attempts that prepared this upload
@@ -500,13 +501,14 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	return selected, nil
 }
 
-// finish records that the outcome of the request is known.
-func (a *uploadAdmission) finish() {
+// finish records that the outcome of the request is known, and whether the
+// server stored the file.
+func (a *uploadAdmission) finish(stored bool) {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
-	a.finished = true
+	a.finished, a.stored = true, stored
 	a.mu.Unlock()
 	if a.forget != nil {
 		a.forget()
@@ -528,7 +530,7 @@ func (a *uploadAdmission) isCopied() bool {
 func (a *uploadAdmission) setCopied(copied bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.finished, a.copied = true, copied
+	a.finished, a.stored, a.copied = true, copied, copied
 }
 
 func (a *uploadAdmission) addUser() {
@@ -1035,12 +1037,7 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 	if err != nil || scope == nil {
 		return false, err
 	}
-	identity := admissionIdentity{f.admissionRemoteIdentity(), admissionSourceIdentity(source.Fs()),
-		admissionSourcePath(source), canonicalAdmissionPath(f.root, destinationRemote)}
-	commandAdmissions.Lock()
-	entry := scope.entries[identity]
-	closed := scope.closed
-	commandAdmissions.Unlock()
+	entry, closed := f.admissionEntry(scope, source, destinationRemote)
 	if closed {
 		return false, errAdmissionUnresolved
 	}
@@ -1056,9 +1053,33 @@ func (f *Fs) CheckUploadAdmission(ctx context.Context, source fs.Object, destina
 		if admitted || err != nil {
 			return true, errAdmissionConflict
 		}
-		entry.finish() // the old version was never published, so the new one is a new transfer
+		entry.finish(false) // the old version was never published, so the new one is a new transfer
 	}
 	return admitted, err
+}
+
+func (f *Fs) admissionEntry(scope *admissionScope, source fs.Object, destinationRemote string) (entry *uploadAdmission, closed bool) {
+	identity := admissionIdentity{f.admissionRemoteIdentity(), admissionSourceIdentity(source.Fs()),
+		admissionSourcePath(source), canonicalAdmissionPath(f.root, destinationRemote)}
+	commandAdmissions.Lock()
+	defer commandAdmissions.Unlock()
+	return scope.entries[identity], scope.closed
+}
+
+// UnfinishedUpload reports that this command tried to store source at
+// destinationRemote and has not succeeded, so a file there can be foreign.
+func (f *Fs) UnfinishedUpload(ctx context.Context, source fs.Object, destinationRemote string) bool {
+	scope, err := admissionScopeForContext(ctx)
+	if err != nil || scope == nil {
+		return err != nil
+	}
+	entry, closed := f.admissionEntry(scope, source, destinationRemote)
+	if closed || entry == nil {
+		return closed
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	return !entry.stored
 }
 
 // reconcileAdmissionEntry returns false, nil if the destination is certainly

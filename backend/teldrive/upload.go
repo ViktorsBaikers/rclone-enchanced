@@ -161,7 +161,7 @@ func (o *Object) confirmUpload(ctx context.Context, info *uploadInfo) error {
 			return err
 		}
 	}
-	info.admission.finish()
+	info.admission.finish(true)
 	return nil
 }
 
@@ -196,7 +196,7 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 		return shouldRetry(cleanupCtx, resp, err)
 	})
 	if err == nil && known {
-		info.admission.finish()
+		info.admission.finish(false)
 	}
 	return err
 }
@@ -294,7 +294,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	if err != nil {
 		fs.Debugf(o.fs, "upload session create failed: %s", logCause(err))
 		if fresh && refusedOutright(err, attempts) {
-			admission.finish()
+			admission.finish(false)
 		}
 		return nil, err
 	}

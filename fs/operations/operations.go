@@ -479,6 +479,23 @@ func checkUploadAdmission(ctx context.Context, fdst fs.Fs, source fs.Object, des
 	return copyErr
 }
 
+// ErrorNotVerified is returned instead of deleting the source of a move
+var ErrorNotVerified = errors.New("not removing source file: its upload did not finish and the destination has a newer file that was not verified: check the file at the destination, then run the command again")
+
+// UnverifiedMove reports whether an upload of src to remote started in this
+// command and did not succeed, so equal size and time do not prove that dst is
+// src. If replace is set, upload src again; otherwise a flag protects dst.
+func UnverifiedMove(ctx context.Context, fdst fs.Fs, dst, src fs.Object, remote string) (unverified, replace bool) {
+	f, ok := fdst.(interface {
+		UnfinishedUpload(ctx context.Context, source fs.Object, destinationRemote string) bool
+	})
+	if !ok || !f.UnfinishedUpload(ctx, src, remote) {
+		return false, false
+	}
+	ci := fs.GetConfig(ctx)
+	return true, !ci.IgnoreExisting && !(ci.UpdateOlder && dst != nil && dst.ModTime(ctx).After(src.ModTime(ctx)))
+}
+
 // move - see Move for help
 func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.Object, isTransfer bool) (newDst fs.Object, err error) {
 	if _, inherited := fs.UploadAdmissionIntentFromContext(ctx); !inherited {
@@ -2298,8 +2315,12 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 			return err
 		}
 	}
-	needTransfer := NeedTransfer(ctx, dstObj, srcObj)
-	if needTransfer {
+	unverified, replace := false, false
+	if !cp {
+		unverified, replace = UnverifiedMove(ctx, fdst, dstObj, srcObj, dstFileName)
+	}
+	needTransfer := replace || NeedTransfer(ctx, dstObj, srcObj)
+	if needTransfer && !unverified {
 		NoNeedTransfer, err := CompareOrCopyDest(ctx, fdst, dstObj, srcObj, copyDestDir, backupDir, dstFileName)
 		if err != nil {
 			return err
@@ -2333,6 +2354,10 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 		if ci.IgnoreExisting {
 			fs.DebugfCtx(ctx, srcObj, "Not removing source file as destination file exists and --ignore-existing is set")
 			logger(ctx, Match, srcObj, dstObj, nil)
+		} else if unverified {
+			err = fs.CountError(ctx, ErrorNotVerified)
+			fs.ErrorfCtx(ctx, srcObj, "%v", err)
+			logger(ctx, TransferError, srcObj, dstObj, err)
 		} else if dstObj == nil || !SameObject(srcObj, dstObj) {
 			err = DeleteFile(ctx, srcObj)
 			logger(ctx, Differ, srcObj, dstObj, nil)

@@ -567,7 +567,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 	if err != nil {
 		fs.Debugf(o.fs, "upload session create failed: guarded, cause %s", logCause(err))
 		if fresh && refusedOutright(err, attempts) {
-			admission.finish()
+			admission.finish(false)
 		}
 		return nil, o.fs.noteGuardedError(err)
 	}

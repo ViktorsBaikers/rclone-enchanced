@@ -60,6 +60,7 @@ type wrapServer struct {
 	dropDone func(session int) bool       // completion not applied, and the client gets only 504
 	dones    int                          // completions
 	onGet    func(session int)            // runs before a session is read, without the lock
+	requests []string                     // method and path of each request
 }
 
 func newWrapServer(t *testing.T) *wrapServer {
@@ -100,6 +101,7 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 	s.mu.Lock()
+	s.requests = append(s.requests, r.Method+" "+p)
 	switch {
 	case strings.HasPrefix(p, "/api/v1/uploads"):
 		defer s.mu.Unlock()

@@ -770,3 +770,131 @@ func TestHeldStreamCanBeDeleted(t *testing.T) {
 		requireWrapped(ctx, t, f, map[string][]byte{})
 	})
 }
+
+// Equal size and time do not prove that the destination is the source if this
+// command tried to upload the name and did not finish.
+func TestMoveVerifiesUnfinishedUpload(t *testing.T) {
+	const own, foreign, newer = "own bytes", "strangers", "new bytes"
+	lost := func(s *wrapServer) { s.loseNew = func(string) bool { return true } }
+	part := func(s *wrapServer) { s.failPart = func(int, int) bool { return true } }
+	kept := map[string]string{"dst/b": foreign}
+	sent := map[string]string{"dst/b": own}
+	for _, tc := range []struct {
+		name    string
+		fail    func(s *wrapServer)
+		set     func(ci *fs.ConfigInfo, s *wrapServer)
+		changed bool              // the source changes between the passes
+		modTime int64             // of the foreign file
+		want    map[string]string // guard off
+		guarded map[string]string // guard on: the destination of a session is frozen
+	}{
+		{"lost create", lost, nil, false, 2000, sent, kept},
+		{"failed part", part, nil, false, 2000, sent, kept},
+		{"upload refused", func(s *wrapServer) { s.refuse = func(string) int { return http.StatusForbidden } }, nil, false, 2000, sent, sent},
+		{"failed part and the source changes", part, nil, true, 3000, map[string]string{"dst/b": newer}, map[string]string{"dst/b": newer}},
+		{"update", part, func(ci *fs.ConfigInfo, _ *wrapServer) { ci.UpdateOlder = true }, false, 2000, sent, kept},
+		{"update and a newer file", part, func(ci *fs.ConfigInfo, _ *wrapServer) { ci.UpdateOlder = true }, false, 5000, kept, kept},
+		{"ignore-existing", part, func(ci *fs.ConfigInfo, _ *wrapServer) { ci.IgnoreExisting = true }, false, 2000, kept, kept},
+		{"check-first with order-by", part, func(ci *fs.ConfigInfo, _ *wrapServer) { ci.CheckFirst, ci.OrderBy = true, "name" }, false, 2000, sent, kept},
+		{"copy-dest", part, func(ci *fs.ConfigInfo, s *wrapServer) {
+			remote := "other" + s.key + ":other"
+			cache.Put(remote, s.plain(s.t.Context(), "other", false))
+			ci.CopyDest = []string{remote}
+		}, false, 2000, map[string]string{"dst/b": own, "other/b": foreign}, map[string]string{"dst/b": foreign, "other/b": foreign}},
+	} {
+		for _, file := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{false: " dir", true: " file"}[file], func(t *testing.T) {
+				eachGuard(t, func(t *testing.T, guarded bool) {
+					ctx, s := wrapContext(t), newWrapServer(t)
+					dir, _, src := retrySource(ctx, t)
+					heldWrite(t, dir, "b", 2000, own)
+					s.put("dst", 0, nil)
+					dst := s.plain(ctx, "dst", guarded)
+					tc.fail(s)
+					pass := func() error {
+						accounting.Stats(ctx).ResetErrors()
+						if file {
+							return operations.MoveFile(ctx, dst, src, "b", "b")
+						}
+						return fssync.MoveDir(ctx, dst, src, false, false)
+					}
+					require.Error(t, pass())
+					source := own
+					if tc.changed {
+						source = newer
+						heldWrite(t, dir, "b", 3000, newer)
+					}
+					s.put("dst/b", tc.modTime, []byte(foreign))
+					if tc.name == "copy-dest" {
+						s.put("other/b", 2000, []byte(foreign))
+					}
+					if tc.set != nil {
+						tc.set(fs.GetConfig(ctx), s)
+					}
+					s.mu.Lock()
+					s.loseNew, s.failPart, s.refuse = nil, nil, nil
+					s.mu.Unlock()
+					want := tc.want
+					if guarded {
+						want = tc.guarded
+					}
+					moved := want["dst/b"] == source
+					err := pass()
+					requireWrapped(ctx, t, s.plain(ctx, "", guarded), text(want))
+					data, readErr := os.ReadFile(filepath.Join(dir, "b"))
+					if moved {
+						require.NoError(t, err)
+						require.ErrorIs(t, readErr, os.ErrNotExist)
+						return
+					}
+					require.Equal(t, tc.name == "ignore-existing", err == nil, "%v", err)
+					require.NoError(t, readErr)
+					require.Equal(t, source, string(data))
+				})
+			})
+		}
+	}
+}
+
+// Without an unfinished upload, and for copy and sync, which delete no source,
+// equal size and time are enough, at no cost.
+func TestEqualFileIsNotVerified(t *testing.T) {
+	for _, name := range []string{"move", "move file", "copy", "copy file", "sync"} {
+		t.Run(name, func(t *testing.T) {
+			eachGuard(t, func(t *testing.T, guarded bool) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				dir, _, src := retrySource(ctx, t)
+				heldWrite(t, dir, "b", 2000, "own bytes")
+				s.put("dst", 0, nil)
+				dst := s.plain(ctx, "dst", guarded)
+				if !strings.HasPrefix(name, "move") {
+					s.failPart = func(int, int) bool { return true }
+					require.Error(t, retryPass(ctx, dst, src))
+				}
+				s.put("dst/b", 2000, []byte("strangers"))
+				s.mu.Lock()
+				s.failPart, s.requests = nil, nil
+				s.mu.Unlock()
+				accounting.Stats(ctx).ResetErrors()
+				switch name {
+				case "move":
+					require.NoError(t, fssync.MoveDir(ctx, dst, src, false, false))
+				case "move file":
+					require.NoError(t, operations.MoveFile(ctx, dst, src, "b", "b"))
+				case "copy":
+					require.NoError(t, fssync.CopyDir(ctx, dst, src, false))
+				case "copy file":
+					require.NoError(t, operations.CopyFile(ctx, dst, src, "b", "b"))
+				case "sync":
+					require.NoError(t, retryPass(ctx, dst, src))
+				}
+				s.mu.Lock()
+				for _, request := range s.requests {
+					require.Regexp(t, "^GET /api/v1/(files|uploads/[^/]+)$", request)
+				}
+				s.mu.Unlock()
+				requireWrapped(ctx, t, dst, text(map[string]string{"b": "strangers"}))
+			})
+		})
+	}
+}

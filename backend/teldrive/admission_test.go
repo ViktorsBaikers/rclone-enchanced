@@ -1943,12 +1943,8 @@ func b2DiscoveryCase(t *testing.T, mode string) {
 		destination = x.fresh(ctx, "")
 	}
 	if mode == "frozen_create_unknown" {
-		// A lost create changed no file, so the same request is repeated. A
-		// destination that matches the source would be taken as already moved.
+		// A lost create changed no file, so the same request is repeated.
 		x.mu.Lock()
-		old := x.files[target]
-		old.ModTime = modTime.Add(-time.Hour)
-		x.files[target] = old
 		x.loseCreate = false
 		x.mu.Unlock()
 	}

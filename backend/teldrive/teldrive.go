@@ -1217,7 +1217,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	current.guardedResult = original.guardedResult
 	current.generation = original.generation
 	current.guardedEpoch = original.guardedEpoch
-	info.admission.finish()
+	info.admission.finish(true)
 	return resolved, nil
 }
 
@@ -1967,7 +1967,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			return nil, errors.Join(err, lookupErr)
 		}
 		if len(found) != 0 {
-			admission.finish()
+			admission.finish(false)
 			if found[0].Kind == "file" {
 				return nil, fs.ErrorCantCopy
 			}
@@ -1984,7 +1984,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 	if err != nil {
 		if fresh && refusedOutright(err, attempts) {
-			admission.finish()
+			admission.finish(false)
 		}
 		return nil, err
 	}

@@ -380,8 +380,12 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 		}
 		// Check to see if can store this
 		if src.Storable() {
-			needTransfer := operations.NeedTransfer(s.ctx, pair.Dst, pair.Src)
-			if needTransfer {
+			unverified, replace := false, false
+			if s.DoMove {
+				unverified, replace = operations.UnverifiedMove(s.ctx, s.fdst, pair.Dst, pair.Src, pair.Src.Remote())
+			}
+			needTransfer := replace || operations.NeedTransfer(s.ctx, pair.Dst, pair.Src)
+			if needTransfer && !unverified {
 				var NoNeedTransfer bool
 				NoNeedTransfer, err = operations.CompareOrCopyDest(s.ctx, s.fdst, pair.Dst, pair.Src, s.compareCopyDest, s.backupDir, pair.Src.Remote())
 				if err != nil {
@@ -461,6 +465,11 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 						fs.LogfCtx(s.ctx, src, "Not removing source file as it is the same file as the destination")
 					} else if s.ci.IgnoreExisting {
 						fs.DebugfCtx(s.ctx, src, "Not removing source file as destination file exists and --ignore-existing is set")
+					} else if unverified {
+						err = fs.CountError(s.ctx, operations.ErrorNotVerified)
+						fs.ErrorfCtx(s.ctx, src, "%v", err)
+						s.processError(err)
+						s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, err)
 					} else if s.checkFirst && s.ci.OrderBy != "" {
 						// If we want perfect ordering then use the transfers to delete the file
 						//
