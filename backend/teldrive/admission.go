@@ -468,6 +468,43 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	return selected, nil
 }
 
+// admitStream selects the admission of an upload. The caller calls finished
+// only when the server's answer matched the bytes sent. A stream, which has no
+// intent, then gives its name back for the rest of the scope: its outcome is
+// known, and no later attempt can read the same bytes again.
+func (f *Fs) admitStream(ctx context.Context, source fs.ObjectInfo, remote string) (finished func(), err error) {
+	if _, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+		return func() {}, nil
+	}
+	if _, ok := fs.UploadAdmissionStoreFromContext(ctx); ok {
+		return func() {}, nil
+	}
+	admission, err := f.selectUploadAdmission(ctx, "upload", source, remote, remote, [32]byte{})
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		scope, err := admissionScopeForContext(ctx)
+		if err != nil || scope == nil {
+			return
+		}
+		commandAdmissions.Lock()
+		defer commandAdmissions.Unlock()
+		identity := admission.identity
+		if scope.entries[identity] != admission {
+			return
+		}
+		delete(scope.entries, identity)
+		for _, target := range []string{identity.requestedTarget, admission.effectiveTarget} {
+			key := admissionDestination{identity.remote, identity.source, target}
+			delete(scope.destinations[key], identity)
+			if len(scope.destinations[key]) == 0 {
+				delete(scope.destinations, key)
+			}
+		}
+	}, nil
+}
+
 // acquire serializes duplicate preparation without holding a mutex over IO.
 func (a *uploadAdmission) acquire(ctx context.Context) (func(), error) {
 	for {

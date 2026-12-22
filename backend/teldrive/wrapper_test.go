@@ -36,23 +36,28 @@ import (
 type wrapSession struct {
 	api.UploadSession
 	parts map[int][]byte
+	guard *api.GuardedSlotExpectation // nil for an ordinary upload
+	key   string
 }
 
 // wrapServer adds uploads, server-side copies and file contents to moveServer.
 // A completion that does not match the stored parts is refused, as on the server.
 type wrapServer struct {
 	*moveServer
+	key      string // differs per server: rclone keeps opened remotes, and a port can be used again
 	content  map[string][]byte
 	sessions map[string]*wrapSession
 	order    []string
+	guarded  int                          // guarded sessions
 	resumed  int                          // part listings, which only a resumed upload needs
 	failPart func(session, part int) bool // by 1-based session and part
-	loseDone func(session int) bool       // completed, but the client gets a 503
+	loseDone func(session int) bool       // completed, but the client gets only 503
 }
 
 func newWrapServer(t *testing.T) *wrapServer {
 	s := &wrapServer{
 		moveServer: &moveServer{t: t, files: map[string]*api.FileInfo{}},
+		key:        uuid.NewString(),
 		content:    map[string][]byte{}, sessions: map[string]*wrapSession{},
 	}
 	server := httptest.NewServer(s)
@@ -125,6 +130,17 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segments []string) {
+	guarded := segments[0] == "guarded"
+	if guarded {
+		w.Header().Set(recoveryIncarnationHeader, guardedIncarnationFixture)
+		w.Header().Set(uploadGuardHeader, "1")
+		segments = append(segments[1:], "")
+		if segments[0] == "" && r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "{}")
+			return
+		}
+		assert.Equal(s.t, guardedIncarnationFixture, r.Header.Get(recoveryIncarnationHeader))
+	}
 	if segments[0] == "" && r.Method == http.MethodGet {
 		page := api.UploadSessionPage{Items: []api.UploadSession{}}
 		for _, id := range s.order {
@@ -137,8 +153,20 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 	}
 	if segments[0] == "" {
 		var body api.UploadCreateRequest
-		assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
-		session := &wrapSession{parts: map[int][]byte{}, UploadSession: api.UploadSession{
+		var guard *api.GuardedSlotExpectation
+		if guarded {
+			var request api.GuardedUploadCreateRequest
+			assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&request))
+			body = api.UploadCreateRequest{Name: request.Name, Size: request.Size, MimeType: request.MimeType, ModTime: request.ModTime, ConflictPolicy: "fail"}
+			if request.Destination.ParentID != nil {
+				body.ParentId = *request.Destination.ParentID
+			}
+			guard = &request.Destination.Expected
+			s.guarded++
+		} else {
+			assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
+		}
+		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
 			ID: uuid.NewString(), ParentId: body.ParentId, Name: body.Name, ExpectedSize: body.Size, MimeType: body.MimeType,
 			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",
 			PartSize: tdhash.BlockSize, RequiresCompletionManifest: true, ExpiresAt: time.Now().Add(time.Hour),
@@ -149,14 +177,18 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		return
 	}
 	session := s.sessions[segments[0]]
-	if session == nil {
+	if session == nil || r.Method != http.MethodGet && guarded != (session.guard != nil) {
 		s.t.Errorf("unexpected upload request: %s %s", r.Method, r.URL.Path)
 		apiErrorReply(w, http.StatusNotFound, "not_found")
 		return
 	}
 	number := slices.Index(s.order, session.ID) + 1
 	switch {
-	case r.Method == http.MethodGet && len(segments) == 1:
+	case r.Method == http.MethodGet && (len(segments) == 1 || segments[1] == ""):
+		if guarded && session.State == "completed" && s.loseDone != nil && s.loseDone(number) {
+			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
 		_ = json.NewEncoder(w).Encode(session.UploadSession)
 	case r.Method == http.MethodGet:
 		s.resumed++
@@ -188,12 +220,30 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			return
 		}
 		if session.State != "completed" {
+			if session.guard != nil {
+				current := api.GuardedSlotExpectation{Kind: "absent"}
+				if file := s.child(session.ParentId, session.Name); file != nil {
+					current = api.GuardedSlotExpectation{Kind: "version", FileID: file.Id, Generation: strconv.FormatInt(file.Generation, 10)}
+				}
+				if current != *session.guard {
+					apiErrorReply(w, http.StatusConflict, "upload_destination_changed")
+					return
+				}
+			}
 			session.State, session.FileId = "completed", s.store(session.ParentId, session.Name, session.ModTime, data).Id
+			if session.guard != nil {
+				session.CompletedReceipt = &api.GuardedCompletedReceipt{
+					AdmissionKey: session.key, UploadId: session.ID, Size: body.Size, Hash: *body.Hash,
+					Result: api.GuardedFileEntry{FileInfo: *s.files[session.FileId]},
+				}
+			}
 		}
 		if s.loseDone != nil && s.loseDone(number) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return
 		}
+		w.Header().Set("Etag", `"1"`)
+		w.Header().Set("Location", "/files/"+session.FileId)
 		_ = json.NewEncoder(w).Encode(s.files[session.FileId])
 	case r.Method == http.MethodDelete:
 		session.State = "aborted"
@@ -219,13 +269,23 @@ func wrapCases() []wrapCase {
 	}
 }
 
+// streamCases is wrapCases and plain TelDrive, without the case that cuts a
+// large stream into more than 1000 uploads.
+func streamCases() []wrapCase {
+	cases := append(wrapCases(), wrapCase{name: "plain", backend: "teldrive"})
+	return slices.DeleteFunc(cases, func(tc wrapCase) bool { return tc.name == "chunker small chunks" })
+}
+
 // wrap returns a new instance of the wrapping remote, with nothing cached.
 func (s *wrapServer) wrap(ctx context.Context, tc wrapCase, guarded bool) fs.Fs {
 	s.t.Helper()
-	remote := ":teldrive,api_key=fixture-key,guarded_upload=" + strconv.FormatBool(guarded) + ",api_host='" + s.url + "':"
+	remote := ":teldrive,api_key=" + s.key + ",guarded_upload=" + strconv.FormatBool(guarded) + ",api_host='" + s.url + "':"
 	info, err := fs.Find(tc.backend)
 	require.NoError(s.t, err)
 	set := configmap.Simple{"remote": remote}
+	if tc.backend == "teldrive" {
+		set = configmap.Simple{"api_key": s.key, "api_host": s.url, "guarded_upload": strconv.FormatBool(guarded)}
+	}
 	if tc.upstream != "" {
 		set = configmap.Simple{tc.upstream: strings.Repeat(`"`+s.t.TempDir()+`:ro" `, 1-len(tc.dir)/3) + `"` + strings.TrimSuffix(tc.dir, "/") + strings.Repeat("=", len(tc.dir)/3) + remote + `"`}
 	}
@@ -274,8 +334,8 @@ func requireWrapped(ctx context.Context, t *testing.T, f fs.Fs, want map[string]
 	}
 }
 
-func eachWrapper(t *testing.T, run func(t *testing.T, tc wrapCase, guarded bool)) {
-	for _, tc := range wrapCases() {
+func eachCase(t *testing.T, cases []wrapCase, run func(t *testing.T, tc wrapCase, guarded bool)) {
+	for _, tc := range cases {
 		for _, guarded := range []bool{false, true} {
 			name := tc.name
 			if guarded {
@@ -287,7 +347,7 @@ func eachWrapper(t *testing.T, run func(t *testing.T, tc wrapCase, guarded bool)
 }
 
 func TestWrapperCopyAndMove(t *testing.T) {
-	eachWrapper(t, func(t *testing.T, tc wrapCase, guarded bool) {
+	eachCase(t, wrapCases(), func(t *testing.T, tc wrapCase, guarded bool) {
 		ctx := wrapContext(t)
 		s := newWrapServer(t)
 		first, second := bytes.Repeat([]byte("first "), 200), bytes.Repeat([]byte("second"), 300)
@@ -326,14 +386,14 @@ func TestWrapperCopyAndMove(t *testing.T) {
 		require.NoError(t, err, "copy within the remote over existing")
 		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: second, d: second})
 
-		// Without an intent only the source info of crypt and chunker shows the
-		// wrapper; the other streams are guarded like those of plain TelDrive.
-		if guarded && tc.backend != "crypt" && tc.backend != "chunker" {
-			return
-		}
+		require.Zero(t, s.guarded, "guarded uploads")
 		_, err = operations.Rcat(ctx, f, c, io.NopCloser(bytes.NewReader(first)), time.Unix(2000, 0), nil)
 		require.NoError(t, err, "rcat")
 		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: second, c: first, d: second})
+		// Without an intent only the source info of crypt and chunker shows the
+		// wrapper; the other streams are guarded like those of plain TelDrive.
+		streamGuarded := guarded && tc.backend != "crypt" && tc.backend != "chunker"
+		require.Equal(t, streamGuarded, s.guarded != 0)
 
 		// As a program saves a file in a mount without a cache.
 		_, err = operations.Rcat(ctx, f, b, io.NopCloser(bytes.NewReader(second)), time.Unix(2000, 0), nil)
@@ -344,22 +404,112 @@ func TestWrapperCopyAndMove(t *testing.T) {
 	})
 }
 
-// Plain TelDrive refuses this move, but not after it trashed the destination.
+// A stream that was sent and verified does not block its name for the rest of
+// the command. Compress first sends a stream under a temporary name.
+func TestStreamOntoStreamedName(t *testing.T) {
+	first := bytes.Repeat([]byte("compressible first\n"), 20000)
+	second := bytes.Repeat([]byte("compressible second\n"), 30000)
+	small := []byte("small")
+	eachCase(t, streamCases(), func(t *testing.T, tc wrapCase, guarded bool) {
+		ctx := wrapContext(t)
+		s := newWrapServer(t)
+		f := s.wrap(ctx, tc, guarded)
+		name := tc.dir + "file"
+		for i, data := range [][]byte{first, second, small, small, first} {
+			_, err := operations.RcatSize(ctx, f, name, io.NopCloser(bytes.NewReader(data)), -1, time.Unix(int64(2000+i), 0), nil)
+			assert.NoError(t, err, "stream %d", i)
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{name: data})
+		}
+		_, err := operations.RcatSize(ctx, f, name, io.NopCloser(bytes.NewReader(second)), int64(len(second)), time.Unix(3000, 0), nil)
+		require.NoError(t, err, "stream of known size")
+		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{name: second})
+	})
+}
+
+// The entry of a stream whose completion answer was lost stays, so the next
+// write to that name is refused.
+func TestLostStreamKeepsEntry(t *testing.T) {
+	data := func(text string) []byte { return bytes.Repeat([]byte(text+"\n"), 60000) }
+	eachCase(t, streamCases()[2:], func(t *testing.T, tc wrapCase, guarded bool) {
+		ctx := wrapContext(t)
+		s := newWrapServer(t)
+		s.loseDone = func(session int) bool { return session == 1 }
+		f := s.wrap(ctx, tc, guarded)
+		stream := func(text string, modTime int64) error {
+			_, err := operations.Rcat(ctx, f, tc.dir+"b", io.NopCloser(bytes.NewReader(data(text))), time.Unix(modTime, 0), nil)
+			return err
+		}
+		require.Error(t, stream("b", 2000))
+		require.ErrorIs(t, stream("c", 2001), errAdmissionConflict)
+		require.Len(t, s.order, 1)
+		if tc.backend != "compress" { // it has not renamed the stream or written its metadata
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{tc.dir + "b": data("b")})
+		}
+	})
+}
+
+// Plain TelDrive refuses a move onto a name whose last upload has an unknown
+// outcome, but not after it trashed the destination.
 func TestRefusedMoveKeepsDestination(t *testing.T) {
-	ctx := wrapContext(t)
-	s := newWrapServer(t)
-	f := s.remote(ctx, "")
-	for _, name := range []string{"a", "b"} {
-		_, err := operations.Rcat(ctx, f, name, io.NopCloser(strings.NewReader(name)), time.Unix(2000, 0), nil)
+	eachCase(t, []wrapCase{{name: "plain", backend: "teldrive"}}, func(t *testing.T, tc wrapCase, guarded bool) {
+		ctx := wrapContext(t)
+		s := newWrapServer(t)
+		s.loseDone = func(session int) bool { return session == 2 }
+		f := s.wrap(ctx, tc, guarded)
+		for _, name := range []string{"a", "b"} {
+			_, err := operations.Rcat(ctx, f, name, io.NopCloser(strings.NewReader(name)), time.Unix(2000, 0), nil)
+			require.Equal(t, name == "b", err != nil, "%v", err)
+		}
+		src, err := f.NewObject(ctx, "a")
 		require.NoError(t, err)
-	}
-	src, err := f.NewObject(ctx, "a")
-	require.NoError(t, err)
-	dst, err := f.NewObject(ctx, "b")
-	require.NoError(t, err)
-	_, err = operations.Move(ctx, f, dst, "b", src)
-	require.ErrorIs(t, err, errAdmissionUnresolved)
-	requireWrapped(ctx, t, f, map[string][]byte{"a": []byte("a"), "b": []byte("b")})
+		dst, err := f.NewObject(ctx, "b")
+		require.NoError(t, err)
+		_, err = operations.Move(ctx, f, dst, "b", src)
+		require.ErrorIs(t, err, errAdmissionUnresolved)
+		requireWrapped(ctx, t, f, map[string][]byte{"a": []byte("a"), "b": []byte("b")})
+	})
+}
+
+// eachMount runs a VFS test without a command ID, as in a real mount, and with one.
+func eachMount(t *testing.T, run func(t *testing.T, mountContext func(*testing.T) context.Context)) {
+	t.Run("mount", func(t *testing.T) {
+		run(t, func(t *testing.T) context.Context {
+			ctx := wrapContext(t)
+			fs.GetConfig(ctx).CommandRunID = 0
+			return ctx
+		})
+	})
+	t.Run("command", func(t *testing.T) { run(t, wrapContext) })
+}
+
+// A mount without a cache sends streams.
+func TestWrapperVFSWithoutCache(t *testing.T) {
+	first, second := bytes.Repeat([]byte("first "), 200), bytes.Repeat([]byte("second"), 30000)
+	eachMount(t, func(t *testing.T, mountContext func(*testing.T) context.Context) {
+		eachCase(t, streamCases(), func(t *testing.T, tc wrapCase, guarded bool) {
+			ctx := mountContext(t)
+			s := newWrapServer(t)
+			opt := vfscommon.Opt
+			opt.PollInterval = 0
+			v := vfs.New(ctx, s.wrap(ctx, tc, guarded), &opt)
+			defer v.Shutdown()
+			d, e := tc.dir+"d", tc.dir+"e"
+			require.NoError(t, v.Mkdir(d, 0o700))
+			require.NoError(t, v.WriteFile(d+"/a", first, 0o600))
+			require.NoError(t, v.WriteFile(d+"/a", second, 0o600))
+			require.NoError(t, v.WriteFile(d+"/b", first, 0o600))
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{d + "/a": second, d + "/b": first})
+			require.NoError(t, v.Rename(d+"/a", d+"/b"))
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{d + "/b": second})
+			require.NoError(t, v.Rename(d, e))
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{e + "/b": second})
+			require.NoError(t, v.WriteFile(e+"/b", first, 0o600))
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{e + "/b": first})
+			require.NoError(t, v.Remove(e+"/b"))
+			require.NoError(t, v.Remove(e))
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), nil)
+		})
+	})
 }
 
 func wrapVFS(ctx context.Context, f fs.Fs, writeBack time.Duration) *vfs.VFS {
@@ -371,38 +521,40 @@ func wrapVFS(ctx context.Context, f fs.Fs, writeBack time.Duration) *vfs.VFS {
 }
 
 func TestWrapperVFSWriteAndRename(t *testing.T) {
-	eachWrapper(t, func(t *testing.T, tc wrapCase, guarded bool) {
-		oldCacheDir := config.GetCacheDir()
-		require.NoError(t, config.SetCacheDir(t.TempDir()))
-		t.Cleanup(func() { _ = config.SetCacheDir(oldCacheDir) })
-		ctx := wrapContext(t)
-		s := newWrapServer(t)
-		first, second := bytes.Repeat([]byte("first "), 200), bytes.Repeat([]byte("second"), 300)
-		a, b, c := tc.dir+"a", tc.dir+"b", tc.dir+"c"
+	eachMount(t, func(t *testing.T, mountContext func(*testing.T) context.Context) {
+		eachCase(t, wrapCases(), func(t *testing.T, tc wrapCase, guarded bool) {
+			oldCacheDir := config.GetCacheDir()
+			require.NoError(t, config.SetCacheDir(t.TempDir()))
+			t.Cleanup(func() { _ = config.SetCacheDir(oldCacheDir) })
+			ctx := mountContext(t)
+			s := newWrapServer(t)
+			first, second := bytes.Repeat([]byte("first "), 200), bytes.Repeat([]byte("second"), 300)
+			a, b, c := tc.dir+"a", tc.dir+"b", tc.dir+"c"
 
-		v := wrapVFS(ctx, s.wrap(ctx, tc, guarded), 10*time.Millisecond)
-		require.NoError(t, v.WriteFile(a, first, 0o600))
-		require.NoError(t, v.WriteFile(b, second, 0o600))
-		v.WaitForWriters(10 * time.Second)
-		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{a: first, b: second})
-		require.NoError(t, v.Rename(a, c))
-		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{c: first, b: second})
-		require.NoError(t, v.Rename(c, b))
-		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: first})
-		v.Shutdown()
+			v := wrapVFS(ctx, s.wrap(ctx, tc, guarded), 10*time.Millisecond)
+			require.NoError(t, v.WriteFile(a, first, 0o600))
+			require.NoError(t, v.WriteFile(b, second, 0o600))
+			v.WaitForWriters(10 * time.Second)
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{a: first, b: second})
+			require.NoError(t, v.Rename(a, c))
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{c: first, b: second})
+			require.NoError(t, v.Rename(c, b))
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: first})
+			v.Shutdown()
 
-		// A dirty file left by a stopped mount is sent by the next one.
-		v = wrapVFS(ctx, s.wrap(ctx, tc, guarded), time.Hour)
-		require.NoError(t, v.WriteFile(b, second, 0o600))
-		v.Shutdown()
-		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: first})
-		v = wrapVFS(ctx, s.wrap(ctx, tc, guarded), 10*time.Millisecond)
-		defer v.Shutdown()
-		require.Eventually(t, func() bool {
-			o, err := s.wrap(ctx, tc, guarded).NewObject(ctx, b)
-			return err == nil && o.Size() == int64(len(second))
-		}, 20*time.Second, 20*time.Millisecond)
-		requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: second})
+			// A dirty file left by a stopped mount is sent by the next one.
+			v = wrapVFS(ctx, s.wrap(ctx, tc, guarded), time.Hour)
+			require.NoError(t, v.WriteFile(b, second, 0o600))
+			v.Shutdown()
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: first})
+			v = wrapVFS(ctx, s.wrap(ctx, tc, guarded), 10*time.Millisecond)
+			defer v.Shutdown()
+			require.Eventually(t, func() bool {
+				o, err := s.wrap(ctx, tc, guarded).NewObject(ctx, b)
+				return err == nil && o.Size() == int64(len(second))
+			}, 20*time.Second, 20*time.Millisecond)
+			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: second})
+		})
 	})
 }
 

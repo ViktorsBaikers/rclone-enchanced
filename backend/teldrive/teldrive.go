@@ -1193,6 +1193,10 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 // This will create a duplicate if we upload a new file without
 // checking to see if there is one already - use Put() for that.
 func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	finished, err := f.admitStream(ctx, src, src.Remote())
+	if err != nil {
+		return nil, err
+	}
 	uploaded, err := f.putUnchecked(ctx, in, src, options...)
 	if err != nil {
 		return uploaded, err
@@ -1217,6 +1221,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	current.guardedResult = original.guardedResult
 	current.generation = original.generation
 	current.guardedEpoch = original.guardedEpoch
+	finished()
 	return resolved, nil
 }
 
@@ -1288,7 +1293,14 @@ func (o *Object) GuardedWriteResult() (fs.GuardedWriteResult, bool) {
 // The new object may have been created if an error is returned
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
 	if src.Size() < 0 {
-		updated, err := o.fs.putUnchecked(ctx, in, fs.NewOverrideRemote(src, o.Remote()), options...)
+		src = fs.NewOverrideRemote(src, o.Remote())
+	}
+	finished, err := o.fs.admitStream(ctx, src, o.Remote())
+	if err != nil {
+		return err
+	}
+	if src.Size() < 0 {
+		updated, err := o.fs.putUnchecked(ctx, in, src, options...)
 		if err != nil {
 			return err
 		}
@@ -1297,6 +1309,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return errAdmissionUnresolved
 		}
 		o.assign(completed)
+		finished()
 		return nil
 	}
 	info, err := o.uploadMultipart(ctx, o.Remote(), in, src)
@@ -1304,8 +1317,12 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 	before := o.clone()
-	if _, err = o.completeUpload(ctx, info); err != nil || !info.completed {
+	if _, err = o.completeUpload(ctx, info); err != nil {
 		return err
+	}
+	if !info.completed {
+		finished()
+		return nil
 	}
 	// A replayed receipt is adopted only while its file is still at this name.
 	current, err := o.fs.lookupAcknowledgedUpload(ctx, o.Remote())
@@ -1318,8 +1335,10 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 	if err != nil {
 		o.assign(before)
+		return err
 	}
-	return err
+	finished()
+	return nil
 }
 
 // PutStream uploads to the remote path with the modTime given of indeterminate size

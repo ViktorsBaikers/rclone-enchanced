@@ -837,7 +837,7 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 		if err := verifyAdmissionUploadSource(ctx, intent.Source, manifest); err != nil {
 			return nil, err
 		}
-	} else if !wrappedIntent(ctx) { // the bytes sent need not be those of a local source
+	} else if !isWrappedUpload(ctx, info.source) { // the bytes sent need not be those of a local source
 		if err := info.verifyLocalSource(ctx, manifest); err != nil {
 			return nil, err
 		}
