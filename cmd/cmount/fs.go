@@ -329,6 +329,9 @@ func (fsys *FS) CreateEx(filePath string, mode uint32, fi *fuse.FileInfo_t) (err
 	// translate the fuse flags to os flags
 	flags := translateOpenFlags(fi.Flags) | os.O_CREATE
 	handle, err := file.Open(flags)
+	if err == vfs.ESTALE { // the file was replaced meanwhile
+		handle, err = fsys.VFS.OpenFile(filePath, flags, 0777)
+	}
 	if err != nil {
 		return translateError(err)
 	}
