@@ -1471,7 +1471,7 @@ func (c *Cache) purgeOverQuota() {
 		c.cond.Broadcast()
 	} else if c.preservedUsed > 0 && !c.preservedNote {
 		c.preservedNote = true
-		fs.Logf(nil, "vfs cache: over quota; data kept aside holds %d bytes and stays until you move or delete it", c.preservedUsed)
+		fs.Logf(nil, "vfs cache: over quota; data kept aside in %q holds %d bytes and stays until you move or delete it", c.root, c.preservedUsed)
 	}
 }
 

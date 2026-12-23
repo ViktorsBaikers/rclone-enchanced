@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,7 +98,9 @@ func TestPreservedFilesSurviveQuotaPurge(t *testing.T) {
 	p := writePreserved(t, c, "big.txt", strings.Repeat("x", 100), 0)
 	require.NoError(t, c.reload(context.Background()))
 
+	logs := captureLog(t, fs.SlogLevelNotice)
 	c.purgeOverQuota()
+	assert.Equal(t, 1, logs.count(filepath.Dir(p)))
 	c.purgeClean()
 	c.purgeOld(0)
 	assert.FileExists(t, p)
