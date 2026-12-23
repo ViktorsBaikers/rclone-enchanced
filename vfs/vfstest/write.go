@@ -90,11 +90,13 @@ func cachedSize(t *testing.T, leaf string) int64 {
 		if !strings.HasSuffix(path, string(filepath.Separator)+name) {
 			return nil
 		}
-		body, err := os.ReadFile(path)
+		in, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		return json.Unmarshal(body, &info)
+		err = json.NewDecoder(in).Decode(&info) // written ranges can follow
+		_ = in.Close()
+		return err
 	})
 	require.NoError(t, err)
 	return info.Rs.Size()

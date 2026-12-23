@@ -88,22 +88,24 @@ type Item struct {
 	storeDone         chan struct{}
 	guardActive       bool // the remote requires guarded writes
 	guardJournal      *fs.GuardedWriteJournal
-	guardHeld         string      // sticky non-runnable reason
-	mutationUncertain bool        // a local mutation marker outlived its data sync
-	renames           int         // number of renames, which replace the downloaders
-	unlinked          bool        // the name was removed or taken by another item
-	stale             bool        // unlinked because the remote object was replaced
-	mayReplace        bool        // dirty and renamed or from an earlier run, so it can replace a remote file unknown here
-	completing        bool        // opened by the upload to fetch missing ranges
-	pause             *Pause      // this has set admissionChanging
-	handles           int         // file handles that hold the item, opened or not
-	owner             any         // the file of the first of these handles
-	saves             int         // number of saves of the metadata
-	changes           int64       // number of changes of the data
-	synced            int64       // of these, the number which is on the disk
-	savedInfo         *Info       // what the metadata on the disk is, if it was synced
-	rangeSaves        int         // immediate saves of written ranges since the file was opened
-	saveTimer         *time.Timer // pending save of written ranges
+	guardHeld         string       // sticky non-runnable reason
+	mutationUncertain bool         // a local mutation marker outlived its data sync
+	renames           int          // number of renames, which replace the downloaders
+	unlinked          bool         // the name was removed or taken by another item
+	stale             bool         // unlinked because the remote object was replaced
+	mayReplace        bool         // dirty and renamed or from an earlier run, so it can replace a remote file unknown here
+	completing        bool         // opened by the upload to fetch missing ranges
+	pause             *Pause       // this has set admissionChanging
+	handles           int          // file handles that hold the item, opened or not
+	owner             any          // the file of the first of these handles
+	saves             int          // number of saves of the metadata
+	changes           int64        // number of changes of the data
+	synced            int64        // of these, the number which is on the disk
+	savedInfo         *Info        // what the metadata on the disk is, if it was synced
+	rangeSaves        int          // immediate saves of written ranges since the file was opened
+	saveTimer         *time.Timer  // pending save of written ranges
+	writing           ranges.Range // where a write is under way, which a download must not touch
+	changed           ranges.Range // what the change that is under way wrote, for _saveRanges
 }
 
 // Info is persisted to backing store
@@ -114,6 +116,7 @@ type Info struct {
 	Rs               ranges.Ranges   // which parts of the file are present
 	Fingerprint      string          // fingerprint of remote object
 	Dirty            bool            // set if the backing file has been modified
+	SourceEnd        *int64          `json:",omitempty"` // from here on a changed file has nothing of its remote version, nil if it was never cut
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Distrusted       ranges.Ranges   `json:",omitempty"` // which parts were present before _distrust
 	UploadGeneration string          `json:",omitempty"`
@@ -229,12 +232,23 @@ func newItem(c *Cache, name string) (item *Item) {
 		}
 	}
 
+	if !guarded && item.info.Dirty && item.info.Fingerprint == "" {
+		// It never had a remote version, so all that is in the file was written
+		// here, whatever a kill kept from the metadata.
+		item.info.SourceEnd = new(int64)
+	}
+
 	// Get size estimate (which is best we can do until Open() called)
 	if statErr == nil {
 		if !guarded && err == nil && item.info.Dirty && fi.Size() < item.info.Size {
 			err = &shortDataError{size: fi.Size(), recorded: item.info.Size}
 		}
 		item.info.Size = fi.Size()
+		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: fi.Size()})
+		if end, ok := item._sourceEnd(); ok && err == nil && end < item.info.Size {
+			// Not all of it need be in the metadata, but it was all written here.
+			item._written(end, item.info.Size-end)
+		}
 	}
 	if exists && err != nil {
 		if guarded {
@@ -300,6 +314,14 @@ func (item *Item) load() (exists bool, err error) {
 	item.info.MoveFrom, item.info.MoveTo = "", ""
 	if err != nil {
 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
+	}
+	// Those from _appendRange. After a power cut their data can be missing.
+	for item.info.Boot == bootID() {
+		var r ranges.Range
+		if decoder.Decode(&r) != nil { // the end, or a write that was cut short
+			break
+		}
+		item.info.Rs.Insert(r)
 	}
 	return true, nil
 }
@@ -484,7 +506,8 @@ const (
 )
 
 // _saveRanges saves the metadata after a write of a dirty item, at once or
-// within saveInterval.
+// within saveInterval. Until then the range of the write follows the metadata,
+// or a start after a kill would put the remote version over it.
 //
 // Call with the lock held.
 func (item *Item) _saveRanges() error {
@@ -495,7 +518,34 @@ func (item *Item) _saveRanges() error {
 	if item.saveTimer == nil {
 		item.saveTimer = time.AfterFunc(saveInterval, item.saveDelayed)
 	}
+	if end, ok := item._sourceEnd(); ok && item.changed.Pos >= end {
+		return nil // newItem knows
+	}
+	if item._appendRange(item.changed) != nil {
+		return item._save()
+	}
 	return nil
+}
+
+// _appendRange adds a range to the metadata on the disk without a sync, which
+// is enough for a kill.
+//
+// Call with the lock held.
+func (item *Item) _appendRange(r ranges.Range) (err error) {
+	if item.unlinked {
+		return nil
+	}
+	body, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	out, err := file.OpenFile(item.c.toOSPathMeta(item.name), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	defer fs.CheckClose(out, &err)
+	_, err = out.Write(append(body, '\n'))
+	return err
 }
 
 func (item *Item) saveDelayed() {
@@ -659,19 +709,11 @@ func (item *Item) Truncate(size int64) (err error) {
 	}
 
 	// A file which is shorter than its metadata says looks damaged at the next
-	// start, so the metadata shrinks first. Until the file does, the end counts
-	// as not cached.
-	oldInfo := item.info
-	undoShrink := func() {
-		item.info.Size = oldInfo.Size
-		if oldInfo.Dirty {
-			item.info.Rs = oldInfo.Rs
-		}
-	}
+	// start, so the metadata gets the new size first. The ranges follow later,
+	// as the end stays cached until the file is cut.
 	shrink := size < oldSize && !item.guardActive
 	if shrink {
 		item.info.Size = size
-		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: size})
 	}
 	begin := false
 	if size != oldSize || item.o == nil {
@@ -682,7 +724,7 @@ func (item *Item) Truncate(size int64) (err error) {
 			err = item._save() // it was dirty already, so that did not save
 		}
 		if err != nil {
-			undoShrink()
+			item.info.Size = oldSize
 			if begin {
 				err = errors.Join(err, item._finishWrite(begin, false))
 			}
@@ -693,23 +735,31 @@ func (item *Item) Truncate(size int64) (err error) {
 	}
 	err = item._truncate(size)
 	if err != nil {
-		undoShrink()
+		item.info.Size = oldSize
 		return errors.Join(err, item._finishWrite(begin, false))
 	}
 
 	changed := true
+	if end, ok := item._sourceEnd(); !item.guardActive && (!ok || size < end) {
+		item.info.SourceEnd = &size
+	}
 	if size > oldSize {
 		// Truncate extends the file in which case all new bytes are
 		// read as zeros. In this case we must show we have written to
 		// the new parts of the file.
 		item._written(oldSize, size-oldSize)
+		item.changed = ranges.Range{Pos: oldSize, Size: size - oldSize}
 	} else if size < oldSize {
 		// Truncate shrinks the file so clip the downloaded ranges
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: size})
 	} else {
 		changed = item.o == nil
 	}
-	return item._finishWrite(begin, changed)
+	err = item._finishWrite(begin, changed)
+	if err == nil && shrink && !begin {
+		err = item._save() // the next write may make it longer again
+	}
+	return err
 }
 
 // _stat gets the current stat of the backing file
@@ -1493,17 +1543,9 @@ func (item *Item) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// A newly created dirty file has no remote bytes to refill. Its local
-	// contents (including sparse zeroes) are authoritative even if a crash
-	// prevented the written ranges from being saved to the metadata.
 	if errors.Is(lookupErr, fs.ErrorObjectNotFound) {
 		item.mu.Lock()
-		if item.info.Fingerprint == "" {
-			size, sizeErr := item._getSize()
-			if sizeErr == nil {
-				item.info.Rs.Insert(ranges.Range{Pos: 0, Size: size})
-			}
-		} else if !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
+		if !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
 			item._logIncomplete(ErrIncompleteSource) // the upload can be a day away
 		}
 		item.mu.Unlock()
@@ -1565,6 +1607,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 		} else {
 			// remote object && no local object
 			// Set fingerprint
+			if item.info.Dirty && !item.guardActive {
+				item.info.SourceEnd = new(int64) // a file made here
+			}
 			item.info.Fingerprint = remoteFingerprint
 		}
 		if item.guardActive && item.info.Dirty {
@@ -2218,6 +2263,7 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 			return 0, err
 		}
 	}
+	item.writing = ranges.Range{Pos: off, Size: int64(len(b))}
 	item.mu.Unlock()
 	// Do the writing with Item.mu unlocked
 	n, err = item.fd.WriteAt(b, off)
@@ -2227,8 +2273,9 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 	item.mu.Lock()
 	item.changes++
 	if n > 0 {
+		start, end := min(off, item.info.Size), off+int64(n)
+		item.changed = ranges.Range{Pos: start, Size: end - start}
 		item._written(off, int64(n))
-		end := off + int64(n)
 		// Writing off the end of the file so need to make some
 		// zeroes.  we do this by showing that we have written to the
 		// new parts of the file.
@@ -2240,6 +2287,8 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 			item.info.Size = end
 		}
 	}
+	item.writing = ranges.Range{}
+	item.cond.Broadcast()
 	if begin || n > 0 || item.info.MutationMarker != "" {
 		err = errors.Join(err, item._finishWrite(begin, n > 0))
 	}
@@ -2259,6 +2308,9 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 // bytes which were processed but not actually written to the file.
 func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, err error) {
 	item.mu.Lock()
+	for !item.writing.Intersection(ranges.Range{Pos: off, Size: int64(len(b))}).IsEmpty() {
+		item.cond.Wait() // the new data may be in the file, but is not in the ranges yet
+	}
 
 	// Don't write past the end of the item. If the file was shrunk
 	// with Truncate while the remote object is still longer, the

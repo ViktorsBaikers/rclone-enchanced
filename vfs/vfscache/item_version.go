@@ -81,13 +81,27 @@ func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClos
 //
 // Call with the lock held.
 func (item *Item) _sourceSize(o fs.Object) int64 {
-	if item.info.Dirty && !item.guardActive {
-		original, _, _ := splitFingerprint(item.info.Fingerprint)
-		if size, err := strconv.ParseInt(original, 10, 64); err == nil {
-			return size
-		}
+	if end, ok := item._sourceEnd(); ok {
+		return end
 	}
 	return o.Size()
+}
+
+// _sourceEnd returns how much of the start of a changed file can be from the
+// version it was changed from, if that is known.
+//
+// Call with the lock held.
+func (item *Item) _sourceEnd() (end int64, ok bool) {
+	if !item.info.Dirty || item.guardActive {
+		return 0, false
+	}
+	original, _, _ := splitFingerprint(item.info.Fingerprint)
+	size, err := strconv.ParseInt(original, 10, 64)
+	ok = err == nil && size >= 0
+	if cut := item.info.SourceEnd; cut != nil && (!ok || *cut < size) {
+		return *cut, true
+	}
+	return size, ok
 }
 
 // _setObject sets the object after its name or modification time changed. The
@@ -106,6 +120,8 @@ func (item *Item) _setObject(o fs.Object) {
 		if size != newSize || hash != "" && newHash != "" && hash != newHash {
 			return
 		}
+	} else if item.info.Dirty && !item.guardActive {
+		item.info.SourceEnd = new(int64) // a file made here
 	}
 	item.info.Fingerprint = fingerprint
 }

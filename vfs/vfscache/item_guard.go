@@ -845,6 +845,7 @@ func (item *Item) _beginWrite() (bool, error) {
 	item.mu.Lock()
 	item.writeWasDirty = item.info.Dirty
 	if !item.writeWasDirty {
+		item.info.SourceEnd = nil
 		item._distrust()
 		if err := item._syncData(); err != nil {
 			item.admissionChanging = false
@@ -887,11 +888,14 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 				_ = item._saveGuardLocked()
 			}
 		}
-		// Without a remote object nothing can refill unrecorded ranges, so an
+		// Without a remote version nothing can refill unrecorded ranges, so an
 		// unguarded write saves only with a new generation, as upstream.
 		if begin || marker != "" || item.guardActive {
 			err = item._save()
-		} else if item.o != nil {
+		} else if item.info.Fingerprint != "" {
+			for item.admissionChanging {
+				item.cond.Wait() // a rename may have saved the ranges already
+			}
 			err = item._saveRanges()
 		}
 		if err != nil && marker != "" {
