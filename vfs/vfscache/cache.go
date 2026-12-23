@@ -84,9 +84,8 @@ type Cache struct {
 	preservedUsed int64              // bytes held by kept-aside unreadable-metadata data files
 	preservedNote bool               // the quota note about preserved data was logged
 
-	moveMu sync.Mutex // held while an item gets a new name, taken before mu
-	moving string     // the old name until the move is finished, protected by mu
-	moved  *sync.Cond // signals the end of a move, uses mu
+	moving map[string]bool // names of running moves, true for an old one that is free already, protected by mu
+	moved  *sync.Cond      // signals the end of a move, uses mu
 
 	preservedMu sync.Mutex          // protects preserved; never held while taking another lock
 	preserved   map[string]struct{} // OS paths of kept-aside unreadable-metadata data files
@@ -190,6 +189,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		metaTmp:    metaTmpOSPath,
 		dedicated:  parentOSPath,
 		item:       make(map[string]*Item),
+		moving:     make(map[string]bool),
 		errItems:   make(map[string]error),
 		preserved:  make(map[string]struct{}),
 		hashType:   hashType,
@@ -498,7 +498,7 @@ func (c *Cache) toOSPathMeta(name string) string {
 //
 // must be called with mu held
 func (c *Cache) _get(name string) (item *Item, found bool) {
-	for c.moving == name && name != "" {
+	for c.moving[name] {
 		c.moved.Wait()
 	}
 	item = c.item[name]
@@ -508,6 +508,30 @@ func (c *Cache) _get(name string) (item *Item, found bool) {
 		c.item[name] = item
 	}
 	return item, found
+}
+
+// beginMove waits until no other move of one of the names runs. The caller has
+// to call endMove.
+func (c *Cache) beginMove(name, newName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for {
+		_, busy := c.moving[name]
+		_, newBusy := c.moving[newName]
+		if !busy && !newBusy {
+			break
+		}
+		c.moved.Wait()
+	}
+	c.moving[name], c.moving[newName] = false, false
+}
+
+func (c *Cache) endMove(name, newName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.moving, name)
+	delete(c.moving, newName)
+	c.moved.Broadcast()
 }
 
 // put puts item in the cache if the cleaner has dropped it, unless it has lost

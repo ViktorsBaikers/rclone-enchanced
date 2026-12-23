@@ -2604,13 +2604,13 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 // this name before, if any.
 //
 // The data and the metadata are two files, so a record of the move is written
-// first. From then on a start after a crash finishes the move. No other move
-// runs meanwhile and nobody creates a file under the old name, or the record
-// could be taken for one of another file.
+// first. From then on a start after a crash finishes the move. No other move of
+// one of the names runs meanwhile and nobody creates a file under the old name,
+// or the record could be taken for one of another file.
 func (item *Item) move(name, newName string, sync bool, pause *Pause, commit renameCommit) (replaced *Item, err error) {
 	c := item.c
-	c.moveMu.Lock()
-	defer c.moveMu.Unlock()
+	c.beginMove(name, newName)
+	defer c.endMove(name, newName)
 	item.mu.Lock()
 	record, saves := "", item.saves
 	hasData := item.fd != nil || item._exists()
@@ -2636,10 +2636,6 @@ func (item *Item) move(name, newName string, sync bool, pause *Pause, commit ren
 		item._finishMove(name, record, sync, saves)
 		item.mu.Unlock()
 	}
-	c.mu.Lock()
-	c.moving = ""
-	c.moved.Broadcast()
-	c.mu.Unlock()
 	return replaced, nil
 }
 
@@ -2742,7 +2738,7 @@ func (item *Item) swap(name, newName, record string, pause *Pause) (replaced *It
 	}
 	delete(c.item, name)
 	c.item[newName] = item
-	c.moving = name
+	c.moving[name] = true
 	item.name = newName
 	return replaced, nil
 }

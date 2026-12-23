@@ -9,6 +9,9 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -425,5 +428,44 @@ func TestSyncerSkipsBusyItem(t *testing.T) {
 	assert.Eventually(t, func() bool { return synced() == 10 }, 10*time.Second, 10*time.Millisecond)
 	for i := range 10 {
 		require.NoError(t, c.item[fmt.Sprintf("f%d", i)].Close(nil))
+	}
+}
+
+// Moves of different files do not wait for the syncs of each other.
+func TestMovesRunSideBySide(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	const files = 4
+	for i := range files {
+		for _, name := range []string{"t%d", "doc%d"} {
+			item, _ := c.get(fmt.Sprintf(name, i))
+			require.NoError(t, item.Open(nil))
+			_, err := item.WriteAt([]byte(name), 0)
+			require.NoError(t, err)
+			require.NoError(t, item.Close(nil))
+		}
+	}
+	previous, together := fsync, make(chan struct{})
+	defer func() { fsync = previous }()
+	var waiting atomic.Int32
+	fsync = func(f *os.File) error {
+		if strings.Contains(f.Name(), metaTmpDir) {
+			if waiting.Add(1) == files {
+				close(together)
+			}
+			select {
+			case <-together:
+			case <-time.After(5 * time.Second):
+				t.Error("a move waits for another one")
+			}
+		}
+		return previous(f)
+	}
+	var wg sync.WaitGroup
+	for i := range files {
+		wg.Go(func() { assert.NoError(t, c.Rename(fmt.Sprintf("t%d", i), fmt.Sprintf("doc%d", i), nil)) })
+	}
+	wg.Wait()
+	for i := range files {
+		assert.Equal(t, "t%d", string(readItem(t, c, fmt.Sprintf("doc%d", i))))
 	}
 }
