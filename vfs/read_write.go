@@ -443,11 +443,8 @@ func (fh *RWFileHandle) Sync() error {
 	if fh.closed {
 		return ECLOSED
 	}
-	if !fh.opened {
-		return nil
-	}
-	if fh.readOnly() {
-		return nil
+	if !fh.opened || fh.readOnly() {
+		return fh.file.Sync() // other handles may have changed it
 	}
 	return fh.item.Sync()
 }

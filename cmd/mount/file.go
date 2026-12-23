@@ -89,11 +89,9 @@ func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenR
 var _ fusefs.NodeFsyncer = (*File)(nil)
 
 // Fsync the file
-//
-// Note that we don't do anything except return OK
 func (f *File) Fsync(ctx context.Context, req *fuse.FsyncRequest) (err error) {
 	defer log.Trace(f, "")("err=%v", &err)
-	return nil
+	return translateError(f.File.Sync())
 }
 
 // Getxattr gets an extended attribute by the given name from the

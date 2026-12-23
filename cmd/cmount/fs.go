@@ -485,8 +485,14 @@ func (fsys *FS) Mknod(path string, mode uint32, dev uint64) (errc int) {
 // Fsync synchronizes file contents.
 func (fsys *FS) Fsync(path string, datasync bool, fh uint64) (errc int) {
 	defer log.Trace(path, "datasync=%v, fh=0x%X", datasync, fh)("errc=%d", &errc)
-	// This is a no-op for rclone
-	return 0
+	node, handle, errc := fsys.getNode(path, fh)
+	if errc != 0 {
+		return errc
+	}
+	if handle != nil {
+		return translateError(handle.Sync())
+	}
+	return translateError(node.Sync())
 }
 
 // Link creates a hard link to a file.

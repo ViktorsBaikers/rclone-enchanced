@@ -797,11 +797,23 @@ func (f *File) openRW(flags int) (fh *RWFileHandle, err error) {
 	return fh, nil
 }
 
-// Sync the file
-//
-// Note that we don't do anything except return OK
+// Sync writes the changes in the cache to the disk, whichever handle made them
+// and also after it was closed. Without a cache it does nothing.
 func (f *File) Sync() error {
-	return nil
+	f.mu.RLock()
+	var item *vfscache.Item
+	if f.d.vfs.cache != nil && !f.gone {
+		item = f.d.vfs.cache.DirtyItem(f._cachePath())
+	}
+	f.mu.RUnlock()
+	if item == nil {
+		return nil
+	}
+	err := item.Sync()
+	if err != nil && !item.IsDirty() {
+		return nil // it was uploaded meanwhile
+	}
+	return err
 }
 
 // Remove the file
