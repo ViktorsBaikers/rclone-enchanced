@@ -201,6 +201,9 @@ func newItem(c *Cache, name string) (item *Item) {
 
 	// Get size estimate (which is best we can do until Open() called)
 	if statErr == nil {
+		if !guarded && err == nil && item.info.Dirty && fi.Size() < item.info.Size {
+			err = &shortDataError{size: fi.Size(), recorded: item.info.Size}
+		}
 		item.info.Size = fi.Size()
 	}
 	if exists && err != nil {
@@ -517,7 +520,11 @@ func (item *Item) Truncate(size int64) (err error) {
 	} else {
 		changed = item.o == nil
 	}
-	return item._finishWrite(begin, changed)
+	err = item._finishWrite(begin, changed)
+	if err == nil && size < oldSize && !begin {
+		err = item._save() // or the file looks cut after a crash
+	}
+	return err
 }
 
 // _stat gets the current stat of the backing file
@@ -1134,6 +1141,12 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	if item.fd == nil {
 		checkErr(errors.New("vfs cache item: internal error: didn't Open file"))
 	} else {
+		if item.info.Dirty && !item.unlinked {
+			// The metadata must not say after a power cut that data is
+			// complete which never reached the disk.
+			fd := item.fd
+			unlockMutexForCall(&item.mu, func() { checkErr(fd.Sync()) })
+		}
 		checkErr(item.fd.Close())
 		item.fd = nil
 	}

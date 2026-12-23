@@ -63,7 +63,15 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 	return false, nil
 }
 
-// _unreadableMeta marks an unguarded item whose metadata could not be read.
+// shortDataError reports a dirty file which lost its end, as after a power cut.
+type shortDataError struct{ size, recorded int64 }
+
+func (e *shortDataError) Error() string {
+	return fmt.Sprintf("cached file is shorter than recorded (%d of %d bytes)", e.size, e.recorded)
+}
+
+// _unreadableMeta marks an unguarded item whose metadata could not be read or
+// does not match its data.
 // Nothing is saved, opened or sent until reload resolves it.
 //
 // Call with the lock held.
@@ -75,7 +83,7 @@ func (item *Item) _unreadableMeta(loadErr error) {
 }
 
 // recoverUnreadableMeta resolves an unguarded item whose metadata could not
-// be read, so the file never stays unreadable. Which ranges are present is
+// be used, so the file never stays unreadable. Which ranges are present is
 // unknowable, so the data is never sent: it is kept aside, as it may hold
 // unsent changes, and the item is dropped so a remote object, if any, is
 // served. A failed lookup decides nothing and is retried.
@@ -106,10 +114,14 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
 		}
 		item.c.addPreserved(kept)
+		reason := "unreadable metadata"
+		if short, ok := errors.AsType[*shortDataError](item.admissionErr); ok {
+			reason = short.Error()
+		}
 		if lookupErr == nil {
-			fs.Errorf(item.name, "vfs cache: unreadable metadata, serving the remote object; kept the cached data, which may hold unsent changes, as %q", filepath.Base(kept))
+			fs.Errorf(item.name, "vfs cache: %s, serving the remote object; kept the cached data, which may hold unsent changes, as %q", reason, filepath.Base(kept))
 		} else {
-			fs.Errorf(item.name, "vfs cache: unreadable metadata and no remote copy; kept the cached data, which may hold unsent changes, as %q", filepath.Base(kept))
+			fs.Errorf(item.name, "vfs cache: %s and no remote copy; kept the cached data, which may hold unsent changes, as %q", reason, filepath.Base(kept))
 		}
 	}
 	item.metaUnreadable = false
