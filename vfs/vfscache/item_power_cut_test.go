@@ -411,6 +411,43 @@ func TestCloseWaitsForBackgroundSync(t *testing.T) {
 	assert.Less(t, calls.Load(), int32(4), "one file has two syncs")
 }
 
+// Before the first change of a file its data is synced, without blocking other
+// users of the file. Reading a changed file syncs nothing.
+func TestSyncBeforeChange(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	r.WriteObject(context.Background(), "f", "contents", time.Now())
+	obj, err := c.fremote.NewObject(context.Background(), "f")
+	require.NoError(t, err)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(obj))
+	_, err = item.ReadAt(make([]byte, 8), 0)
+	require.NoError(t, err)
+	previous := fsync
+	t.Cleanup(func() { fsync = previous })
+	syncs := 0
+	fsync = func(f *os.File) error {
+		if syncs++; syncs == 1 {
+			assert.Equal(t, c.toOSPath("f"), f.Name())
+			if assert.True(t, item.mu.TryLock(), "a long sync blocks readers") {
+				item.mu.Unlock()
+			}
+		}
+		return nil
+	}
+	_, err = item.WriteAt([]byte("n"), 0)
+	require.NoError(t, err)
+	assert.NotZero(t, syncs)
+	require.NoError(t, item.Close(nil))
+	syncs = 0
+	for range 3 {
+		require.NoError(t, item.Open(obj))
+		_, err = item.ReadAt(make([]byte, 8), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	assert.Zero(t, syncs)
+}
+
 // A rename that fails on the disk leaves both files as they were.
 func TestFailedRenameKeepsBothFiles(t *testing.T) {
 	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)

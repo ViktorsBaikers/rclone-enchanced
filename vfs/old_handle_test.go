@@ -269,6 +269,24 @@ func (f *uploadingFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	return f.Fs.Put(ctx, in, src, options...)
 }
 
+// A modification time that waits for the last writer goes with the old file. It
+// does not reach the one which has the name by then.
+func TestOldHandleLeavesModTimeAlone(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "f", "contents")
+	unused, err := v.OpenFile("f", os.O_RDWR, 0)
+	require.NoError(t, err)
+	node, err := v.Stat("f")
+	require.NoError(t, err)
+	require.NoError(t, node.SetModTime(time.Now().Add(-24*time.Hour)))
+	require.NoError(t, v.Remove("f"))
+	r.WriteObject(context.Background(), "f", "new contents", time.Now())
+	require.NoError(t, unused.Close())
+	o, err := r.Fremote.NewObject(context.Background(), "f")
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now(), o.ModTime(context.Background()), time.Hour)
+}
+
 // An upload of old changes is over before another file is moved onto the name
 // on the remote, and goes on if that move fails.
 func TestRenameOverRunningUpload(t *testing.T) {
