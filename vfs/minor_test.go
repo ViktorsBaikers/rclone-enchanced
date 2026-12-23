@@ -2,9 +2,11 @@ package vfs
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/rclone/rclone/fs/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,5 +36,51 @@ func TestTruncateByNameBeforeUpload(t *testing.T) {
 				assert.Equal(t, want, getRemote(t, r, name))
 			})
 		}
+	}
+}
+
+// An interrupted move that can not be finished concerns that file only.
+func TestStartWithUnfinishableMove(t *testing.T) {
+	for _, what := range []string{"directory", "data", "metadata"} {
+		t.Run(what, func(t *testing.T) {
+			_, _, v := newHookVFS(t)
+			mustWrite(t, v, "other", os.O_CREATE|os.O_WRONLY, "other contents")
+			mustWrite(t, v, "x", os.O_CREATE|os.O_WRONLY, "contents of x")
+			stats := v.cache.Stats()
+			data, meta := stats["path"].(string), stats["pathMeta"].(string)
+			v = restartVFS(t, v) // has everything saved
+			body, err := os.ReadFile(filepath.Join(meta, "x"))
+			require.NoError(t, err)
+			body = []byte(strings.Replace(string(body), "{", `{"MoveFrom":"x","MoveTo":"d/y",`, 1))
+			root := config.GetCacheDir()
+			rel, err := filepath.Rel(filepath.Join(root, "vfsMeta"), meta)
+			require.NoError(t, err)
+			tmp := filepath.Join(root, "vfsMeta", "#vfsMetaTmp", rel)
+			v.Shutdown()
+			require.NoError(t, os.WriteFile(filepath.Join(tmp, "move-.admission-1"), body, 0o600))
+			switch what {
+			case "directory":
+				require.NoError(t, os.WriteFile(filepath.Join(data, "d"), nil, 0o600))
+			case "data":
+				require.NoError(t, os.MkdirAll(filepath.Join(data, "d", "y"), 0o700))
+			case "metadata":
+				require.NoError(t, os.MkdirAll(filepath.Join(meta, "d", "y", "z"), 0o700))
+			}
+			v = restartVFS(t, v)
+			require.NotNil(t, v.cache)
+			assert.Equal(t, "other contents", mustRead(t, v, "other"))
+			if what == "metadata" { // the data has moved already
+				kept, err := filepath.Glob(filepath.Join(data, "d", "y.#vfs-unreadable-meta-*"))
+				require.NoError(t, err)
+				require.Len(t, kept, 1)
+				body, err := os.ReadFile(kept[0])
+				require.NoError(t, err)
+				assert.Equal(t, "contents of x", string(body))
+			} else {
+				assert.Equal(t, "contents of x", mustRead(t, v, "x"))
+			}
+			_, err = os.Stat(filepath.Join(tmp, "move-.admission-1"))
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		})
 	}
 }

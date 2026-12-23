@@ -149,16 +149,10 @@ func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error)
 			break
 		}
 		// They may belong to a file that is gone, so they can not be sent.
-		kept, keepErr := keepAside(c.toOSPath(to))
-		if keepErr == nil {
-			keepErr = os.Remove(c.toOSPathMeta(to))
-		} else if _, statErr := os.Stat(c.toOSPath(to)); os.IsNotExist(statErr) {
-			break
-		}
+		kept, keepErr := c.keepData(to)
 		if keepErr != nil {
 			return false, keepErr
 		}
-		c.addPreserved(kept)
 		fs.Errorf(to, "vfs cache: rclone ended while %q was renamed to this and it is unknown whether that happened: %v. Kept the changes that were not uploaded as %q", from, err, filepath.Base(kept))
 	case moved:
 		if saved, err := c.recordSaved(from, to, record); saved != "" || err != nil {

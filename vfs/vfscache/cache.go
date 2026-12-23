@@ -354,10 +354,10 @@ func (c *Cache) finishSaves() error {
 		osPath := filepath.Join(c.metaTmp, entry.Name())
 		if strings.HasPrefix(entry.Name(), movePrefix) || strings.HasPrefix(entry.Name(), dirMovePrefix) {
 			if err := c.finishMove(osPath); err != nil {
-				return fmt.Errorf("failed to finish an interrupted rename: %w", err)
+				fs.Errorf(c.fremote, "vfs cache: failed to finish an interrupted rename: %v", err)
 			}
 		} else if err := os.Remove(osPath); err != nil && !os.IsNotExist(err) {
-			return err
+			fs.Errorf(c.fremote, "vfs cache: failed to remove an interrupted metadata save: %v", err)
 		}
 	}
 	return nil
@@ -376,22 +376,45 @@ func (c *Cache) finishMove(record string) error {
 	if info.MoveDir {
 		return c.finishDirMove(record, info)
 	} else if info.MoveCheck {
-		if goOn, err := c.checkRemoteMove(record, info); !goOn || err != nil {
-			return err
+		goOn, err := c.checkRemoteMove(record, info)
+		if err != nil {
+			_, keepErr := c.keepData(info.MoveTo) // or it could be sent over the file that moved
+			return errors.Join(err, keepErr, os.Remove(record))
+		} else if !goOn {
+			return nil
 		}
 	}
+	// Whatever fails, the record goes. A later start would move another file.
 	if _, err = c.createItemDir(info.MoveTo); err != nil {
-		return err
+		return errors.Join(err, os.Remove(record))
 	}
 	// This does nothing if the data has moved already.
 	if err = rename(c.toOSPath(info.MoveFrom), c.toOSPath(info.MoveTo)); err != nil {
-		return err
+		return errors.Join(err, os.Remove(record))
 	}
 	if err = os.Remove(c.toOSPathMeta(info.MoveFrom)); err != nil && !os.IsNotExist(err) {
-		return err
+		fs.Errorf(info.MoveFrom, "vfs cache: failed to remove metadata of a renamed file: %v", err)
+	}
+	if err = os.Rename(record, c.toOSPathMeta(info.MoveTo)); err != nil {
+		kept, keepErr := c.keepData(info.MoveTo)
+		return errors.Join(fmt.Errorf("failed to replace metadata, kept the data of %q as %q: %w", info.MoveTo, filepath.Base(kept), err), keepErr, os.Remove(record))
 	}
 	fs.Infof(info.MoveTo, "vfs cache: finished an interrupted rename from %q", info.MoveFrom)
-	return os.Rename(record, c.toOSPathMeta(info.MoveTo))
+	return nil
+}
+
+// keepData puts the data of a file aside whose metadata can not be used.
+func (c *Cache) keepData(name string) (kept string, err error) {
+	if kept, err = keepAside(c.toOSPath(name)); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	c.addPreserved(kept)
+	if err = os.Remove(c.toOSPathMeta(name)); os.IsNotExist(err) {
+		err = nil
+	}
+	return kept, err
 }
 
 // metaTempName matches the names os.CreateTemp gives metadata saves.
