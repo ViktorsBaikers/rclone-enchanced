@@ -1166,11 +1166,17 @@ func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, d
 	encodedSrc := f.opt.Enc.FromStandardName(srcLeaf)
 	encodedDst := f.opt.Enc.FromStandardName(dstLeaf)
 	if len(collisions) > 0 {
-		if err := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedDst}, id); err != nil {
+		err := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedDst}, id)
+		if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "conflict" {
+			return f.moveBothTaken(ctx, id, encodedSrc, encodedDst, srcDirectoryID, dstDirectoryID)
+		}
+		if err != nil {
 			return fmt.Errorf("move: failed pre-rename: %w", err)
 		}
 		if err := f.moveFileToParent(ctx, id, dstDirectoryID); err != nil {
-			rollbackErr := f.updateFileInformation(context.Background(), &api.UpdateFileInformation{Name: encodedSrc}, id)
+			ctx, cancel := rollbackContext(ctx)
+			defer cancel()
+			rollbackErr := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedSrc}, id)
 			return errors.Join(fmt.Errorf("couldn't move file: %w", err), rollbackErr)
 		}
 		return nil
@@ -1179,10 +1185,53 @@ func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, d
 		return fmt.Errorf("couldn't move file: %w", err)
 	}
 	if err := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedDst}, id); err != nil {
-		rollbackErr := f.moveFileToParent(context.Background(), id, srcDirectoryID)
+		ctx, cancel := rollbackContext(ctx)
+		defer cancel()
+		rollbackErr := f.moveFileToParent(ctx, id, srcDirectoryID)
 		return errors.Join(fmt.Errorf("move: failed rename: %w", err), rollbackErr)
 	}
 	return nil
+}
+
+// moveRollbackTimeout bounds the undoing of a move, which goes on after ctx
+// was cancelled.
+const moveRollbackTimeout = time.Minute
+
+func rollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), moveRollbackTimeout)
+}
+
+// tempMoveName is the name of an entry on its way when each of the two
+// folders holds an entry with the name it has or gets in the other one.
+func tempMoveName(id string) string {
+	return ".rclone-move-" + id
+}
+
+// moveBothTaken moves and renames through a temporary name. The outcome of a
+// failed step can be unknown, so the rollback undoes both the move and the
+// rename. If the last rename was applied after all, neither can be undone, as
+// both names are taken, and the entry stays at its destination.
+func (f *Fs) moveBothTaken(ctx context.Context, id, encodedSrc, encodedDst, srcDirectoryID, dstDirectoryID string) error {
+	tempName := tempMoveName(id)
+	err := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: f.opt.Enc.FromStandardName(tempName)}, id)
+	if err == nil {
+		err = f.moveFileToParent(ctx, id, dstDirectoryID)
+	}
+	if err == nil {
+		err = f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedDst}, id)
+	}
+	if err == nil {
+		return nil
+	}
+	ctx, cancel := rollbackContext(ctx)
+	defer cancel()
+	moveErr := f.moveFileToParent(ctx, id, srcDirectoryID)
+	renameErr := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedSrc}, id)
+	err = fmt.Errorf("move through a temporary name failed: %w", err)
+	if rollbackErr := errors.Join(moveErr, renameErr); rollbackErr != nil {
+		return errors.Join(err, fmt.Errorf("rollback failed, the entry may be left as %q: %w", tempName, rollbackErr))
+	}
+	return err
 }
 
 func (f *Fs) moveFileToParent(ctx context.Context, id, destinationID string) error {
@@ -1681,7 +1730,7 @@ func (m *unknownDirMove) partLocation(ctx context.Context, f *Fs) (directoryID, 
 	directoryID, leaf = parentIDOrRoot(info.ParentId), f.opt.Enc.ToStandardName(info.Name)
 	ok = info.Status == "active" &&
 		(directoryID == m.srcDirectoryID || directoryID == m.dstDirectoryID) &&
-		(leaf == m.srcLeaf || leaf == m.dstLeaf)
+		(leaf == m.srcLeaf || leaf == m.dstLeaf || leaf == tempMoveName(m.id))
 	return directoryID, leaf, ok, nil
 }
 
