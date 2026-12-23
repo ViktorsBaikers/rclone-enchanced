@@ -508,7 +508,7 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 					dst, err := m.Fdst.NewObject(discoveryCtx, path.Join(job.dstRemote, leaf))
 					m.newObjectSem.Release(1)
 					if err != nil {
-						missing := errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound)
+						missing := errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorIsDir)
 						if !missing || fs.IsUploadAdmissionError(err) {
 							lookupErrors.Store(t.src.Remote(), err)
 						}

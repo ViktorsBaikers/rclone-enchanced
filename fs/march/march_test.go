@@ -924,6 +924,20 @@ func TestMarchJoinsLookupErrors(t *testing.T) {
 		require.ErrorIs(t, err, listingErr)
 	})
 
+	t.Run("a missing file is not an error", func(t *testing.T) {
+		dstFs, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		for _, missing := range []error{fs.ErrorObjectNotFound, fs.ErrorDirNotFound, fs.ErrorIsDir} {
+			m := newMarch(&failingLookupFs{Fs: dstFs, errs: map[string]error{
+				"a": missing,
+				"b": fmt.Errorf("lookup: %w", missing),
+			}})
+			m.dstListDir = func(context.Context, string, fs.ListRCallback) error { return nil }
+			_, err = m.processJob(listDirJob{srcDepth: 1, dstDepth: 1})
+			require.NoError(t, err)
+		}
+	})
+
 	t.Run("missing destination directory is not an error", func(t *testing.T) {
 		dstFs, err := mockfs.NewFs(ctx, "mock", "", nil)
 		require.NoError(t, err)
