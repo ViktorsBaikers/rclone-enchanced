@@ -287,12 +287,22 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			}
 		}
 
+		var pause *vfscache.Pause
+		if d.vfs.cache != nil && oldPath != newPath {
+			pause = d.vfs.cache.PauseUploads(oldPath, newPath) // the end of one changes f.o
+			defer pause.Resume()
+		}
 		f.mu.RLock()
 		o := f.o
 		d := f.d
 		f.mu.RUnlock()
+		if o == nil && pause != nil {
+			if o, err = f.replacedObject(ctx, oldPath); err != nil {
+				fs.Errorf(f.Path(), "File.Rename error: %v", err)
+				return err
+			}
+		}
 		var newObject fs.Object
-		var pause *vfscache.Pause
 		// if o is nil then are writing the file so no need to rename the object
 		if o != nil {
 			if o.Remote() == newPath {
@@ -303,9 +313,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 				return f.commitRename(destDir, newName, nil, func() error { return nil })
 			}
 
-			if d.vfs.cache != nil && oldPath != newPath {
-				pause = d.vfs.cache.PauseUploads(oldPath, newPath)
-				defer pause.Resume()
+			if pause != nil {
 				if err = pause.RecordMove(oldPath, newPath, o); err != nil {
 					fs.Errorf(f.Path(), "File.Rename error: %v", err)
 					return err
@@ -377,6 +385,22 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	}
 
 	return renameCall(ctx)
+}
+
+// replacedObject returns the file on the remote that the changes at cachePath
+// will replace, if they are of another file which was moved over it. It would
+// stay behind, or come back, when that goes.
+func (f *File) replacedObject(ctx context.Context, cachePath string) (fs.Object, error) {
+	if !f.d.vfs.cache.ReplacesUnknown(cachePath) {
+		return nil, nil
+	}
+	o, err := f.d.vfs.f.NewObject(ctx, cachePath)
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to look up the file that is to be replaced: %w", err)
+	}
+	return o, nil
 }
 
 // commitRename runs swap, which renames f in the cache, with mu held and makes f
@@ -849,8 +873,7 @@ func (f *File) Remove() (err error) {
 		defer d.vfs.cache.PauseUploads(f.CachePath()).Resume()
 	}
 
-	// Remove the object from the cache
-	wasWriting := false
+	// Remove the object from the remote and the cache
 	f.muRW.Lock() // muRW must be locked before mu to avoid
 	f.mu.Lock()   // deadlock in RWFileHandle.openPending and .close
 	if f.gone {   // and another file may have its name
@@ -859,21 +882,22 @@ func (f *File) Remove() (err error) {
 		return nil
 	}
 	stay := f._leave()
-	if d.vfs.cache != nil {
-		wasWriting = d.vfs.cache.Remove(f._cachePath())
+	o := f.o
+	if o == nil && d.vfs.cache != nil {
+		o, err = f.replacedObject(f.ctx, f._cachePath())
 	}
-	if f.o != nil {
-		err = f.o.Remove(f.ctx)
+	// The changes are the only copy, so they go last.
+	if o != nil {
+		err = o.Remove(f.ctx)
+	}
+	if errors.Is(err, fs.ErrorObjectNotFound) && d.vfs.cache != nil && d.vfs.cache.DirtyItem(f._cachePath()) != nil {
+		err = nil
 	}
 	if err != nil {
-		if wasWriting {
-			// Ignore error deleting file if was writing it as it may not be uploaded yet
-			err = nil
-			fs.Debugf(f._path(), "Ignoring File.Remove file error as uploading: %v", err)
-		} else {
-			fs.Debugf(f._path(), "File.Remove file error: %v", err)
-			stay()
-		}
+		fs.Debugf(f._path(), "File.Remove file error: %v", err)
+		stay()
+	} else if d.vfs.cache != nil {
+		d.vfs.cache.Remove(f._cachePath())
 	}
 	d = f.d
 	leaf := f.leaf

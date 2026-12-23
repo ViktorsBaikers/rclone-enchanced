@@ -30,6 +30,19 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object) error {
 	return err
 }
 
+// ReplacesUnknown reports whether the changes under name are to replace a file on
+// the remote which the VFS may not know: they were moved over it, or are from an
+// earlier run.
+func (c *Cache) ReplacesUnknown(name string) bool {
+	item := c.DirtyItem(name)
+	if item == nil {
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return !item.guardActive && item.o == nil && item._replacesRemote()
+}
+
 // dropRecord removes the record of RecordMove, if it is still there.
 func (pause *Pause) dropRecord() {
 	if pause == nil || pause.record == "" {

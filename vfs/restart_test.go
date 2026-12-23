@@ -419,6 +419,79 @@ func TestUnreadHandleOfReplacedFile(t *testing.T) {
 	}
 }
 
+// Changes that wait for their upload can replace a file on the remote which the
+// entry does not know: the changed file was moved over it, or rclone started
+// again. When the changed file goes, that one goes too.
+func TestReplacedFileGoesWithIt(t *testing.T) {
+	const old, body = "the old version", "not uploaded yet"
+	for _, state := range []string{"moved over", "after a restart", "forgotten"} {
+		for _, act := range []string{"remove", "rename", "rename over"} {
+			for _, fails := range []string{"", "lookup", "remote"} {
+				name := state + ", " + act
+				if fails != "" {
+					name += ", " + fails + " fails"
+				}
+				t.Run(name, func(t *testing.T) {
+					r, f, v := newHookVFS(t)
+					putRemote(t, r, "d/f", old)
+					putRemote(t, r, "d/g", "older")
+					mustWrite(t, v, "d/t", os.O_CREATE|os.O_WRONLY, body)
+					require.NoError(t, v.Rename("d/t", "d/f"))
+					switch state {
+					case "after a restart":
+						v = restartVFS(t, v)
+					case "forgotten":
+						root, err := v.Root()
+						require.NoError(t, err)
+						root.ForgetAll()
+					}
+					require.Equal(t, body, mustRead(t, v, "d/f"))
+					run := func() (string, error) {
+						switch act {
+						case "remove":
+							return "", v.Remove("d/f")
+						case "rename":
+							return "d/h", v.Rename("d/f", "d/h")
+						}
+						return "d/g", v.Rename("d/f", "d/g")
+					}
+					if fails != "" {
+						f.hook = func(ctx context.Context, op, remote string) error {
+							if remote == "d/f" && (op == "lookup") == (fails == "lookup") {
+								return errors.New("no answer")
+							}
+							return nil
+						}
+						_, err := run()
+						f.hook = nil
+						if fails == "lookup" && err == nil {
+							require.NotEqual(t, "moved over", state)
+							return // the listing had it
+						}
+						require.Error(t, err)
+						assert.Equal(t, body, mustRead(t, v, "d/f"))
+						assert.Equal(t, old, getRemote(t, r, "d/f"))
+					}
+					now, err := run()
+					require.NoError(t, err)
+					_, err = r.Fremote.NewObject(context.Background(), "d/f")
+					require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+					uploadNow(t, v)
+					root, err := v.Root()
+					require.NoError(t, err)
+					root.ForgetAll()
+					_, err = v.Stat("d/f")
+					require.ErrorIs(t, err, os.ErrNotExist)
+					if now != "" {
+						assert.Equal(t, body, mustRead(t, v, now))
+						assert.Equal(t, body, getRemote(t, r, now))
+					}
+				})
+			}
+		}
+	}
+}
+
 // If rclone ends between the two halves of a rename and the next start can not
 // find out whether the file moved on the remote, it keeps the changes of the
 // replaced file, but does not send them.
