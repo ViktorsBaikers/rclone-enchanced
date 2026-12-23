@@ -845,7 +845,7 @@ func (item *Item) _beginWrite() (bool, error) {
 	// Retain the old admission until bytes actually change. A crash here must
 	// not replay an old clean flag over newly written source bytes.
 	if !item.writeWasDirty || item.admissionUnsaved {
-		if err := item._save(); err != nil {
+		if err := item._saveDirty(); err != nil {
 			item.info.Dirty = item.writeWasDirty
 			item.admissionChanging = false
 			item.cond.Broadcast()
@@ -878,8 +878,10 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		}
 		// Without a remote object nothing can refill unrecorded ranges, so an
 		// unguarded write saves only with a new generation, as upstream.
-		if begin || marker != "" || item.guardActive || item.o != nil {
+		if begin || marker != "" || item.guardActive {
 			err = item._save()
+		} else if item.o != nil {
+			err = item._saveRanges()
 		}
 		if err != nil && marker != "" {
 			// The bytes changed but the ranges and generation were not

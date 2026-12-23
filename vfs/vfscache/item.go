@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -84,10 +86,12 @@ type Item struct {
 	storeDone         chan struct{}
 	guardActive       bool // the remote requires guarded writes
 	guardJournal      *fs.GuardedWriteJournal
-	guardHeld         string // sticky non-runnable reason
-	mutationUncertain bool   // a local mutation marker outlived its data sync
-	renames           int    // number of renames, which replace the downloaders
-	unlinked          bool   // open, but the name was removed or taken by another item
+	guardHeld         string      // sticky non-runnable reason
+	mutationUncertain bool        // a local mutation marker outlived its data sync
+	renames           int         // number of renames, which replace the downloaders
+	unlinked          bool        // open, but the name was removed or taken by another item
+	rangeSaves        int         // immediate saves of written ranges since the file was opened
+	saveTimer         *time.Timer // pending save of written ranges
 }
 
 // Info is persisted to backing store
@@ -273,6 +277,7 @@ func (item *Item) _save() (err error) {
 	if item.unlinked {
 		return nil // the metadata path may belong to another item
 	}
+	item._stopSaveTimer()
 	defer func() { item.admissionUnsaved = err != nil }()
 	if item.admissionErr != nil {
 		return item.admissionErr
@@ -294,14 +299,70 @@ func (item *Item) _save() (err error) {
 	if err = encoder.Encode(item.info); err != nil {
 		return fmt.Errorf("vfs cache item: failed to encode metadata: %w", err)
 	}
-	if err = out.Sync(); err != nil {
-		return fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
+	// Losing clean metadata costs a download, not data.
+	if item.info.Dirty || len(item.info.UploadAdmission) != 0 || item.guardActive {
+		if err = out.Sync(); err != nil {
+			return fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
+		}
 	}
 	if err = out.Close(); err != nil {
 		return fmt.Errorf("vfs cache item: failed to close metadata: %w", err)
 	}
 	if err = os.Rename(out.Name(), osPathMeta); err != nil {
 		return fmt.Errorf("vfs cache item: failed to replace metadata: %w", err)
+	}
+	return nil
+}
+
+const (
+	saveInterval = time.Second // between saves of written ranges
+	saveBurst    = 8           // saves of written ranges at once before that, for small edits
+)
+
+// _saveRanges saves the metadata after a write of a dirty item, at once or
+// within saveInterval.
+//
+// Call with the lock held.
+func (item *Item) _saveRanges() error {
+	if item.rangeSaves < saveBurst {
+		item.rangeSaves++
+		return item._save()
+	}
+	if item.saveTimer == nil {
+		item.saveTimer = time.AfterFunc(saveInterval, item.saveDelayed)
+	}
+	return nil
+}
+
+func (item *Item) saveDelayed() {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.saveTimer == nil || item.c.ctx.Err() != nil {
+		return
+	}
+	if err := item._save(); err != nil {
+		fs.Errorf(item.name, "vfs cache: failed to save written ranges: %v", err)
+	}
+}
+
+// Call with the lock held.
+func (item *Item) _stopSaveTimer() {
+	if item.saveTimer != nil {
+		item.saveTimer.Stop()
+		item.saveTimer = nil
+	}
+}
+
+// _saveDirty saves the metadata so that it survives a power cut, before the
+// first byte of a clean item changes.
+//
+// Call with the lock held.
+func (item *Item) _saveDirty() error {
+	if err := item._save(); err != nil || item.unlinked || runtime.GOOS == "windows" {
+		return err
+	}
+	if err := syncDir(filepath.Dir(item.c.toOSPathMeta(item.name))); err != nil {
+		return fmt.Errorf("vfs cache item: failed to sync metadata directory: %w", err)
 	}
 	return nil
 }
@@ -566,6 +627,7 @@ func (item *Item) _createFile(osPath string) (err error) {
 		return errors.New("vfs cache item: internal error: didn't Close file")
 	}
 	item.modified = false
+	item.rangeSaves = 0
 	// t0 := time.Now()
 	// Use O_CREATE so the cache file is recreated if it has been removed
 	// underneath us (e.g. _checkObject dropped a stale entry, or an external
@@ -916,6 +978,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	item.info.Dirty = false
 	err = item._save()
 	item.info.Dirty = true
+	item.admissionUnsaved = true // a write from now on must save the flag first
 	if err != nil {
 		if item.guardActive {
 			return item._holdLocked("vfs cache: completed receipt save failed")
@@ -942,6 +1005,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 
 	// Show item is clean and is eligible for cache removal
 	item.info.Dirty = false
+	item.admissionUnsaved = false
 	item.incompleteLogged = false
 	// Clean metadata was committed before exposing the result.
 
@@ -1302,6 +1366,7 @@ func (item *Item) _removeFile(reason string) {
 //
 // call with lock held
 func (item *Item) _removeMeta(reason string) {
+	item._stopSaveTimer()
 	osPathMeta := item.c.toOSPathMeta(item.name) // No locking in Cache
 	err := os.Remove(osPathMeta)
 	if err != nil {
