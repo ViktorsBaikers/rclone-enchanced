@@ -2,6 +2,7 @@ package teldrive
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -44,23 +45,65 @@ type wrapSession struct {
 // A completion that does not match the stored parts is refused, as on the server.
 type wrapServer struct {
 	*moveServer
-	key      string // differs per server: rclone keeps opened remotes, and a port can be used again
-	content  map[string][]byte
-	sessions map[string]*wrapSession
-	order    []string
-	guarded  int                          // guarded sessions
-	resumed  int                          // part listings, which only a resumed upload needs
-	failPart func(session, part int) bool // by 1-based session and part
-	loseDone func(session int) bool       // completed, but the client gets only 503
-	copies   map[string]string            // result of each copy by Idempotency-Key, "" for a refusal
-	copyPost func(post int) int           // status sent instead of the answer to this copy request, 0 for none; 4xx: not applied
-	posts    int                          // copy requests
-	refuse   func(name string) int        // status that refuses a new upload, 0 for none
-	loseNew  func(name string) bool       // session created, but the client gets only 503
-	dropDone func(session int) bool       // completion not applied, and the client gets only 504
-	dones    int                          // completions
-	onGet    func(session int)            // runs before a session is read, without the lock
-	requests []string                     // method and path of each request
+	key          string // differs per server: rclone keeps opened remotes, and a port can be used again
+	content      map[string][]byte
+	sessions     map[string]*wrapSession
+	order        []string
+	guarded      int                          // guarded sessions
+	resumed      int                          // part listings, which only a resumed upload needs
+	failPart     func(session, part int) bool // by 1-based session and part
+	loseDone     func(session int) bool       // completed, but the client gets only 503
+	copies       map[string]string            // result of each copy by Idempotency-Key, "" for a refusal
+	copyPost     func(post int) int           // status sent instead of the answer to this copy request, 0 for none; 4xx: not applied
+	posts        int                          // copy requests
+	failCopy     func(n int) string           // fails the n-th copy that runs: "failed", "running", or "" for none
+	copyRuns     int                          // copies that ran
+	conflictCode string                       // of a refused copy, "conflict" if empty
+	server       copyServer                   // how it repeats a stored failure
+	refuse       func(name string) int        // status that refuses a new upload, 0 for none
+	loseNew      func(name string) bool       // session created, but the client gets only 503
+	dropDone     func(session int) bool       // completion not applied, and the client gets only 504
+	dones        int                          // completions
+	onGet        func(session int)            // runs before a session is read, without the lock
+	requests     []string                     // method and path of each request
+}
+
+// copyServer is the behaviour of a version of the server when the
+// Idempotency-Key of a failed copy comes again.
+type copyServer int
+
+const (
+	copyFailedServer  copyServer = iota // 503 copy_failed, 409 copy_conflict
+	copyStoredServer                    // the first error again
+	copyKeylessServer                   // 2.0.19: runs again
+)
+
+// failedCopy returns the answer to a copy that fails or has failed under key.
+func (s *wrapServer) failedCopy(key string) (status int, code string) {
+	result, replay := s.copies[key]
+	if s.server == copyKeylessServer {
+		delete(s.copies, key)
+		replay = false
+	}
+	if !replay {
+		s.copyRuns++
+		if s.failCopy == nil {
+			return 0, ""
+		}
+		if result = s.failCopy(s.copyRuns); result == "" {
+			return 0, ""
+		}
+		s.copies[key] = result
+	}
+	switch {
+	case result == "running":
+		return http.StatusConflict, "conflict"
+	case result == "failed" && replay && s.server == copyFailedServer:
+		return http.StatusServiceUnavailable, "copy_failed"
+	case result == "failed":
+		return http.StatusInternalServerError, "internal_error"
+	}
+	return 0, ""
 }
 
 func newWrapServer(t *testing.T) *wrapServer {
@@ -140,6 +183,13 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		key := r.Header.Get("Idempotency-Key")
+		if failed, code := s.failedCopy(key); failed != 0 {
+			if status != 0 {
+				failed, code = status, "unavailable"
+			}
+			apiErrorReply(w, failed, code)
+			return
+		}
 		result, replay := s.copies[key]
 		if !replay {
 			if s.child(body.ParentId, body.Name) == nil {
@@ -152,7 +202,7 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if result == "" {
-			apiErrorReply(w, http.StatusConflict, "conflict")
+			apiErrorReply(w, http.StatusConflict, cmp.Or(s.conflictCode, "conflict"))
 			return
 		}
 		if s.files[result].Status != "active" {

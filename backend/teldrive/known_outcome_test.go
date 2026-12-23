@@ -326,6 +326,128 @@ func TestRetryPassServerCopy(t *testing.T) {
 	}
 }
 
+// A copy that failed for good can start again, on every version of the server,
+// and a repeated request never makes a second copy.
+func TestServerCopyFailedOnce(t *testing.T) {
+	old, a := bytes.Repeat([]byte("old"), 100), bytes.Repeat([]byte("a"), 2000)
+	copyFile := func(ctx context.Context, f fs.Fs) error { return operations.CopyFile(ctx, f, f, "dst/a", "src/a") }
+	for _, way := range []struct {
+		name  string
+		run   func(ctx context.Context, s *wrapServer, f fs.Fs) error
+		moved bool
+	}{
+		{"copy", func(ctx context.Context, _ *wrapServer, f fs.Fs) error { return copyFile(ctx, f) }, false},
+		{"copy within a job", func(ctx context.Context, _ *wrapServer, f fs.Fs) error {
+			_, _, err := jobs.NewJob(ctx, func(ctx context.Context, _ rc.Params) (rc.Params, error) {
+				return nil, copyFile(ctx, f)
+			}, rc.Params{})
+			return err
+		}, false},
+		{"move", func(ctx context.Context, _ *wrapServer, f fs.Fs) error {
+			f.Features().Disable("Move")
+			return operations.MoveFile(ctx, f, f, "dst/a", "src/a")
+		}, true},
+		{"sync", func(ctx context.Context, s *wrapServer, _ fs.Fs) error {
+			return fssync.Sync(ctx, s.plain(ctx, "dst", false), s.plain(ctx, "src", false), false)
+		}, false},
+	} {
+		for server, name := range []string{"copy_failed", "stored 500", "no keys"} {
+			t.Run(way.name+"/"+name, func(t *testing.T) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				fs.GetConfig(ctx).LowLevelRetries = 4
+				s.server = copyServer(server)
+				s.failCopy = func(n int) string { return map[int]string{1: "failed"}[n] }
+				s.put("src/a", 2000, a)
+				s.put("dst/extra", 1000, old)
+				require.NoError(t, way.run(ctx, s, s.plain(ctx, "", false)))
+				require.Empty(t, s.order, "the contents are not sent")
+				require.Equal(t, 2, s.copyRuns)
+				require.Equal(t, []int{3, 5, 2}[server], s.posts)
+				want := map[string][]byte{"dst/a": a}
+				if !way.moved {
+					want["src/a"] = a
+				}
+				if way.name != "sync" {
+					want["dst/extra"] = old
+				}
+				requireWrapped(ctx, t, s.plain(ctx, "", false), want)
+			})
+		}
+	}
+	pass := func(ctx context.Context, s *wrapServer) error {
+		accounting.Stats(ctx).ResetErrors()
+		return copyFile(ctx, s.plain(ctx, "", false))
+	}
+	t.Run("failed for good", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		s.failCopy = func(int) string { return "failed" }
+		s.put("src/a", 2000, a)
+		require.ErrorContains(t, pass(ctx, s), "copy_failed")
+		require.Equal(t, 2, s.copyRuns, "one copy for each low level retry")
+		require.Equal(t, 4, s.posts)
+	})
+	t.Run("stored conflict", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		s.copyPost = func(post int) int { return map[int]int{1: http.StatusServiceUnavailable}[post] }
+		s.put("src/a", 2000, a)
+		s.put("dst/a", 1000, old)
+		s.conflictCode = "copy_conflict"
+		require.NoError(t, pass(ctx, s))
+		require.Len(t, s.copies, 1)
+		require.Len(t, s.order, 1, "nothing was copied, so the contents replace the old file")
+		requireWrapped(ctx, t, s.plain(ctx, "", false), map[string][]byte{"src/a": a, "dst/a": a})
+	})
+	t.Run("stored conflict with a file that is gone", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		s.put("src/a", 2000, a)
+		s.put("dst/a", 1000, old)
+		s.conflictCode = "copy_conflict"
+		s.copyPost = func(post int) int {
+			if post == 2 {
+				s.at("dst/a").Status = "trashed"
+			}
+			return map[int]int{1: http.StatusServiceUnavailable}[post]
+		}
+		require.NoError(t, pass(ctx, s))
+		require.Len(t, s.copies, 2)
+		require.Empty(t, s.order)
+		requireWrapped(ctx, t, s.plain(ctx, "", false), map[string][]byte{"src/a": a, "dst/a": a})
+	})
+	t.Run("answer of a finished copy lost", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		s.server = copyKeylessServer
+		s.copyPost = func(post int) int { return map[int]int{1: http.StatusServiceUnavailable}[post] }
+		s.put("src/a", 2000, a)
+		require.NoError(t, pass(ctx, s))
+		require.Empty(t, s.order)
+		requireWrapped(ctx, t, s.plain(ctx, "", false), map[string][]byte{"src/a": a, "dst/a": a})
+	})
+	t.Run("first copy still running", func(t *testing.T) {
+		for _, ends := range []bool{true, false} {
+			ctx, s := wrapContext(t), newWrapServer(t)
+			fs.GetConfig(ctx).LowLevelRetries = 3
+			s.failCopy = func(n int) string { return map[int]string{1: "running"}[n] }
+			s.copyPost = func(post int) int {
+				if post == 3 && ends {
+					clear(s.copies) // it ends while the client waits
+				}
+				return map[int]int{1: http.StatusServiceUnavailable}[post]
+			}
+			s.put("src/a", 2000, a)
+			want := map[string][]byte{"src/a": a}
+			if err := pass(ctx, s); ends {
+				require.NoError(t, err)
+				want["dst/a"] = a
+			} else {
+				require.ErrorIs(t, err, errAdmissionUnresolved, "nothing is there")
+			}
+			require.Len(t, s.copies, 1, "no second copy")
+			require.Equal(t, 3, s.posts)
+			requireWrapped(ctx, t, s.plain(ctx, "", false), want)
+		}
+	})
+}
+
 // The receipt of a finished copy says nothing about the name once the copy was
 // moved or deleted, or once the source is another file.
 func TestServerCopyRepeated(t *testing.T) {

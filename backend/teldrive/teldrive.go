@@ -2132,6 +2132,25 @@ func servedSize(resp *http.Response) int64 {
 	return -1
 }
 
+// copyRetryDelay is the time before the next request for a copy that failed or
+// may still run, so that the low level retries outlast a short trouble.
+const copyRetryDelay = time.Second
+
+// apiErrorCode returns the code of an error that the server itself sent.
+func apiErrorCode(err error) string {
+	if status, ok := errors.AsType[*apiError](err); ok && status.DecodeErr == nil {
+		return status.Code
+	}
+	return ""
+}
+
+// isCopyOf reports whether file has the contents and the time of src.
+func (f *Fs) isCopyOf(ctx context.Context, src *Object, file *api.FileInfo) bool {
+	srcHash, err := src.Hash(ctx, telDriveHash)
+	fileHash, _ := listedHash(file)
+	return err == nil && srcHash != "" && file.Kind == "file" && file.Size == src.size && fileHash == srcHash && file.ModTime.Equal(src.modTime)
+}
+
 // Copy src to this remote using server-side copy operations.
 //
 // This is stored with the remote path given.
@@ -2191,41 +2210,64 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 	var info api.FileInfo
 	attempts := 0
+	// After a lost answer a plain conflict can also mean that the first request still runs.
+	mayRun := func() bool { return attempts > 1 || !fresh && !selected.finished }
 	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		attempts++
 		resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
+		switch code := apiErrorCode(err); {
+		case code == "copy_failed":
+			return false, err // the server repeats this answer for the key
+		case code == "conflict" && mayRun() && !admission.wrapped:
+			return true, pacer.RetryAfterError(err, copyRetryDelay)
+		}
 		return shouldRetry(ctx, resp, err)
 	})
 	var status *apiError
-	conflict := errors.As(err, &status) && status.StatusCode == http.StatusConflict
-	if admission.wrapped && conflict {
+	if admission.wrapped && errors.As(err, &status) && status.StatusCode == http.StatusConflict {
 		// The copy never replaces a file, so send the contents instead.
 		return nil, fs.ErrorCantCopy
 	}
-	// After a lost answer a conflict can also mean that the first request still runs.
-	if fresh && attempts == 1 && conflict && status.Code == "conflict" {
+	code := apiErrorCode(err)
+	if code == "conflict" || code == "copy_conflict" {
 		found, lookupErr := f.findObject(ctx, parentIDOrRoot(selected.copyRequest.ParentId), f.opt.Enc.ToStandardName(selected.copyRequest.Name))
 		if lookupErr != nil {
 			return nil, errors.Join(err, lookupErr)
 		}
-		if len(found) != 0 {
+		switch {
+		case len(found) == 0 && code == "copy_conflict":
+			admission.finish(false)
+			return nil, pacer.RetryAfterError(err, copyRetryDelay)
+		case len(found) == 0:
+			return nil, err
+		case f.isCopyOf(ctx, srcObj, &found[0]):
+			info, err = found[0], nil // the answer of this copy was lost
+		case code == "copy_conflict" || !mayRun():
 			admission.finish(false)
 			if found[0].Kind == "file" {
 				return nil, fs.ErrorCantCopy
 			}
+			return nil, err
 		}
 	}
 	moved := err == nil && (info.Name != selected.copyRequest.Name ||
 		parentIDOrRoot(info.ParentId) != parentIDOrRoot(selected.copyRequest.ParentId))
 	if selected.finished && (moved || refusedOutright(err, attempts)) {
 		// The file of the finished copy has left this name, so copy again.
-		admission.setCopied(false)
+		admission.finish(false)
 		release()
 		release = func() {}
 		return f.Copy(ctx, src, remote)
 	}
 	if err != nil {
-		if fresh && refusedOutright(err, attempts) {
+		switch {
+		case code == "copy_failed":
+			admission.finish(false)
+			return nil, pacer.RetryAfterError(err, copyRetryDelay)
+		case code == "internal_error":
+			// Older servers repeat this for a failed copy. If a copy did succeed, its name refuses the next one.
+			admission.finish(false)
+		case fresh && refusedOutright(err, attempts):
 			admission.finish(false)
 		}
 		return nil, err

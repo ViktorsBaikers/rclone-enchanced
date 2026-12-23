@@ -485,7 +485,7 @@ func (a *uploadAdmission) finish(stored bool) {
 		return
 	}
 	a.mu.Lock()
-	a.finished, a.stored = true, stored
+	a.finished, a.stored, a.copied = true, stored, stored && a.copied
 	a.mu.Unlock()
 	a.leave(a.stream)
 }
