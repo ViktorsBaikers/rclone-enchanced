@@ -817,6 +817,12 @@ func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, erro
 // RenameCaptured renames the item in cache with the destination from
 // CaptureRename. A directory rename never re-captures.
 func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture) (err error) {
+	return c.rename(name, newName, newObj, capture, true)
+}
+
+// rename renames the item in the cache. overwrites says that newName can be a
+// file on the remote.
+func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool) (err error) {
 	c.mu.Lock()
 	item, replaced := c.item[name], c.item[newName]
 	c.mu.Unlock()
@@ -824,41 +830,40 @@ func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, ca
 		c.Remove(newName)
 		return nil
 	}
+	kept := ""
 	if replaced == item {
 		replaced = nil
-	}
-	if replaced != nil && !item.Exists() {
-		c.Remove(newName) // no rename on the disk will replace it
-		replaced = nil
-	}
-	if replaced != nil {
-		// From here on it must not save under the name it loses.
-		replaced.mu.Lock()
-		replaced.unlinked = true
-		replaced.mu.Unlock()
-	}
-	err = item.rename(name, newName, newObj, capture)
-	if err != nil {
-		if replaced != nil {
-			err = errors.Join(err, replaced.relink())
-			if newObj != nil {
-				c.Remove(newName) // it was replaced on the remote
-			}
+	} else if replaced != nil {
+		if kept, err = replaced.setAside(); err != nil {
+			return err
 		}
-		return err
+	}
+	err = item.rename(name, newName, newObj, capture, overwrites)
+	if err != nil && kept != "" && newObj == nil {
+		return errors.Join(err, replaced.relink(kept))
 	}
 
 	// Move the item in the cache
 	c.mu.Lock()
-	if c.item[name] == item {
+	if err == nil && c.item[name] == item {
 		c.item[newName] = item
 		delete(c.item, name)
+	} else if replaced != nil && c.item[newName] == replaced {
+		delete(c.item, newName)
 	}
 	c.mu.Unlock()
 	if replaced != nil {
 		replaced.mu.Lock()
 		replaced._unlink()
 		replaced.mu.Unlock()
+		if kept != "" {
+			if err := os.Remove(kept); err != nil {
+				fs.Errorf(newName, "vfs cache: failed to remove data of the replaced file: %v", err)
+			}
+		}
+	}
+	if err != nil {
+		return err
 	}
 
 	fs.Infof(name, "vfs cache: renamed in cache to %q", newName)
@@ -895,7 +900,7 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 	// Rename the items
 	for _, itemName := range renames {
 		newPath := newDirName + itemName[len(oldDirName):]
-		renameErr := c.Rename(itemName, newPath, nil)
+		renameErr := c.rename(itemName, newPath, nil, nil, false)
 		if renameErr != nil {
 			err = renameErr
 		}

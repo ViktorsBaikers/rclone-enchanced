@@ -844,6 +844,17 @@ func (item *Item) _beginWrite() (bool, error) {
 	}
 	item.mu.Lock()
 	item.writeWasDirty = item.info.Dirty
+	if !item.writeWasDirty {
+		if item.unproven && !item.guardActive && item._replacesRemote() {
+			item.info.Rs = nil // fetch the unchanged parts again
+		}
+		item.unproven = false
+		if err := item._syncData(); err != nil {
+			item.admissionChanging = false
+			item.cond.Broadcast()
+			return false, fmt.Errorf("vfs cache item: failed to sync data: %w", err)
+		}
+	}
 	item.info.Dirty = true
 	// Retain the old admission until bytes actually change. A crash here must
 	// not replay an old clean flag over newly written source bytes.

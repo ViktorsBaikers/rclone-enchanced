@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
 
@@ -91,6 +90,8 @@ type Item struct {
 	renames           int         // number of renames, which replace the downloaders
 	unlinked          bool        // the name was removed or taken by another item
 	stale             bool        // unlinked because the remote object was replaced
+	mayReplace        bool        // dirty and renamed or from an earlier run, so it can replace a remote file unknown here
+	unproven          bool        // clean since an earlier run, so a power cut may have cost it data
 	completing        bool        // opened by the upload to fetch missing ranges
 	paused            bool        // admissionChanging was set by Cache.PauseUpload
 	handles           int         // file handles that hold the item, opened or not
@@ -164,6 +165,9 @@ var (
 	errStale    = errors.New("vfs cache: file was replaced on the remote while it was open")
 )
 
+// fsync is replaced in tests.
+var fsync = (*os.File).Sync
+
 // StoreFn is called back with an object after it has been uploaded
 type StoreFn func(fs.Object)
 
@@ -185,6 +189,7 @@ func newItem(c *Cache, name string) (item *Item) {
 
 	// Try to load the metadata
 	exists, err := item.load()
+	item.unproven, item.mayReplace = exists && !item.info.Dirty, exists && item.info.Dirty
 	if !exists {
 		item._removeFile("metadata doesn't exist")
 	} else if err != nil {
@@ -287,6 +292,50 @@ func (item *Item) load() (exists bool, err error) {
 //
 // call with the lock held
 func (item *Item) _save() (err error) {
+	return item._saveSynced(item._mustSync())
+}
+
+// _replacesRemote reports whether an upload of the item can replace a file on
+// the remote. A new file can not.
+//
+// call with the lock held
+func (item *Item) _replacesRemote() bool {
+	return item.o != nil || item.info.Fingerprint != "" || item.mayReplace
+}
+
+// _mustSync reports whether the metadata has to survive a power cut. Losing
+// clean metadata costs a download, not data, and losing a new file costs what
+// it costs on a local disk without a sync.
+//
+// call with the lock held
+func (item *Item) _mustSync() bool {
+	if item.guardActive || item.info.Dirty && item._replacesRemote() {
+		return true
+	}
+	state, _ := item._admissionStateLocked()
+	return state.RequestKey != ""
+}
+
+// _syncData writes the data of a file which is to replace a remote file to the
+// disk with the mutex released, so that _save has little left to do.
+//
+// call with the lock held
+func (item *Item) _syncData() (err error) {
+	fd := item.fd
+	if fd == nil || item.unlinked || !item._replacesRemote() {
+		return nil
+	}
+	unlockMutexForCall(&item.mu, func() { err = fsync(fd) })
+	if errors.Is(err, os.ErrClosed) {
+		return nil // a close syncs too
+	}
+	return err
+}
+
+// _saveSynced is _save. With sync it returns when the metadata is on the disk.
+//
+// call with the lock held
+func (item *Item) _saveSynced(sync bool) (err error) {
 	if item.unlinked {
 		return nil // the metadata path may belong to another item
 	}
@@ -312,9 +361,15 @@ func (item *Item) _save() (err error) {
 	if err = encoder.Encode(item.info); err != nil {
 		return fmt.Errorf("vfs cache item: failed to encode metadata: %w", err)
 	}
-	// Losing clean metadata costs a download, not data.
-	if item.info.Dirty || len(item.info.UploadAdmission) != 0 || item.guardActive {
-		if err = out.Sync(); err != nil {
+	if sync {
+		if item.fd != nil && item.info.Dirty {
+			// After a power cut the metadata must not name data as complete
+			// which never reached the disk: it would replace the remote file.
+			if err = fsync(item.fd); err != nil {
+				return fmt.Errorf("vfs cache item: failed to sync data: %w", err)
+			}
+		}
+		if err = fsync(out); err != nil {
 			return fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
 		}
 	}
@@ -353,7 +408,11 @@ func (item *Item) saveDelayed() {
 	if item.saveTimer == nil || item.c.ctx.Err() != nil {
 		return
 	}
-	if err := item._save(); err != nil {
+	err := item._syncData()
+	if err == nil && item.saveTimer != nil { // or it was saved meanwhile
+		err = item._save()
+	}
+	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to save written ranges: %v", err)
 	}
 }
@@ -371,7 +430,7 @@ func (item *Item) _stopSaveTimer() {
 //
 // Call with the lock held.
 func (item *Item) _saveDirty() error {
-	if err := item._save(); err != nil || item.unlinked || runtime.GOOS == "windows" {
+	if err := item._save(); err != nil || item.unlinked || !item._mustSync() {
 		return err
 	}
 	if err := syncDir(filepath.Dir(item.c.toOSPathMeta(item.name))); err != nil {
@@ -502,12 +561,34 @@ func (item *Item) Truncate(size int64) (err error) {
 		oldSize = 0
 	}
 
+	// A file which is shorter than its metadata says looks damaged at the next
+	// start, so the metadata shrinks first. Until the file does, the end counts
+	// as not cached.
+	oldInfo := item.info
+	undoShrink := func() {
+		item.info.Size = oldInfo.Size
+		if oldInfo.Dirty {
+			item.info.Rs = oldInfo.Rs
+		}
+	}
+	shrink := size < oldSize && !item.guardActive
+	if shrink {
+		item.info.Size = size
+		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: size})
+	}
 	begin := false
 	if size != oldSize || item.o == nil {
 		// A nonzero truncate preserves part of the original content, so the
 		// complete original plaintext must be verified before it changes.
 		begin, err = item._beginMutation(item.c.ctx, size != 0)
+		if err == nil && shrink && (!begin || item.writeWasDirty) {
+			err = item._save() // it was dirty already, so that did not save
+		}
 		if err != nil {
+			undoShrink()
+			if begin {
+				err = errors.Join(err, item._finishWrite(begin, false))
+			}
 			return err
 		}
 	} else {
@@ -515,6 +596,7 @@ func (item *Item) Truncate(size int64) (err error) {
 	}
 	err = item._truncate(size)
 	if err != nil {
+		undoShrink()
 		return errors.Join(err, item._finishWrite(begin, false))
 	}
 
@@ -530,11 +612,7 @@ func (item *Item) Truncate(size int64) (err error) {
 	} else {
 		changed = item.o == nil
 	}
-	err = item._finishWrite(begin, changed)
-	if err == nil && size < oldSize && !begin {
-		err = item._save() // or the file looks cut after a crash
-	}
-	return err
+	return item._finishWrite(begin, changed)
 }
 
 // _stat gets the current stat of the backing file
@@ -1165,11 +1243,8 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	if item.fd == nil {
 		checkErr(errors.New("vfs cache item: internal error: didn't Open file"))
 	} else {
-		if item.info.Dirty && !item.unlinked {
-			// The metadata must not say after a power cut that data is
-			// complete which never reached the disk.
-			fd := item.fd
-			unlockMutexForCall(&item.mu, func() { checkErr(fd.Sync()) })
+		if item.info.Dirty {
+			checkErr(item._syncData())
 		}
 		checkErr(item.fd.Close())
 		item.fd = nil
@@ -1480,14 +1555,33 @@ func (item *Item) stopStore(name string) {
 	}
 }
 
-// relink undoes the unlinking of an item that keeps its name after all.
-func (item *Item) relink() error {
+// setAside takes the files of the item out of the way of another item which
+// gets its name. The data of a dirty item is kept until that has worked: relink
+// brings it back from kept, and so does a person after a crash.
+func (item *Item) setAside() (kept string, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	item.unlinked = false
-	if !item.info.Dirty {
-		return nil
+	osPath := item.c.toOSPath(item.name)
+	if item.info.Dirty {
+		kept, err = keepAside(osPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 	}
+	item._removeFile("replaced by another file")
+	item._removeMeta("replaced by another file")
+	item.unlinked = true
+	return kept, nil
+}
+
+// relink undoes setAside.
+func (item *Item) relink(kept string) error {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if err := os.Rename(kept, item.c.toOSPath(item.name)); err != nil {
+		return err
+	}
+	item.unlinked = false
 	if item.fd == nil {
 		// The rename that failed took it out of the queue.
 		item.c.writeback.SetID(&item.writeBackID)
@@ -1496,7 +1590,7 @@ func (item *Item) relink() error {
 			item.c.writeback.Add(id, name, size, true, func(ctx context.Context) error { return item.store(ctx, nil) })
 		})
 	}
-	return item._save()
+	return item._saveDirty()
 }
 
 // _resume lets uploads and writes go on after Cache.PauseUpload.
@@ -2122,13 +2216,67 @@ func (item *Item) Sync() (err error) {
 		return errors.New("vfs cache item sync: internal error: didn't Open file")
 	}
 	// sync the file and the metadata to disk
-	err = item.fd.Sync()
+	err = fsync(item.fd)
 	if err != nil {
 		return fmt.Errorf("vfs cache item sync: failed to sync file: %w", err)
 	}
-	err = item._save()
+	err = item._saveSynced(true)
+	if err == nil && !item.unlinked {
+		err = item._syncDirs(item.name)
+	}
 	if err != nil {
 		return fmt.Errorf("vfs cache item sync: failed to sync metadata: %w", err)
+	}
+	return nil
+}
+
+// _moveDirty moves the files of a dirty item, which has its new name already,
+// from name. Data without metadata is dropped at the next start, so the data
+// has metadata under both names while it moves. If it fails, the files are
+// still under name.
+//
+// call with the lock held
+func (item *Item) _moveDirty(name string) (err error) {
+	osPath, newOSPath := item.c.toOSPath(name), item.c.toOSPath(item.name)
+	if _, err = item.c.createItemDir(item.name); err != nil {
+		return err
+	}
+	sync := item._mustSync()
+	if sync && item.fd == nil {
+		err = syncFile(osPath, os.O_RDWR) // it was closed as a new file
+	}
+	if err == nil && sync {
+		err = syncDir(filepath.Dir(newOSPath)) // the data of a replaced file is gone
+	}
+	if err == nil {
+		err = item._saveDirty()
+	}
+	if err == nil {
+		err = rename(osPath, newOSPath)
+	}
+	if err == nil && sync {
+		if err = item._syncDirs(item.name, name); err != nil {
+			err = errors.Join(err, rename(newOSPath, osPath))
+		}
+	}
+	if err != nil {
+		item._removeMeta("rename failed")
+		return err
+	}
+	if err := os.Remove(item.c.toOSPathMeta(name)); err != nil && !os.IsNotExist(err) {
+		fs.Errorf(item.name, "vfs cache: failed to remove metadata after rename from %q: %v", name, err)
+	}
+	return nil
+}
+
+// _syncDirs makes the directory entries of names durable.
+func (item *Item) _syncDirs(names ...string) error {
+	for _, name := range names {
+		for _, osPath := range []string{item.c.toOSPath(name), item.c.toOSPathMeta(name)} {
+			if err := syncDir(filepath.Dir(osPath)); err != nil {
+				return fmt.Errorf("vfs cache item: failed to sync directory: %w", err)
+			}
+		}
 	}
 	return nil
 }
@@ -2136,7 +2284,7 @@ func (item *Item) Sync() (err error) {
 // rename the item
 // capture is used only if the item is still the pending new file it was
 // captured for; otherwise the renamed generation keeps the attempted path.
-func (item *Item) rename(name string, newName string, newObj fs.Object, capture *RenameCapture) (err error) {
+func (item *Item) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool) (err error) {
 	item.preAccess()
 	defer item.postAccess()
 	item.mu.Lock()
@@ -2165,13 +2313,17 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		captured = &capture.intent
 	}
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
-	oldAdmissionErr, oldFrozen := item.admissionErr, item.admissionFrozen
+	oldAdmissionErr, oldFrozen, oldMayReplace := item.admissionErr, item.admissionFrozen, item.mayReplace
 	dataMoved, metaMoved := false, false
-	err = rename(item.c.toOSPath(name), item.c.toOSPath(newName))
-	if err == nil {
-		dataMoved = true
-		err = rename(item.c.toOSPathMeta(name), item.c.toOSPathMeta(newName))
-		metaMoved = err == nil
+	hasData := item.fd != nil || item._exists()
+	moveDirty := item.info.Dirty && hasData
+	if !moveDirty {
+		err = rename(item.c.toOSPath(name), item.c.toOSPath(newName))
+		if err == nil {
+			dataMoved = true
+			err = rename(item.c.toOSPathMeta(name), item.c.toOSPathMeta(newName))
+			metaMoved = err == nil
+		}
 	}
 	if err == nil {
 		item.name, item.o = newName, newObj
@@ -2185,13 +2337,16 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 			}
 		}
 		item._updateFingerprint()
-		if err == nil && (item.fd != nil || item._exists()) {
+		if err == nil && moveDirty {
+			item.mayReplace = item.mayReplace || overwrites
+			err = item._moveDirty(name)
+		} else if err == nil && hasData {
 			err = item._save()
 		}
 	}
 	if err != nil {
 		item.name, item.o, item.info, item.guardJournal = name, oldObject, oldInfo, oldJournal
-		item.admissionErr, item.admissionFrozen = oldAdmissionErr, oldFrozen
+		item.admissionErr, item.admissionFrozen, item.mayReplace = oldAdmissionErr, oldFrozen, oldMayReplace
 		if metaMoved {
 			err = errors.Join(err, rename(item.c.toOSPathMeta(newName), item.c.toOSPathMeta(name)))
 		}

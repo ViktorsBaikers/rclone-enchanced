@@ -82,6 +82,27 @@ func (item *Item) _unreadableMeta(loadErr error) {
 	item.info = Info{ModTime: now, ATime: now, Size: item.info.Size, Dirty: true}
 }
 
+// keepAside renames the data file at osPath so that the cache leaves it alone.
+func keepAside(osPath string) (kept string, err error) {
+	kept = osPath + unreadableMetaSuffix + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if _, err := os.Lstat(kept); !os.IsNotExist(err) {
+		return "", fmt.Errorf("cannot keep cache data aside: %q exists", filepath.Base(kept))
+	}
+	// Max age counts from now: the data's own mtime may already be past it.
+	now := time.Now()
+	if err := os.Chtimes(osPath, now, now); err != nil {
+		return "", fmt.Errorf("cannot keep cache data aside: %w", err)
+	}
+	if err := os.Rename(osPath, kept); err != nil {
+		return "", fmt.Errorf("cannot keep cache data aside: %w", err)
+	}
+	// Without its metadata the data would be dropped under its old name.
+	if err := syncDir(filepath.Dir(osPath)); err != nil {
+		return "", errors.Join(fmt.Errorf("cannot keep cache data aside: %w", err), os.Rename(kept, osPath))
+	}
+	return kept, nil
+}
+
 // recoverUnreadableMeta resolves an unguarded item whose metadata could not
 // be used, so the file never stays unreadable. Which ranges are present is
 // unknowable, so the data is never sent: it is kept aside, as it may hold
@@ -101,17 +122,9 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 		return fmt.Errorf("reload: unreadable metadata: %w", statErr)
 	}
 	if statErr == nil {
-		kept := osPath + unreadableMetaSuffix + strconv.FormatInt(time.Now().UnixNano(), 10)
-		if _, err := os.Lstat(kept); !os.IsNotExist(err) {
-			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %q exists", filepath.Base(kept))
-		}
-		// Max age counts from now: the data's own mtime may already be past it.
-		now := time.Now()
-		if err := os.Chtimes(osPath, now, now); err != nil {
-			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
-		}
-		if err := os.Rename(osPath, kept); err != nil {
-			return fmt.Errorf("reload: cannot keep unreadable cache data aside: %w", err)
+		kept, err := keepAside(osPath)
+		if err != nil {
+			return fmt.Errorf("reload: %w", err)
 		}
 		item.c.addPreserved(kept)
 		reason := "unreadable metadata"

@@ -10,8 +10,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/ranges"
@@ -588,11 +590,20 @@ func verifyCopies(target string, manifest *QuarantineManifest) error {
 }
 
 func syncDir(path string) error {
-	dir, err := os.Open(path)
+	if runtime.GOOS == "windows" {
+		return nil // it can not sync a directory
+	}
+	err := syncFile(path, os.O_RDONLY)
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, errors.ErrUnsupported) {
+		return nil // neither can some filesystems
+	}
+	return err
+}
+
+func syncFile(path string, flag int) error {
+	f, err := os.OpenFile(path, flag, 0)
 	if err != nil {
 		return err
 	}
-	syncErr := dir.Sync()
-	closeErr := dir.Close()
-	return errors.Join(syncErr, closeErr)
+	return errors.Join(fsync(f), f.Close())
 }
