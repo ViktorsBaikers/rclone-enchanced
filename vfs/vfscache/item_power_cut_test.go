@@ -358,20 +358,23 @@ func TestNewFileIsSyncedSoon(t *testing.T) {
 	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
 	c.syncDelay = time.Millisecond
 	p := watchPowerCuts(t, c)
-	dirs := func() []string {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return slices.Clone(p.dirs)
+	synced := func(dir string) {
+		for _, want := range []string{c.toOSPath(dir), c.toOSPathMeta(dir)} {
+			assert.Eventually(t, func() bool {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return slices.Contains(p.dirs, want)
+			}, 10*time.Second, time.Millisecond, want)
+		}
 	}
 	item, _ := c.get("d/new")
 	require.NoError(t, item.Open(nil))
 	_, err := item.WriteAt([]byte("contents"), 0)
 	require.NoError(t, err)
 	require.NoError(t, item.Close(nil))
-	assert.Eventually(t, func() bool { return slices.Contains(dirs(), c.toOSPathMeta("d")) }, 10*time.Second, time.Millisecond)
-	assert.Contains(t, dirs(), c.toOSPath("d"))
+	synced("d")
 	require.NoError(t, c.Rename("d/new", "e/new", nil))
-	assert.Eventually(t, func() bool { return slices.Contains(dirs(), c.toOSPathMeta("e")) }, 10*time.Second, time.Millisecond)
+	synced("e")
 	p.cut()
 	p.restart(p.images[len(p.images)-1], nil)
 	assert.Equal(t, "contents", readRemote(t, r, "e/new"))
