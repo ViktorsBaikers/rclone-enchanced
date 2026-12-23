@@ -1,6 +1,7 @@
 package teldrive
 
 import (
+	"path"
 	"strconv"
 	"strings"
 	"testing"
@@ -90,12 +91,14 @@ func TestMoveRetryFromTemporaryName(t *testing.T) {
 	for _, tc := range []struct {
 		left string // folder in which the first attempt leaves it
 		from int    // the first request that fails
+		next string // destination of the next attempt
 	}{
-		{"src", 3},
-		{"dst", 4},
+		{"src", 3, "dst/b"},
+		{"dst", 4, "dst/b"},
+		{"src", 3, "other/a"},
 	} {
 		for _, lookup := range []bool{false, true} {
-			t.Run(tc.left+strconv.FormatBool(lookup), func(t *testing.T) {
+			t.Run(tc.left+"_"+path.Dir(tc.next)+"_"+strconv.FormatBool(lookup), func(t *testing.T) {
 				ctx := moveContext(t)
 				s := newMoveServer(t, "src/a", "src/b", "dst/a")
 				f := s.remote(ctx, "")
@@ -116,9 +119,9 @@ func TestMoveRetryFromTemporaryName(t *testing.T) {
 					src, err = f.NewObject(ctx, "src/a")
 					require.NoError(t, err)
 				}
-				_, err = f.Move(ctx, src, "dst/b")
+				_, err = f.Move(ctx, src, tc.next)
 				require.NoError(t, err)
-				s.requireFiles("dst/b", "src/b", "dst/a")
+				s.requireFiles(tc.next, "src/b", "dst/a")
 				_, err = f.NewObject(ctx, "src/a")
 				require.ErrorIs(t, err, fs.ErrorObjectNotFound)
 			})

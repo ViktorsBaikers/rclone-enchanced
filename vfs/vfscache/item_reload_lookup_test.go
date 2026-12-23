@@ -270,3 +270,24 @@ func TestItemPartialRemoteNotFoundKept(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ABCDE\x00\x00\x00\x00\x00", string(got))
 }
+
+// An upload which first has to fetch missing parts sends the file once, also
+// without a write-back delay.
+func TestItemCompletedUploadIsSentOnce(t *testing.T) {
+	r, c, f := newOutageCache(t)
+	c.opt.WriteBack = 0
+	f.restore()
+	ctx := context.Background()
+	r.WriteObject(ctx, "part.txt", "0123456789", time.Now())
+	obj, err := r.Fremote.NewObject(ctx, "part.txt")
+	require.NoError(t, err)
+	writeDirtyEntry(t, c, "part.txt", "ABCDE", 10, 5, fs.Fingerprint(ctx, obj, vfscommon.Opt.FastFingerprint))
+	item, _ := c.get("part.txt")
+	stored := 0
+	require.NoError(t, item.store(ctx, func(fs.Object) { stored++ }))
+	assert.Equal(t, 1, stored)
+	_, puts := f.counts()
+	assert.LessOrEqual(t, puts, 1)
+	assert.False(t, item.IsDirty())
+	checkObject(t, r, "part.txt", "ABCDE56789")
+}
