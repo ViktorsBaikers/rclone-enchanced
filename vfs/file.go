@@ -829,15 +829,21 @@ func (f *File) openRW(flags int) (fh *RWFileHandle, err error) {
 	return fh, nil
 }
 
+// dirtyItem returns the item in the cache if it has changes that are not
+// uploaded, and otherwise nil.
+func (f *File) dirtyItem() *vfscache.Item {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.d.vfs.cache == nil || f.gone {
+		return nil
+	}
+	return f.d.vfs.cache.DirtyItem(f._cachePath())
+}
+
 // Sync writes the changes in the cache to the disk, whichever handle made them
 // and also after it was closed. Without a cache it does nothing.
 func (f *File) Sync() error {
-	f.mu.RLock()
-	var item *vfscache.Item
-	if f.d.vfs.cache != nil && !f.gone {
-		item = f.d.vfs.cache.DirtyItem(f._cachePath())
-	}
-	f.mu.RUnlock()
+	item := f.dirtyItem()
 	if item == nil {
 		return nil
 	}
@@ -1168,14 +1174,23 @@ func (f *File) Truncate(size int64) (err error) {
 		}
 	}
 
-	// if o is nil it isn't valid yet
-	o, err := f.waitForValidObject()
-	if err != nil {
-		return err
+	var oldSize int64
+	if item := f.dirtyItem(); item != nil {
+		// there may be no object before its upload
+		if oldSize, err = item.GetSize(); err != nil {
+			return err
+		}
+	} else {
+		// if o is nil it isn't valid yet
+		o, err := f.waitForValidObject()
+		if err != nil {
+			return err
+		}
+		oldSize = o.Size()
 	}
 
 	// If no writers, and size is already correct then all done
-	if o.Size() == size {
+	if oldSize == size {
 		return nil
 	}
 
