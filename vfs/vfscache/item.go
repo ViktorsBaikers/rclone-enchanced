@@ -2771,10 +2771,13 @@ func (item *Item) _openUnlinked(o fs.Object) (err error) {
 			return fmt.Errorf("vfs cache item: failed to create file for a replaced file: %w", err)
 		}
 		_ = os.Remove(fd.Name()) // or the next start does
-		item.fd = fd
-		if err = item._checkObject(o); err != nil {
-			return err
+		item.fd, item.o, item.info.Rs = fd, o, nil
+		item._updateFingerprint()
+		if err = item._truncate(o.Size()); err != nil {
+			item.fd = nil
+			return errors.Join(err, fd.Close())
 		}
+		item.info.Size = max(0, o.Size())
 	} else if item.o == nil {
 		item.o = o
 	}

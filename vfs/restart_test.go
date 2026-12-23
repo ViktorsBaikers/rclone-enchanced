@@ -376,3 +376,42 @@ func TestFileUploadedAtStart(t *testing.T) {
 	mustWrite(t, v, "d/f", os.O_APPEND|os.O_WRONLY, "+")
 	assert.Equal(t, "contents+", mustRead(t, v, "d/f"))
 }
+
+// A handle which was open but had read nothing when its file was replaced or
+// removed gets the old contents as long as they exist, and then an error. It
+// never reads an empty file.
+func TestUnreadHandleOfReplacedFile(t *testing.T) {
+	const old = "the old contents"
+	for _, act := range []string{"replaced", "replaced and uploaded", "removed"} {
+		t.Run(act, func(t *testing.T) {
+			r, _, v := newHookVFS(t)
+			putRemote(t, r, "f", old)
+			fh, err := v.OpenFile("f", os.O_RDONLY, 0)
+			require.NoError(t, err)
+			if act == "removed" {
+				require.NoError(t, v.Remove("f"))
+			} else {
+				mustWrite(t, v, "t", os.O_CREATE|os.O_WRONLY, "new")
+				require.NoError(t, v.Rename("t", "f"))
+			}
+			if act == "replaced and uploaded" {
+				uploadNow(t, v)
+			}
+			body, err := io.ReadAll(fh)
+			if act == "replaced" {
+				require.NoError(t, err)
+				assert.Equal(t, old, string(body))
+				fi, err := fh.Stat()
+				require.NoError(t, err)
+				assert.EqualValues(t, len(old), fi.Size())
+			} else {
+				require.Error(t, err)
+				assert.Empty(t, body)
+			}
+			_ = fh.Close()
+			if act != "removed" {
+				assert.Equal(t, "new", mustRead(t, v, "f"))
+			}
+		})
+	}
+}
