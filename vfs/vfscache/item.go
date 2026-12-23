@@ -1416,7 +1416,7 @@ func (item *Item) reload(ctx context.Context) error {
 		return nil
 	}
 	item.mu.Lock()
-	unreadable, unlinked := item.metaUnreadable, item.unlinked
+	unreadable, unlinked, name := item.metaUnreadable, item.unlinked, item.name
 	item.mu.Unlock()
 	if unlinked {
 		return nil
@@ -1426,7 +1426,7 @@ func (item *Item) reload(ctx context.Context) error {
 	}
 	store := item.admissionStore()
 	ctx = fs.WithUploadAdmissionStore(ctx, store)
-	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
+	cacheObj, err := item.c.fcache.NewObject(ctx, name)
 	if err != nil {
 		return fmt.Errorf("reload: dirty source is unavailable: %w", err)
 	}
@@ -1434,7 +1434,7 @@ func (item *Item) reload(ctx context.Context) error {
 		return errors.New("reload: dirty source is unavailable")
 	}
 	ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{
-		Source: cacheObj, Destination: item.c.fremote, DestinationRemote: item.name,
+		Source: cacheObj, Destination: item.c.fremote, DestinationRemote: name,
 	})
 	fullRecovery := false
 	if _, aware := item.c.fremote.(fs.UploadAdmissionChecker); aware {
@@ -1452,7 +1452,7 @@ func (item *Item) reload(ctx context.Context) error {
 	if !fullRecovery {
 		sourceRemote := cacheObj.Remote()
 		lookupCtx := fs.WithUploadAdmissionDiscovery(ctx, cacheObj.Fs(), &sourceRemote)
-		obj, lookupErr = item.c.fremote.NewObject(lookupCtx, item.name)
+		obj, lookupErr = item.c.fremote.NewObject(lookupCtx, name)
 		if lookupErr != nil && (fs.IsUploadAdmissionError(lookupErr) || !errors.Is(lookupErr, fs.ErrorObjectNotFound)) {
 			if proceed, err := item.lookupFailed(ctx, lookupErr); !proceed {
 				return err
@@ -1464,6 +1464,12 @@ func (item *Item) reload(ctx context.Context) error {
 	// open the file with the object (or nil)
 	err = item.Open(obj)
 	if err != nil {
+	item.mu.Lock()
+	renamed := item.name != name
+	item.mu.Unlock()
+	if renamed {
+		return errors.New("reload: file was renamed meanwhile") // so that is not its object
+	}
 		return err
 	}
 	// A newly created dirty file has no remote bytes to refill. Its local
@@ -1489,7 +1495,7 @@ func (item *Item) reload(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("reload: failed to read size: %w", err)
 	}
-	err = item.c.AddVirtual(item.name, size, false)
+	err = item.c.AddVirtual(item.GetName(), size, false)
 	if err != nil {
 		return fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
 	}

@@ -36,25 +36,25 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 	}
 	item.mu.Lock()
 	unknown := item.metaUnreadable
-	present := !unknown && item._present()
+	present, name := !unknown && item._present(), item.name
 	item.mu.Unlock()
 	if present && !fs.IsUploadAdmissionError(lookupErr) {
-		fs.Errorf(item.name, "vfs cache: destination lookup failed, uploading cached file: %v", lookupErr)
+		fs.Errorf(name, "vfs cache: destination lookup failed, uploading cached file: %v", lookupErr)
 		return true, nil
 	}
-	fs.Errorf(item.name, "vfs cache: destination lookup failed, retrying before upload: %v", lookupErr)
-	size, err := item._getSize()
+	fs.Errorf(name, "vfs cache: destination lookup failed, retrying before upload: %v", lookupErr)
+	size, err := item.GetSize()
 	if err != nil {
 		return false, fmt.Errorf("reload: failed to read size: %w", err)
 	}
 	// Data whose metadata is unreadable is not listed until it is known to be the only copy.
 	if !unknown {
-		if err = item.c.AddVirtual(item.name, size, false); err != nil {
+		if err = item.c.AddVirtual(name, size, false); err != nil {
 			return false, fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
 		}
 	}
 	// A separate handle: the real upload is queued under item.writeBackID once the lookup succeeds.
-	item.c.writeback.Add(0, item.name, size, true, func(ctx context.Context) error {
+	item.c.writeback.Add(0, name, size, true, func(ctx context.Context) error {
 		if !item.IsDirty() {
 			return nil
 		}
@@ -104,14 +104,18 @@ func keepAside(osPath string) (kept string, err error) {
 // unsent changes, and the item is dropped so a remote object, if any, is
 // served. A failed lookup decides nothing and is retried.
 func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
-	_, lookupErr := item.c.fremote.NewObject(ctx, item.name)
+	name := item.GetName()
+	_, lookupErr := item.c.fremote.NewObject(ctx, name)
 	if lookupErr != nil && (fs.IsUploadAdmissionError(lookupErr) || !errors.Is(lookupErr, fs.ErrorObjectNotFound)) {
 		_, err := item.lookupFailed(ctx, lookupErr)
 		return err
 	}
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	osPath := item.c.toOSPath(item.name)
+	if item.name != name {
+		return errors.New("reload: file was renamed meanwhile")
+	}
+	osPath := item.c.toOSPath(name)
 	_, statErr := os.Stat(osPath)
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return fmt.Errorf("reload: unreadable metadata: %w", statErr)
