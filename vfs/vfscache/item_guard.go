@@ -220,6 +220,9 @@ func (item *Item) _admissionStateLocked() (fs.UploadAdmissionState, bool) {
 // authoritative file. Call with item.mu held; item.mu may be released during
 // backend calls, which the mutation gate protects across all handles.
 func (item *Item) _beginMutation(ctx context.Context, preserveOriginal bool) (began bool, err error) {
+	if item.stale {
+		return false, errStale // the bytes would be lost without a word
+	}
 	if !item.guardActive {
 		return item._beginWrite()
 	}

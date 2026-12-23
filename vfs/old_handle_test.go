@@ -1,0 +1,285 @@
+package vfs
+
+import (
+	"context"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
+	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newWriteBackVFS(t *testing.T, change ...func(opt *vfscommon.Options)) (*fstest.Run, *VFS) {
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(24 * time.Hour)
+	opt.CachePollInterval = 0
+	for _, fn := range change {
+		fn(&opt)
+	}
+	return newTestVFSOpt(t, &opt)
+}
+
+func putRemote(t *testing.T, r *fstest.Run, name, contents string) {
+	t.Helper()
+	r.WriteObject(context.Background(), name, contents, time.Now().Add(-time.Hour))
+}
+
+func getRemote(t *testing.T, r *fstest.Run, name string) string {
+	t.Helper()
+	o, err := r.Fremote.NewObject(context.Background(), name)
+	require.NoError(t, err)
+	in, err := o.Open(context.Background())
+	require.NoError(t, err)
+	body, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	return string(body)
+}
+
+// uploadNow sends everything that is queued.
+func uploadNow(t *testing.T, v *VFS) {
+	t.Helper()
+	for _, queued := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
+		require.NoError(t, v.cache.QueueSetExpiry(queued.ID, time.Now(), 0))
+	}
+	require.Eventually(t, func() bool {
+		s := v.cache.Stats()
+		return s["uploadsQueued"].(int)+s["uploadsInProgress"].(int) == 0
+	}, 10*time.Second, time.Millisecond)
+}
+
+// A handle on a file that was removed or replaced never changes or removes the
+// new file of the same name, whatever the handle did before and does now.
+func TestOldHandleLeavesNewFileAlone(t *testing.T) {
+	const older, newer = "old content of the remote file", "NEW user data"
+	replace := map[string]func(t *testing.T, r *fstest.Run, v *VFS){
+		"renamed_from_cache": func(t *testing.T, r *fstest.Run, v *VFS) {
+			writeString(t, v, "d/g", newer)
+			require.NoError(t, v.Rename("d/g", "d/f"))
+		},
+		"renamed_on_remote": func(t *testing.T, r *fstest.Run, v *VFS) {
+			require.NoError(t, v.Rename("d/r", "d/f"))
+		},
+		"removed_and_created": func(t *testing.T, r *fstest.Run, v *VFS) {
+			require.NoError(t, v.Remove("d/f"))
+			writeString(t, v, "d/f", newer)
+		},
+		"directory_removed": func(t *testing.T, r *fstest.Run, v *VFS) {
+			node, err := v.Stat("d")
+			require.NoError(t, err)
+			require.NoError(t, node.RemoveAll())
+			require.NoError(t, v.Mkdir("d", 0o700))
+			writeString(t, v, "d/f", newer)
+		},
+		"deleted_by_another_client": func(t *testing.T, r *fstest.Run, v *VFS) {
+			o, err := r.Fremote.NewObject(context.Background(), "d/f")
+			require.NoError(t, err)
+			require.NoError(t, o.Remove(context.Background()))
+			v.FlushDirCache()
+			writeString(t, v, "d/f", newer)
+		},
+		"removed_after_cleaning": func(t *testing.T, r *fstest.Run, v *VFS) {
+			require.Eventually(t, func() bool {
+				return v.cache.InUse("d/f") || !v.cache.Exists("d/f")
+			}, 10*time.Second, time.Millisecond)
+			require.NoError(t, v.Remove("d/f"))
+			writeString(t, v, "d/f", newer)
+		},
+	}
+	use := func(t *testing.T, h Handle, op string) {
+		if op == "read" {
+			buf := make([]byte, 100)
+			if n, _ := h.ReadAt(buf, 0); n > 0 && strings.HasPrefix(string(buf[:n]), "NEW") {
+				t.Error("the old handle read the new file")
+			}
+			return
+		}
+		_, _ = h.WriteAt([]byte("xx"), 1)
+	}
+	for how, act := range replace {
+		for _, before := range []string{"nothing", "read", "write"} {
+			for _, after := range []string{"nothing", "read", "write", "truncate"} {
+				t.Run(how+"/"+before+"/"+after, func(t *testing.T) {
+					if before == "write" && how == "deleted_by_another_client" {
+						t.Skip("the changed file is still the file of this name")
+					}
+					r, v := newWriteBackVFS(t, func(opt *vfscommon.Options) {
+						if how == "removed_after_cleaning" {
+							opt.CachePollInterval, opt.CacheMaxAge = fs.Duration(time.Millisecond), 1
+						}
+					})
+					putRemote(t, r, "d/f", older)
+					putRemote(t, r, "d/r", newer)
+					if how != "deleted_by_another_client" { // reading keeps the name listed
+						_, err := v.ReadFile("d/f")
+						require.NoError(t, err)
+					}
+					h, err := v.OpenFile("d/f", os.O_RDWR, 0)
+					require.NoError(t, err)
+					if before != "nothing" {
+						use(t, h, before)
+					}
+					act(t, r, v)
+					switch after {
+					case "nothing":
+					case "truncate":
+						_ = h.Truncate(3)
+					default:
+						use(t, h, after)
+					}
+					_ = h.Close()
+
+					got, err := v.ReadFile("d/f")
+					require.NoError(t, err)
+					assert.Equal(t, newer, string(got))
+					opt := v.Opt
+					opt.DirCacheTime++ // or New returns v again
+					restarted := New(context.Background(), r.Fremote, &opt)
+					got, err = restarted.ReadFile("d/f")
+					assert.NoError(t, err)
+					assert.Equal(t, newer, string(got), "after a restart")
+					restarted.Shutdown()
+					uploadNow(t, v)
+					assert.Equal(t, newer, getRemote(t, r, "d/f"))
+				})
+			}
+		}
+	}
+}
+
+// A handle follows its own file when that is renamed over another one.
+func TestHandleFollowsRename(t *testing.T) {
+	for _, before := range []string{"nothing", "read", "write"} {
+		t.Run(before, func(t *testing.T) {
+			r, v := newWriteBackVFS(t)
+			putRemote(t, r, "a/g", "0123456789")
+			putRemote(t, r, "b/f", "old content of the target")
+			target, err := v.OpenFile("b/f", os.O_RDONLY, 0)
+			require.NoError(t, err)
+			h, err := v.OpenFile("a/g", os.O_RDWR, 0)
+			require.NoError(t, err)
+			switch before {
+			case "read":
+				_, err = h.ReadAt(make([]byte, 3), 0)
+			case "write":
+				_, err = h.WriteAt([]byte("A"), 0)
+			}
+			require.NoError(t, err)
+			require.NoError(t, v.Rename("a/g", "b/f"))
+			_, err = h.WriteAt([]byte("B"), 1)
+			require.NoError(t, err)
+			_, _ = target.ReadAt(make([]byte, 5), 0)
+			require.NoError(t, target.Close())
+			require.NoError(t, h.Close())
+			want := map[bool]string{false: "0B23456789", true: "AB23456789"}[before == "write"]
+			got, err := v.ReadFile("b/f")
+			require.NoError(t, err)
+			assert.Equal(t, want, string(got))
+			_, err = v.Stat("a/f")
+			assert.ErrorIs(t, err, ENOENT)
+			_, err = v.Stat("a/g")
+			assert.ErrorIs(t, err, ENOENT)
+			uploadNow(t, v)
+			assert.Equal(t, want, getRemote(t, r, "b/f"))
+			_, err = r.Fremote.NewObject(context.Background(), "a/g")
+			assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		})
+	}
+}
+
+// The first use of a handle after its file was removed does not list the name
+// again.
+func TestOldHandleDoesNotListName(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "f", "contents")
+	h, err := v.OpenFile("f", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	used, err := v.OpenFile("f", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	unused, err := v.OpenFile("f", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	buf := make([]byte, 8)
+	_, err = used.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.NoError(t, v.Remove("f"))
+	clear(buf)
+	_, err = h.ReadAt(buf, 0) // the data is still open
+	require.NoError(t, err)
+	assert.Equal(t, "contents", string(buf))
+	require.NoError(t, h.Close())
+	require.NoError(t, used.Close())
+	_, err = unused.ReadAt(buf, 0)
+	require.Error(t, err)
+	require.NoError(t, unused.Close())
+	infos, err := v.ReadDir("/")
+	require.NoError(t, err)
+	assert.Empty(t, infos)
+}
+
+// An upload of old changes does not land on a file which was moved onto the
+// name on the remote, and is kept if that move fails.
+func TestRenameOverQueuedChanges(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "f", "old")
+	putRemote(t, r, "r", "moved file")
+	writeString(t, v, "f", "changes of the old file")
+	require.NoError(t, v.Rename("r", "f"))
+	assert.Zero(t, v.cache.Stats()["uploadsQueued"])
+	got, err := v.ReadFile("f")
+	require.NoError(t, err)
+	assert.Equal(t, "moved file", string(got))
+	assert.Equal(t, "moved file", getRemote(t, r, "f"))
+
+	writeString(t, v, "f", "more changes")
+	require.Error(t, v.Rename("missing", "f"))
+	resume := v.cache.PauseUpload("f")
+	resume()
+	uploadNow(t, v)
+	assert.Equal(t, "more changes", getRemote(t, r, "f"))
+}
+
+// A file which is replaced on the remote while a handle has the old version
+// open is read and changed in its new version by a new handle. The old handle
+// keeps its version and can not write.
+func TestFileReplacedOnRemoteWhileOpen(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	older, newer := strings.Repeat("A", 20), strings.Repeat("B", 26)
+	putRemote(t, r, "f", older)
+	read := func(h Handle) string {
+		buf := make([]byte, 40)
+		n, err := h.ReadAt(buf, 0)
+		require.ErrorIs(t, err, io.EOF)
+		return string(buf[:n])
+	}
+	h1, err := v.OpenFile("f", os.O_RDWR, 0)
+	require.NoError(t, err)
+	assert.Equal(t, older, read(h1))
+	r.WriteObject(context.Background(), "f", newer, time.Now())
+	require.NoError(t, v.root.readDir())
+
+	h2, err := v.OpenFile("f", os.O_RDWR, 0)
+	require.NoError(t, err)
+	assert.Equal(t, newer, read(h2))
+	_, err = h2.WriteAt([]byte("xx"), 0)
+	require.NoError(t, err)
+	_, err = h1.WriteAt([]byte("yy"), 0)
+	require.Error(t, err)
+	assert.Equal(t, older, read(h1))
+	require.NoError(t, h2.Close())
+	require.NoError(t, h1.Close())
+
+	want := "xx" + newer[2:]
+	got, err := v.ReadFile("f")
+	require.NoError(t, err)
+	assert.Equal(t, want, string(got))
+	uploadNow(t, v)
+	assert.Equal(t, want, getRemote(t, r, "f"))
+}

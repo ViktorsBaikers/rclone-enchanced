@@ -52,21 +52,28 @@ func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 		return nil, EEXIST
 	}
 
+	item = d.vfs.cache.HandleItem(f.CachePath(), f, flags&os.O_CREATE != 0 && !exists)
 	fh = &RWFileHandle{
 		file:  f,
 		d:     d,
 		flags: flags,
 		item:  item,
 	}
+	defer func() {
+		if err != nil {
+			d.vfs.cache.ReleaseHandle(fh.item)
+		}
+	}()
 
 	// truncate immediately if O_TRUNC is set or O_CREATE is set and file doesn't exist
 	if !fh.readOnly() && (fh.flags&os.O_TRUNC != 0 || (fh.flags&os.O_CREATE != 0 && !exists)) {
 		err = fh.Truncate(0)
 		if err != nil {
-			return nil, fmt.Errorf("cache open with O_TRUNC: failed to truncate: %w", err)
+			err = fmt.Errorf("cache open with O_TRUNC: failed to truncate: %w", err)
+			return nil, err
 		}
 		// we definitely need to write back the item even if we don't write to it
-		item.Dirty()
+		fh.item.Dirty()
 	}
 
 	if !fh.readOnly() {
@@ -99,6 +106,7 @@ func (fh *RWFileHandle) openPending() (err error) {
 	defer fh.file.muRW.Unlock()
 
 	o := fh.file.getObject()
+	fh.item = fh.d.vfs.cache.FreshItem(fh.item, o)
 	err = fh.item.Open(o)
 	if err != nil {
 		return fmt.Errorf("open RW handle failed to open cache file: %w", err)
@@ -112,7 +120,9 @@ func (fh *RWFileHandle) openPending() (err error) {
 		fh.offset = 0
 	}
 	fh.opened = true
-	fh.d.addObject(fh.file) // make sure the directory has this object in it now
+	if !fh.item.Unlinked() {
+		fh.file.Dir().addObject(fh.file) // make sure the directory has this object in it now
+	}
 	return nil
 }
 
@@ -167,10 +177,11 @@ func (fh *RWFileHandle) close() (err error) {
 	if fh.opened {
 		err = fh.item.Close(fh.file.setObject)
 		fh.opened = false
-	} else {
+	} else if !fh.item.Unlinked() {
 		// apply any pending mod times if any
 		_ = fh.file.applyPendingModTime()
 	}
+	fh.d.vfs.cache.ReleaseHandle(fh.item)
 
 	if !fh.readOnly() {
 		fh.file.delWriter(fh)

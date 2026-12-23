@@ -89,7 +89,11 @@ type Item struct {
 	guardHeld         string      // sticky non-runnable reason
 	mutationUncertain bool        // a local mutation marker outlived its data sync
 	renames           int         // number of renames, which replace the downloaders
-	unlinked          bool        // open, but the name was removed or taken by another item
+	unlinked          bool        // the name was removed or taken by another item
+	stale             bool        // unlinked because the remote object was replaced
+	paused            bool        // admissionChanging was set by Cache.PauseUpload
+	handles           int         // file handles that hold the item, opened or not
+	owner             any         // the file of the first of these handles
 	rangeSaves        int         // immediate saves of written ranges since the file was opened
 	saveTimer         *time.Timer // pending save of written ranges
 }
@@ -153,6 +157,11 @@ func (info *Info) clean() {
 	info.ModTime = time.Now()
 	info.ATime = info.ModTime
 }
+
+var (
+	errUnlinked = errors.New("vfs cache: file was removed or replaced before this handle used it")
+	errStale    = errors.New("vfs cache: file was replaced on the remote while it was open")
+)
 
 // StoreFn is called back with an object after it has been uploaded
 type StoreFn func(fs.Object)
@@ -534,6 +543,9 @@ func (item *Item) _stat() (fi os.FileInfo, err error) {
 	if item.fd != nil {
 		return item.fd.Stat()
 	}
+	if item.unlinked {
+		return nil, os.ErrNotExist // the path belongs to another item
+	}
 	osPath := item.c.toOSPath(item.name) // No locking in Cache
 	return os.Stat(osPath)
 }
@@ -562,6 +574,13 @@ func (item *Item) GetName() (name string) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	return item.name
+}
+
+// Unlinked reports whether the name was removed or taken by another item.
+func (item *Item) Unlinked() bool {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.unlinked
 }
 
 // GetSize gets the current size of the item
@@ -698,6 +717,16 @@ func (item *Item) open(o fs.Object) (err error) {
 		item.mu.Lock()
 	}
 
+	// The data went with the last handle that had opened it, and the name
+	// belongs to another file now.
+	if item.unlinked {
+		if item.opens == 0 {
+			return errUnlinked
+		}
+		item.opens++
+		return nil
+	}
+
 	item.info.ATime = time.Now()
 
 	osPath, err := item.c.createItemDir(item.name) // No locking in Cache
@@ -724,7 +753,7 @@ func (item *Item) open(o fs.Object) (err error) {
 		// file if the remote fingerprint changed (e.g. modtime
 		// changed during a rename/move). In that case we must
 		// close the stale fd and fall through to _createFile.
-		if !item.unlinked && item._exists() {
+		if item._exists() {
 			return nil
 		}
 		fs.Debugf(item.name, "vfs cache: cache file vanished during grace period, recreating")
@@ -752,7 +781,6 @@ func (item *Item) open(o fs.Object) (err error) {
 		}
 	}
 
-	item.unlinked = false
 	err = item._createFile(osPath)
 	if err != nil {
 		if !item.info.Dirty && len(item.info.UploadAdmission) == 0 {
@@ -1422,9 +1450,67 @@ func (item *Item) remove(reason string) (wasWriting bool) {
 	if item.fd == nil {
 		return item._remove(reason)
 	}
-	item._removeFile(reason)
-	item._removeMeta(reason)
+	return item._removeName(reason)
+}
+
+// _removeName removes the files of the item and detaches it from its name.
+//
+// call with lock held
+func (item *Item) _removeName(reason string) (wasWriting bool) {
+	if !item.unlinked {
+		item._removeFile(reason)
+		item._removeMeta(reason)
+	}
 	return item._unlink()
+}
+
+// stopStore cancels a running upload and waits for its end. The caller has set
+// admissionChanging, so that none starts. The queue knows the item as name.
+func (item *Item) stopStore(name string) {
+	item.mu.Lock()
+	id := item.writeBackID
+	item.mu.Unlock()
+	// Cancel a queued upload through the queue first, so the queue sees its
+	// own cancellation rather than one returned by the backend.
+	item.c.writeback.Rename(id, name)
+	item.mu.Lock()
+	done := item.storeDone
+	if item.storeCancel != nil {
+		item.storeCancel()
+	}
+	item.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// relink undoes the unlinking of an item that keeps its name after all.
+func (item *Item) relink() error {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	item.unlinked = false
+	if !item.info.Dirty {
+		return nil
+	}
+	if item.fd == nil {
+		// The rename that failed took it out of the queue.
+		item.c.writeback.SetID(&item.writeBackID)
+		id, name, size := item.writeBackID, item.name, item.info.Size
+		unlockMutexForCall(&item.mu, func() {
+			item.c.writeback.Add(id, name, size, true, func(ctx context.Context) error { return item.store(ctx, nil) })
+		})
+	}
+	return item._save()
+}
+
+// _resume lets uploads and writes go on after Cache.PauseUpload.
+//
+// call with lock held
+func (item *Item) _resume() {
+	if item.paused {
+		item.paused, item.admissionChanging = false, false
+		item.cond.Broadcast()
+	}
 }
 
 // _unlink detaches an item from its name, which was removed or taken by
@@ -1433,6 +1519,7 @@ func (item *Item) remove(reason string) (wasWriting bool) {
 // call with lock held
 func (item *Item) _unlink() (wasWriting bool) {
 	item.unlinked = true
+	item._stopSaveTimer()
 	if item.fd == nil {
 		item.info.clean()
 	}
@@ -1485,6 +1572,10 @@ func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed 
 func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
+
+	if item.unlinked {
+		return SkippedEmpty, 0, nil // the path belongs to another item
+	}
 
 	// The item is not being used now.  Just remove it instead of resetting it.
 	// Items in their grace period are treated as in-use; the cache
@@ -2071,18 +2162,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	if downloaders != nil {
 		_ = downloaders.Close(nil)
 	}
-	// Cancel a queued upload through the queue first, so the queue sees its
-	// own cancellation rather than one returned by the backend.
-	item.c.writeback.Rename(id, newName)
-	item.mu.Lock()
-	done := item.storeDone
-	if item.storeCancel != nil {
-		item.storeCancel()
-	}
-	item.mu.Unlock()
-	if done != nil {
-		<-done
-	}
+	item.stopStore(newName)
 	item.mu.Lock()
 	var captured *fs.GuardedWriteIntent
 	if capture != nil && newObj == nil && capture.generation == item.info.UploadGeneration && item._renameCapturableLocked() {
@@ -2109,7 +2189,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 			}
 		}
 		item._updateFingerprint()
-		if err == nil {
+		if err == nil && (item.fd != nil || item._exists()) {
 			err = item._save()
 		}
 	}

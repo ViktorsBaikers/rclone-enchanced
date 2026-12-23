@@ -678,6 +678,76 @@ func (c *Cache) Item(name string) (item *Item) {
 	return item
 }
 
+// HandleItem gets the cache item for name for a file handle of owner, which
+// must call ReleaseHandle. Until then the item stays in the cache, so that a
+// change of the name reaches handles which have not opened the item yet.
+//
+// created says that the handle creates the file. Then an item which is still
+// held by handles of another file belongs to a file that is gone.
+//
+// name should be a remote path not an osPath
+func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
+	name = clean(name)
+	c.mu.Lock()
+	item, _ := c._get(name)
+	item.mu.Lock()
+	if created && item.handles > 0 && item.owner != owner && !item.info.Dirty {
+		item.mu.Unlock()
+		c.mu.Unlock()
+		c.remove(name, item, "file was deleted on the remote")
+		return c.HandleItem(name, owner, created)
+	}
+	defer c.mu.Unlock()
+	defer item.mu.Unlock()
+	if item.handles == 0 {
+		item.owner = owner
+	}
+	item.handles++
+	return item
+}
+
+// FreshItem returns the item to open for a file handle that has got item and
+// whose file has the object o, which may be nil.
+//
+// This is a new one if other handles have a version of the file open which was
+// replaced on the remote. They go on reading that version and can not write.
+func (c *Cache) FreshItem(item *Item, o fs.Object) *Item {
+	item.mu.Lock()
+	inUse := func() bool {
+		return item.opens > 0 && !item.unlinked && !item.info.Dirty && item.info.Fingerprint != ""
+	}
+	stale := inUse() && (o == nil || item.info.Fingerprint != fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint))
+	item.mu.Unlock()
+	if !stale {
+		return item
+	}
+	c.mu.Lock()
+	item.mu.Lock()
+	name, owner := item.name, item.owner
+	if !inUse() || c.item[name] != item {
+		item.mu.Unlock()
+		c.mu.Unlock()
+		return item
+	}
+	delete(c.item, name)
+	item.stale = true
+	c.mu.Unlock()
+	item._removeName("stale (remote is different)")
+	item.mu.Unlock()
+	c.ReleaseHandle(item)
+	return c.HandleItem(name, owner, false)
+}
+
+// ReleaseHandle gives back an item from HandleItem.
+func (c *Cache) ReleaseHandle(item *Item) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	item.handles--
+	if item.handles == 0 {
+		item.owner = nil
+	}
+}
+
 // Exists checks to see if the file exists in the cache or not.
 //
 // This is done by bringing the item into the cache which will
@@ -747,21 +817,45 @@ func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, erro
 // RenameCaptured renames the item in cache with the destination from
 // CaptureRename. A directory rename never re-captures.
 func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture) (err error) {
-	item, _ := c.get(name)
+	c.mu.Lock()
+	item, replaced := c.item[name], c.item[newName]
+	c.mu.Unlock()
+	if item == nil {
+		c.Remove(newName)
+		return nil
+	}
+	if replaced == item {
+		replaced = nil
+	}
+	if replaced != nil && !item.Exists() {
+		c.Remove(newName) // no rename on the disk will replace it
+		replaced = nil
+	}
+	if replaced != nil {
+		// From here on it must not save under the name it loses.
+		replaced.mu.Lock()
+		replaced.unlinked = true
+		replaced.mu.Unlock()
+	}
 	err = item.rename(name, newName, newObj, capture)
 	if err != nil {
+		if replaced != nil {
+			err = errors.Join(err, replaced.relink())
+			if newObj != nil {
+				c.Remove(newName) // it was replaced on the remote
+			}
+		}
 		return err
 	}
 
 	// Move the item in the cache
 	c.mu.Lock()
-	replaced := c.item[newName]
-	if item, ok := c.item[name]; ok {
+	if c.item[name] == item {
 		c.item[newName] = item
 		delete(c.item, name)
 	}
 	c.mu.Unlock()
-	if replaced != nil && replaced != item {
+	if replaced != nil {
 		replaced.mu.Lock()
 		replaced._unlink()
 		replaced.mu.Unlock()
@@ -822,14 +916,48 @@ func (c *Cache) Remove(name string) (wasWriting bool) {
 	name = clean(name)
 	c.mu.Lock()
 	item := c.item[name]
-	if item != nil {
-		delete(c.item, name)
-	}
 	c.mu.Unlock()
+	return c.remove(name, item, "file deleted")
+}
+
+// remove detaches item, which may be nil, from name for good: a handle which
+// has not opened it yet can not do so any more.
+func (c *Cache) remove(name string, item *Item, reason string) (wasWriting bool) {
 	if item == nil {
 		return false
 	}
-	return item.remove("file deleted")
+	c.mu.Lock()
+	if c.item[name] != item {
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.item, name)
+	item.mu.Lock()
+	c.mu.Unlock()
+	defer item.mu.Unlock()
+	return item._removeName(reason)
+}
+
+// PauseUpload stops the upload of the changes under name, if there are any,
+// before the remote file there is replaced. The caller calls resume if it was
+// not. A rename in the cache does so too.
+func (c *Cache) PauseUpload(name string) (resume func()) {
+	item := c.DirtyItem(name)
+	if item == nil {
+		return func() {}
+	}
+	item.mu.Lock()
+	for item.admissionChanging {
+		item.cond.Wait()
+	}
+	item.admissionChanging, item.paused = true, true
+	item.mu.Unlock()
+	item.stopStore(name)
+	return func() {
+		item.mu.Lock()
+		item._resume()
+		item.mu.Unlock()
+	}
 }
 
 // SetModTime should be called to set the modification time of the cache file
@@ -954,9 +1082,21 @@ func (c *Cache) removeNotInUse(item *Item, maxAge time.Duration, emptyOnly bool)
 	if removed {
 		fs.Infof(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s was removed, freed %d bytes", maxAge, emptyOnly, item.GetName(), spaceFreed)
 		// Remove the entry
-		delete(c.item, item.name)
+		c._drop(item)
 	} else {
 		fs.Debugf(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s not removed, freed %d bytes", maxAge, emptyOnly, item.GetName(), spaceFreed)
+	}
+}
+
+// _drop forgets an item whose files were removed to free space, unless a file
+// handle holds it.
+//
+// call with cache mutex locked
+func (c *Cache) _drop(item *Item) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.handles == 0 {
+		delete(c.item, item.name)
 	}
 }
 
@@ -1015,7 +1155,7 @@ func (c *Cache) purgeClean() {
 		c.used -= spaceFreed
 		fs.Infof(c.fremote, "vfs cache purgeClean item.Reset %s: %s, freed %d bytes", item.GetName(), resetResult.String(), spaceFreed)
 		if resetResult == RemovedNotInUse {
-			delete(c.item, item.name)
+			c._drop(item)
 		}
 		if err != nil {
 			fs.Errorf(c.fremote, "vfs cache purgeClean item.Reset %s reset failed, err = %v, freed %d bytes", item.GetName(), err, spaceFreed)

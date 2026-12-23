@@ -268,6 +268,10 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 				return nil // no need to rename
 			}
 
+			if d.vfs.cache != nil && oldPath != newPath {
+				defer d.vfs.cache.PauseUpload(newPath)()
+			}
+
 			// do the move of the remote object
 			dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
 			newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
@@ -284,7 +288,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			}
 		}
 		// Rename in the cache
-		if d.vfs.cache != nil && d.vfs.cache.Exists(oldPath) {
+		if d.vfs.cache != nil {
 			if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture); err != nil {
 				fs.Errorf(f.Path(), "File.Rename failed in Cache: %v", err)
 				if newObject == nil {
@@ -702,7 +706,7 @@ func (f *File) Remove() (err error) {
 
 	// Remove the object from the cache
 	wasWriting := false
-	if d.vfs.cache != nil && d.vfs.cache.Exists(f.CachePath()) {
+	if d.vfs.cache != nil {
 		wasWriting = d.vfs.cache.Remove(f.CachePath())
 	}
 
