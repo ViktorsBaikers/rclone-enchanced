@@ -2,13 +2,16 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
@@ -414,4 +417,52 @@ func TestUnreadHandleOfReplacedFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// If rclone ends between the two halves of a rename and the next start can not
+// find out whether the file moved on the remote, it keeps the changes of the
+// replaced file, but does not send them.
+func TestUnknownEndOfRename(t *testing.T) {
+	ctx := context.Background()
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "x", "contents of x")
+	putRemote(t, r, "doc", "old doc")
+	mustWrite(t, v, "doc", os.O_WRONLY|os.O_TRUNC, "unsent changes")
+	killed := t.TempDir()
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "moved" {
+			return os.CopyFS(killed, os.DirFS(config.GetCacheDir()))
+		}
+		return nil
+	}
+	require.NoError(t, v.Rename("x", "doc"))
+	f.hook = nil
+
+	previous := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(killed))
+	defer func() { require.NoError(t, config.SetCacheDir(previous)) }()
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "lookup" {
+			return errors.New("no answer")
+		}
+		return nil
+	}
+	v = restartVFS(t, v)
+	f.hook = nil
+	assert.Empty(t, v.cache.Queue()["queue"])
+	assert.Equal(t, "contents of x", mustRead(t, v, "doc"))
+	var kept []string
+	require.NoError(t, filepath.WalkDir(v.cache.RootOSPath(), func(path string, d os.DirEntry, err error) error {
+		if err == nil && strings.Contains(path, "vfs-unreadable-meta") {
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+			kept = append(kept, string(body))
+		}
+		return err
+	}))
+	assert.Equal(t, []string{"unsent changes"}, kept)
+	o, err := r.Fremote.NewObject(ctx, "doc")
+	require.NoError(t, err)
+	assert.EqualValues(t, len("contents of x"), o.Size())
+	v.Shutdown()
 }

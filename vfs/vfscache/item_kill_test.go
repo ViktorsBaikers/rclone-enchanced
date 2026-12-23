@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,8 +21,28 @@ import (
 // killImage copies the cache directory as it is, as a kill of rclone leaves it.
 func killImage(t *testing.T) string {
 	image := t.TempDir()
-	require.NoError(t, os.CopyFS(image, os.DirFS(config.GetCacheDir())))
+	copyDir(t, config.GetCacheDir(), image)
 	return image
+}
+
+// copyDir copies the files of a directory with their times.
+func copyDir(t *testing.T, from, to string) {
+	require.NoError(t, os.MkdirAll(to, 0o700))
+	require.NoError(t, os.CopyFS(to, os.DirFS(from)))
+	require.NoError(t, filepath.WalkDir(from, func(osPath string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(from, osPath)
+		if err != nil {
+			return err
+		}
+		return os.Chtimes(filepath.Join(to, rel), fi.ModTime(), fi.ModTime())
+	}))
 }
 
 // withImage runs use with a cache which starts on image.
@@ -225,4 +246,128 @@ func TestWriteDuringDownload(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "wwwwwwRRRR", string(got))
 	require.NoError(t, item.Close(nil))
+}
+
+// mv X doc, where X is on the remote and one or both of them have changes that
+// are not uploaded: wherever rclone is killed, X or doc has afterwards what X
+// had, here and on the remote after the uploads, and the changes of the old doc
+// never go over it.
+func TestKillWhileMovingOver(t *testing.T) {
+	const x, doc = "contents of X on the remote", "old doc"
+	for _, cached := range []string{"no", "clean", "changed"} {
+		for _, docChanged := range []bool{true, false} {
+			for _, remoteFails := range []bool{false, true} {
+				t.Run(fmt.Sprintf("X cached: %s, doc changed: %v, remote fails: %v", cached, docChanged, remoteFails), func(t *testing.T) {
+					ctx := context.Background()
+					r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+					r.WriteObject(ctx, "d/X", x, time.Now().Add(-time.Hour))
+					r.WriteObject(ctx, "doc", doc, time.Now().Add(-2*time.Hour))
+					open := func(name string) *Item {
+						o, err := c.fremote.NewObject(ctx, name)
+						require.NoError(t, err)
+						item, _ := c.get(name)
+						require.NoError(t, item.Open(o))
+						return item
+					}
+					want := x
+					if cached != "no" {
+						item := open("d/X")
+						_, err := item.ReadAt(make([]byte, len(x)), 0)
+						require.NoError(t, err)
+						if cached == "changed" {
+							_, err = item.WriteAt([]byte("CHANGES"), 3)
+							require.NoError(t, err)
+							want = x[:3] + "CHANGES" + x[10:]
+						}
+						require.NoError(t, item.Close(nil))
+					}
+					if docChanged {
+						item := open("doc")
+						_, err := item.WriteAt([]byte("unsent changes of the old doc"), 0)
+						require.NoError(t, err)
+						require.NoError(t, item.Close(nil))
+					}
+
+					type state struct{ cache, remote string }
+					var states []state
+					take := func() {
+						s := state{killImage(t), t.TempDir()}
+						copyDir(t, r.Fremote.Root(), s.remote)
+						states = append(states, s)
+					}
+					previous := fsync
+					fsync = func(f *os.File) error {
+						take()
+						return previous(f)
+					}
+					defer func() { fsync = previous }()
+
+					obj, err := c.fremote.NewObject(ctx, "d/X")
+					require.NoError(t, err)
+					pause := c.PauseUploads("d/X", "doc")
+					require.NoError(t, pause.RecordMove("d/X", "doc", obj))
+					take()
+					if !remoteFails {
+						newObj, err := c.fremote.Features().Move(ctx, obj, "doc")
+						require.NoError(t, err)
+						take()
+						require.NoError(t, c.RenameCaptured("d/X", "doc", newObj, nil, pause, func(swap func() error) error {
+							take()
+							defer take()
+							return swap()
+						}))
+					}
+					pause.Resume()
+					take()
+					fsync = previous
+					entries, err := os.ReadDir(c.metaTmp)
+					require.NoError(t, err)
+					for _, entry := range entries {
+						assert.NotContains(t, entry.Name(), movePrefix)
+					}
+
+					for i, s := range states {
+						withRemote(t, r.Fremote.Root(), s.remote, func() {
+							withImage(t, c, s.cache, func(c *Cache) {
+								readBoth := func(cached bool) (gotX, gotDoc string) {
+									for name, got := range map[string]*string{"d/X": &gotX, "doc": &gotDoc} {
+										if cached && c.has(name) {
+											*got = string(readItem(t, c, name))
+										} else if _, err := c.fremote.NewObject(ctx, name); err == nil {
+											*got = readRemote(t, r, name)
+										}
+									}
+									return gotX, gotDoc
+								}
+								gotX, gotDoc := readBoth(true)
+								assert.True(t, gotX == want || gotDoc == want, "state %d of %d: X %q, doc %q", i, len(states), gotX, gotDoc)
+								if cached == "changed" {
+									assert.True(t, gotX != x && gotDoc != x || gotX == want, "state %d of %d: X %q, doc %q", i, len(states), gotX, gotDoc)
+								}
+								for _, item := range c.item {
+									if item.IsDirty() {
+										require.NoError(t, item.store(ctx, nil))
+									}
+								}
+								sentX, sentDoc := readBoth(false)
+								assert.True(t, sentX == want || sentDoc == want, "state %d of %d, uploaded: X %q, doc %q", i, len(states), sentX, sentDoc)
+							})
+						})
+					}
+				})
+			}
+		}
+	}
+}
+
+// withRemote runs use with the contents of dir in place of those of root.
+func withRemote(t *testing.T, root, dir string, use func()) {
+	kept := root + ".kept"
+	require.NoError(t, os.Rename(root, kept))
+	defer func() {
+		require.NoError(t, os.RemoveAll(root))
+		require.NoError(t, os.Rename(kept, root))
+	}()
+	copyDir(t, dir, root)
+	use()
 }

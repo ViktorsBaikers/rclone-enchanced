@@ -369,6 +369,11 @@ func (c *Cache) finishMove(record string) error {
 		fs.Errorf(c.fremote, "vfs cache: ignoring a damaged record of a rename: %v", err)
 		return os.Remove(record)
 	}
+	if info.MoveCheck {
+		if goOn, err := c.checkRemoteMove(record, info); !goOn || err != nil {
+			return err
+		}
+	}
 	if _, err = c.createItemDir(info.MoveTo); err != nil {
 		return err
 	}
@@ -1119,6 +1124,7 @@ func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *R
 				defer replaced.mu.Unlock()
 				c._detach(replaced, "replaced by another file")
 			}
+			pause.dropRecord()
 			return nil
 		})
 		if replaced != nil {
@@ -1233,14 +1239,16 @@ func (c *Cache) _detach(item *Item, reason string) {
 // the files change on the remote, where an upload would undo that or lose its
 // file.
 type Pause struct {
-	items []*Item
+	c      *Cache
+	items  []*Item
+	record string // see RecordMove
 }
 
 // PauseUploads stops the uploads of the changes under names, if there are any.
 // The caller has to call Resume. A rename in the cache does so too for the
 // items it renames or replaces.
 func (c *Cache) PauseUploads(names ...string) *Pause {
-	pause := &Pause{}
+	pause := &Pause{c: c}
 	slices.Sort(names) // or two of them could wait for each other
 	for _, name := range slices.Compact(names) {
 		item := c.DirtyItem(name)
@@ -1266,6 +1274,7 @@ func (c *Cache) PauseDirUploads(dir string) *Pause {
 
 // Resume ends the pause.
 func (pause *Pause) Resume() {
+	pause.dropRecord()
 	for _, item := range pause.items {
 		item.mu.Lock()
 		item._resume(pause)

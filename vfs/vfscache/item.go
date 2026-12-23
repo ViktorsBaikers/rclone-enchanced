@@ -126,6 +126,7 @@ type Info struct {
 	GuardHold        string          `json:",omitempty"` // sticky non-runnable reason
 	MoveFrom         string          `json:",omitempty"` // in a record of a move only: names of the file
 	MoveTo           string          `json:",omitempty"`
+	MoveCheck        bool            `json:",omitempty"` // the record is from before the file moved on the remote
 }
 
 // Items are a slice of *Item ordered by ATime
@@ -300,7 +301,10 @@ func (item *Item) getDiskSize() int64 {
 func (item *Item) load() (exists bool, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	osPathMeta := item.c.toOSPathMeta(item.name) // No locking in Cache
+	return item.info.read(item.c.toOSPathMeta(item.name)) // No locking in Cache
+}
+
+func (info *Info) read(osPathMeta string) (exists bool, err error) {
 	in, err := file.Open(osPathMeta)
 	if err != nil {
 		if notExist(err) {
@@ -310,18 +314,18 @@ func (item *Item) load() (exists bool, err error) {
 	}
 	defer fs.CheckClose(in, &err)
 	decoder := json.NewDecoder(in)
-	err = decoder.Decode(&item.info)
-	item.info.MoveFrom, item.info.MoveTo = "", ""
+	err = decoder.Decode(info)
+	info.MoveFrom, info.MoveTo = "", ""
 	if err != nil {
 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
 	}
 	// Those from _appendRange. After a power cut their data can be missing.
-	for item.info.Boot == bootID() {
+	for info.Boot == bootID() {
 		var r ranges.Range
 		if decoder.Decode(&r) != nil { // the end, or a write that was cut short
 			break
 		}
-		item.info.Rs.Insert(r)
+		info.Rs.Insert(r)
 	}
 	return true, nil
 }
@@ -2536,7 +2540,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 
 	var replaced *Item
 	if err == nil {
-		replaced, err = item.move(name, newName, sync, commit)
+		replaced, err = item.move(name, newName, sync, pause, commit)
 	}
 
 	item.mu.Lock()
@@ -2566,7 +2570,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 // first. From then on a start after a crash finishes the move. No other move
 // runs meanwhile and nobody creates a file under the old name, or the record
 // could be taken for one of another file.
-func (item *Item) move(name, newName string, sync bool, commit renameCommit) (replaced *Item, err error) {
+func (item *Item) move(name, newName string, sync bool, pause *Pause, commit renameCommit) (replaced *Item, err error) {
 	c := item.c
 	c.moveMu.Lock()
 	defer c.moveMu.Unlock()
@@ -2574,14 +2578,14 @@ func (item *Item) move(name, newName string, sync bool, commit renameCommit) (re
 	record, saves := "", item.saves
 	hasData := item.fd != nil || item._exists()
 	if hasData {
-		record, err = item._recordMove(name, newName, sync)
+		record, err = item._recordMove(name, newName, sync, pause)
 	}
 	item.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	err = commit(func() (err error) {
-		replaced, err = item.swap(name, newName, record)
+		replaced, err = item.swap(name, newName, record, pause)
 		return err
 	})
 	if err != nil {
@@ -2606,17 +2610,32 @@ func (item *Item) move(name, newName string, sync bool, commit renameCommit) (re
 // the metadata tree.
 //
 // call with the lock held
-func (item *Item) _recordMove(name, newName string, sync bool) (record string, err error) {
+func (item *Item) _recordMove(name, newName string, sync bool, pause *Pause) (record string, err error) {
 	if _, err = item.c.createItemDir(newName); err != nil {
 		return "", err
 	}
 	info := item.info
 	info.MoveFrom, info.MoveTo = name, newName
+	if pause != nil {
+		record = pause.record // take its place
+	}
+	if record, err = item._record(info, sync, record); err == nil && pause != nil {
+		pause.record = ""
+	}
+	return record, err
+}
+
+// _record writes a record of a move, over the one at record if that is set.
+//
+// call with the lock held
+func (item *Item) _record(info Info, sync bool, record string) (string, error) {
 	tmp, err := item._writeInfo(info, sync)
 	if err != nil {
 		return "", err
 	}
-	record = filepath.Join(item.c.metaTmp, movePrefix+filepath.Base(tmp))
+	if record == "" {
+		record = filepath.Join(item.c.metaTmp, movePrefix+filepath.Base(tmp))
+	}
 	if err = os.Rename(tmp, record); err != nil {
 		return "", errors.Join(fmt.Errorf("vfs cache item: failed to record a move: %w", err), os.Remove(tmp))
 	}
@@ -2630,7 +2649,7 @@ func (item *Item) _recordMove(name, newName string, sync bool) (record string, e
 
 // swap moves the data of the item, if there is a record, to newName and gives
 // it that name. It returns the item which had the name before, if any.
-func (item *Item) swap(name, newName, record string) (replaced *Item, err error) {
+func (item *Item) swap(name, newName, record string, pause *Pause) (replaced *Item, err error) {
 	c := item.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2670,8 +2689,11 @@ func (item *Item) swap(name, newName, record string) (replaced *Item, err error)
 			}
 			return nil, err
 		}
-	} else if replaced != nil {
-		c._detach(replaced, "replaced by another file")
+	} else {
+		if replaced != nil {
+			c._detach(replaced, "replaced by another file")
+		}
+		pause.dropRecord()
 	}
 	if replaced != nil {
 		replaced._stopSaveTimer()

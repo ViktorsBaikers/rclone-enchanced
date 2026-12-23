@@ -306,6 +306,10 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			if d.vfs.cache != nil && oldPath != newPath {
 				pause = d.vfs.cache.PauseUploads(oldPath, newPath)
 				defer pause.Resume()
+				if err = pause.RecordMove(oldPath, newPath, o); err != nil {
+					fs.Errorf(f.Path(), "File.Rename error: %v", err)
+					return err
+				}
 			}
 
 			// do the move of the remote object
@@ -352,6 +356,8 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			if newObject == nil {
 				return err // the file is only in the cache, under its old name
 			}
+			// The changes of the file that was replaced must not follow.
+			d.vfs.cache.Remove(newPath)
 		}
 		return nil
 	}

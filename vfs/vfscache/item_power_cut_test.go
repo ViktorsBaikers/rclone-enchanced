@@ -501,7 +501,7 @@ func TestCrashWhileRenaming(t *testing.T) {
 	}
 	item, _ := c.get("tmp/g")
 	item.mu.Lock()
-	record, err := item._recordMove("tmp/g", "d/f", false)
+	record, err := item._recordMove("tmp/g", "d/f", false, nil)
 	item.mu.Unlock()
 	require.NoError(t, err)
 	rel, err := filepath.Rel(config.GetCacheDir(), record)
