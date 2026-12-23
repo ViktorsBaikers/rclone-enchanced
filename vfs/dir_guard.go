@@ -196,7 +196,11 @@ func (n *dirNamespace) _joinable(r *dirRead, dir string) bool {
 }
 
 // _beginReadPublication keeps a partially merged listing stale if an event wins the race.
-func (d *Dir) _beginReadPublication(epoch uint64) error {
+// when is the time at which the read started.
+func (d *Dir) _beginReadPublication(when time.Time, epoch uint64) error {
+	if d.forgot.After(when) {
+		return errDirReadInvalidated
+	}
 	if n := d.vfs.namespace; n != nil {
 		n.mu.Lock()
 		if n._crossed(d.path, epoch) {
@@ -249,6 +253,15 @@ func (d *Dir) _addLocalNode(leaf string, node Node) {
 	} else {
 		d.virtual[leaf] = vAddFile
 	}
+}
+
+// _ownChange notes that the VFS changed the entry leaf on the remote. A listing
+// which started before may not show it. Call with d.mu held.
+func (d *Dir) _ownChange(leaf string) {
+	if d.own == nil {
+		d.own = make(map[string]time.Time)
+	}
+	d.own[leaf] = time.Now()
 }
 
 func (d *Dir) _listSorted(dirPath string) (fs.DirEntries, error) {

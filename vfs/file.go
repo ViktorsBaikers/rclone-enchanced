@@ -556,7 +556,7 @@ func (f *File) setObject(o fs.Object) {
 	f.mu.Unlock()
 
 	// Release File.mu before calling Dir method
-	d.addObject(f)
+	d.addNode(f, true)
 }
 
 // Update the object but don't update the directory cache - for use by

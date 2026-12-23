@@ -40,7 +40,9 @@ type Dir struct {
 	virtual map[string]vState   // virtual directory entries - may be nil
 	local   map[string]struct{} // local-only entries which shadow the remote
 	listing *dirRead
-	seen    bool // the root was listed and the VFS did not remove it since
+	seen    bool                 // the root was listed and the VFS did not remove it since
+	own     map[string]time.Time // when the VFS last changed an entry on the remote - may be nil
+	forgot  time.Time            // when own was last forgotten; an older listing is not used
 
 	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime   time.Time
@@ -244,6 +246,9 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 		d._forgetListing()
 		d.read = time.Time{}
 		d.items = make(map[string]Node)
+		if len(d.own) != 0 {
+			d.own, d.forgot = nil, time.Now()
+		}
 		d.cleanupTimer.Stop()
 	} else {
 		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
@@ -442,8 +447,17 @@ func name(p string) string {
 //
 // note that we add new objects rather than updating old ones
 func (d *Dir) addObject(node Node) {
+	d.addNode(node, false)
+}
+
+// addNode is addObject. changed says that the VFS has just changed the entry
+// on the remote, so that an older listing does not undo it.
+func (d *Dir) addNode(node Node, changed bool) {
 	d.mu.Lock()
 	leaf := node.Name()
+	if changed {
+		d._ownChange(leaf)
+	}
 	d.items[leaf] = node
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
@@ -507,6 +521,7 @@ func (d *Dir) AddVirtual(leaf string, size int64, isDir bool) {
 // from a remote directory listing.
 func (d *Dir) delObject(leaf string) {
 	d.mu.Lock()
+	d._ownChange(leaf)
 	delete(d.items, leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
@@ -618,10 +633,10 @@ func (d *Dir) _readDir() (err error) {
 		entries = filteredEntries
 	}
 
-	if err := d._beginReadPublication(epoch); err != nil {
+	if err := d._beginReadPublication(when, epoch); err != nil {
 		return err
 	}
-	err = d._readDirFromEntries(entries, nil, time.Time{}, epoch)
+	err = d._readDirFromEntries(entries, nil, when, epoch)
 	if err != nil {
 		return err
 	}
@@ -633,7 +648,7 @@ func (d *Dir) _readDir() (err error) {
 // set the last read time - must be called with the lock held
 func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time, epoch uint64) error {
 	d._sawRoot()
-	if err := d._beginReadPublication(epoch); err != nil {
+	if err := d._beginReadPublication(when, epoch); err != nil {
 		return err
 	}
 	if err := d._readDirFromEntries(dirTree[d.path], dirTree, when, epoch); err != nil {
@@ -756,7 +771,8 @@ func (mv manageVirtuals) add(d *Dir, name string) bool {
 func (mv manageVirtuals) end(d *Dir) {
 	// delete unused d.items
 	for name := range d.items {
-		if _, ok := mv[name]; !ok {
+		_, changed := d.own[name] // the listing may be older than the change
+		if _, ok := mv[name]; !ok && !changed {
 			// name was previously in the directory but wasn't found
 			// in the current listing
 			switch d.virtual[name] {
@@ -783,8 +799,15 @@ func (mv manageVirtuals) end(d *Dir) {
 
 // update d.items and if dirTree is not nil update each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
+//
+// when is the time at which the reading of the entries started
 func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time, epoch uint64) error {
 	var err error
+	for leaf, changed := range d.own {
+		if changed.Before(when) {
+			delete(d.own, leaf)
+		}
+	}
 	mv := d._newManageVirtuals()
 	for _, entry := range entries {
 		name := path.Base(entry.Remote())
@@ -799,6 +822,11 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		if _, localOnly := d.local[name]; localOnly {
 			// The local overlay is the readable copy; the remote entry under
 			// the same leaf must not displace it.
+			mv[name] = struct{}{}
+			continue
+		}
+		if _, changed := d.own[name]; changed {
+			// The listing may be older than the change.
 			mv[name] = struct{}{}
 			continue
 		}
@@ -1187,7 +1215,7 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 	}
 	fsDir := fs.NewDir(path, time.Now())
 	dir := newDir(d.vfs, d.f, d, fsDir)
-	d.addObject(dir)
+	d.addNode(dir, true)
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Mkdir failed to set modtime on parent dir: %v", err)
 		return nil, err
@@ -1367,7 +1395,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 
 	// Show moved - delete from old dir and add to new
 	d.delObject(oldLeaf)
-	destDir.addObject(oldNode)
+	destDir.addNode(oldNode, true)
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Rename failed to set modtime on parent dir: %v", err)
 		return err

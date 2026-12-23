@@ -61,7 +61,7 @@ func newGatedCache(t *testing.T) (*fstest.Run, *Cache, *gatedFs) {
 // item loses its file gets the right bytes or an error, never the hole of the
 // sparse cache file.
 func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
-	const size, off, length = 8 << 20, 4096, 3 << 20
+	const size, off, length = 2 << 20, 4096, 1 << 20
 	contents := strings.Repeat(random.String(1021), size/1021+1)[:size]
 	for _, test := range []struct {
 		name     string
