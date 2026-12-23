@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1026,6 +1028,11 @@ func (c *Cache) reload(ctx context.Context) error {
 					return nil
 				}
 			}
+			if dir == c.root && fi.Size() > 0 && !c.guarded() {
+				if _, err := os.Stat(c.toOSPathMeta(name)); os.IsNotExist(err) {
+					c.keepOrphan(ctx, osPath, name)
+				}
+			}
 			item, found := c.get(name)
 			if !found {
 				err := item.reload(ctx)
@@ -1039,6 +1046,7 @@ func (c *Cache) reload(ctx context.Context) error {
 			return fmt.Errorf("failed to walk cache %q: %w", dir, err)
 		}
 	}
+	c.logPreserved()
 	return nil
 }
 
@@ -1184,9 +1192,6 @@ func (c *Cache) purgeOld(maxAge time.Duration) {
 	for _, item := range c.item {
 		c.removeNotInUse(item, maxAge, false)
 	}
-	remaining := c.expirePreserved(maxAge)
-	c.used += remaining - c.preservedUsed
-	c.preservedUsed = remaining
 	if c.quotasOK() {
 		c.outOfSpace = false
 		c.cond.Broadcast()
@@ -1215,7 +1220,7 @@ func (c *Cache) updateUsed() (used int64) {
 	for _, item := range c.item {
 		newUsed += item.getDiskSize()
 	}
-	c.preservedUsed = c.expirePreserved(-1)
+	c.preservedUsed = c.usedByPreserved()
 	newUsed += c.preservedUsed
 	c.used = newUsed
 	return newUsed
@@ -1292,7 +1297,7 @@ func (c *Cache) purgeOverQuota() {
 		c.cond.Broadcast()
 	} else if c.preservedUsed > 0 && !c.preservedNote {
 		c.preservedNote = true
-		fs.Logf(nil, "vfs cache: over quota; preserved unreadable-metadata data holds %d bytes and is kept until it expires", c.preservedUsed)
+		fs.Logf(nil, "vfs cache: over quota; data kept aside holds %d bytes and stays until you move or delete it", c.preservedUsed)
 	}
 }
 
@@ -1303,40 +1308,55 @@ func (c *Cache) addPreserved(osPath string) {
 	c.preservedMu.Unlock()
 }
 
-// expirePreserved removes kept-aside unreadable-metadata data files whose own
-// modification time is older than maxAge, never earlier than the write-back
-// delay, and returns the bytes the remaining ones hold. maxAge <= 0 removes
-// nothing: the data may be the only copy of unsent changes. Logs carry sizes
-// only, never names or paths.
-func (c *Cache) expirePreserved(maxAge time.Duration) (used int64) {
+// guarded reports whether uploads are guarded.
+func (c *Cache) guarded() bool {
+	guard, ok := c.fremote.(fs.GuardedWriteFs)
+	return ok && guard.GuardedWriteEnabled()
+}
+
+// usedByPreserved returns the size of the data files that are kept aside. They
+// can be the only copy of a change, so only a person removes them.
+func (c *Cache) usedByPreserved() (used int64) {
 	c.preservedMu.Lock()
 	defer c.preservedMu.Unlock()
-	cutoff := time.Now().Add(-max(maxAge, time.Duration(c.opt.WriteBack)))
 	for osPath := range c.preserved {
 		fi, err := os.Lstat(osPath)
 		if os.IsNotExist(err) {
 			delete(c.preserved, osPath)
-			continue
+		} else if err == nil && fi.Mode().IsRegular() {
+			used += fi.Size()
 		}
-		if err != nil || !fi.Mode().IsRegular() {
-			continue
-		}
-		if maxAge > 0 && fi.ModTime().Before(cutoff) {
-			if err := os.Remove(osPath); err != nil {
-				var pathErr *os.PathError
-				if errors.As(err, &pathErr) {
-					err = pathErr.Err
-				}
-				fs.Errorf(nil, "vfs cache: failed to remove expired preserved unreadable-metadata data: %v", err)
-			} else {
-				delete(c.preserved, osPath)
-				fs.Logf(nil, "vfs cache: removed preserved unreadable-metadata data older than max age, freed %d bytes", fi.Size())
-				continue
-			}
-		}
-		used += fi.Size()
 	}
 	return used
+}
+
+// logPreserved names the data files that are kept aside.
+func (c *Cache) logPreserved() {
+	c.preservedMu.Lock()
+	defer c.preservedMu.Unlock()
+	for _, osPath := range slices.Sorted(maps.Keys(c.preserved)) {
+		rel, err := filepath.Rel(c.root, osPath)
+		if err != nil {
+			rel = osPath
+		}
+		name := keptUnreadableName.ReplaceAllString(filepath.ToSlash(rel), "")
+		fs.Errorf(name, "vfs cache: data which may hold changes that were not uploaded is kept until you move or delete it: %q", osPath)
+	}
+}
+
+// keepOrphan keeps a data file without metadata aside if the remote does not
+// have the file: a power cut can take the metadata of a new file which was not
+// uploaded yet.
+func (c *Cache) keepOrphan(ctx context.Context, osPath, name string) {
+	if _, err := c.fremote.NewObject(ctx, name); err == nil {
+		return
+	}
+	kept, err := keepAside(osPath)
+	if err != nil {
+		fs.Errorf(name, "vfs cache: data without metadata: %v", err)
+		return
+	}
+	c.addPreserved(kept)
 }
 
 // clean empties the cache of stuff if it can

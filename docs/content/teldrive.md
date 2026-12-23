@@ -588,6 +588,37 @@ layout:
   state/                 the original cache root, moved in one rename
 ```
 
+## Changes kept in the VFS cache
+
+A changed file stays in the VFS cache until it is uploaded, whatever
+`--vfs-cache-max-age`, `--vfs-cache-max-size` and `--vfs-cache-min-free-space`
+say. If its metadata can not be read or does not match the data, as after a
+power cut, rclone can not tell which parts of the file are good. It then does
+not upload the data but renames it, and the mount shows the file from the
+remote, if there is one. The same happens to data without metadata if the
+remote does not have the file.
+
+Such data is never removed. Each start logs an error with its place:
+
+```text
+ERROR : dir/file.txt: vfs cache: data which may hold changes that were not uploaded is kept until you move or delete it: "<cache dir>/vfs/<remote>/dir/file.txt.#vfs-unreadable-meta-1798041194125866319"
+```
+
+To get the changes back:
+
+1. Copy the named file out of the cache directory. This works while rclone runs.
+2. Compare the copy with the file in the mount. Parts which were never
+   downloaded or did not reach the disk read as zeros, and the end can be
+   missing.
+3. If the copy is the version you want, copy it over the file in the mount.
+4. Delete the named file in the cache directory. The message is then gone at
+   the next start, and the space no longer counts against the cache size.
+
+A changed file which already exists on the remote is synced to the disk, so a
+power cut costs at most the last second or so of writes. A new file is not
+synced: if the power goes within about half a minute after it was written, it
+can be lost or incomplete, as on a local disk.
+
 ## Limitations
 
 Invalid UTF-8 bytes will be replaced as they can't be used in JSON

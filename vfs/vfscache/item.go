@@ -197,8 +197,7 @@ func newItem(c *Cache, name string) (item *Item) {
 		item.info.Dirty = true
 		item.admissionErr = err
 	}
-	guard, ok := c.fremote.(fs.GuardedWriteFs)
-	guarded := ok && guard.GuardedWriteEnabled()
+	guarded := c.guarded()
 	if statErr != nil && exists {
 		missing := os.IsNotExist(statErr) && !guarded
 		if item.info.Dirty && missing {

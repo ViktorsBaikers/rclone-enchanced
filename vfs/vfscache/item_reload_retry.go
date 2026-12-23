@@ -88,11 +88,6 @@ func keepAside(osPath string) (kept string, err error) {
 	if _, err := os.Lstat(kept); !os.IsNotExist(err) {
 		return "", fmt.Errorf("cannot keep cache data aside: %q exists", filepath.Base(kept))
 	}
-	// Max age counts from now: the data's own mtime may already be past it.
-	now := time.Now()
-	if err := os.Chtimes(osPath, now, now); err != nil {
-		return "", fmt.Errorf("cannot keep cache data aside: %w", err)
-	}
 	if err := os.Rename(osPath, kept); err != nil {
 		return "", fmt.Errorf("cannot keep cache data aside: %w", err)
 	}

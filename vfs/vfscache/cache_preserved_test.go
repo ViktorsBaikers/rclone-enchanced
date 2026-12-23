@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,26 +35,56 @@ func TestPreservedFilesCountInUsedSize(t *testing.T) {
 	assert.Equal(t, int64(19), c.updateUsed())
 }
 
-func TestPreservedFilesExpireWithMaxAge(t *testing.T) {
+// Data kept aside can be the only copy of a change. It outlives every age and
+// is named in the log at each start.
+func TestPreservedFilesNeverExpire(t *testing.T) {
+	logs := captureErrors(t)
 	r, c, f := newOutageCache(t)
 	f.restore()
 	ctx := context.Background()
 	r.WriteObject(ctx, "rem.txt", "remote bytes", time.Now())
 	writeUnreadableEntry(t, c, "rem.txt", "local edit!!")
-	stale := time.Now().Add(-48 * time.Hour)
-	require.NoError(t, os.Chtimes(filepath.Join(c.root, "rem.txt"), stale, stale))
-	oldPath := writePreserved(t, c, "old.txt", "1234567", 2*time.Hour)
-	youngPath := writePreserved(t, c, "young.txt", "abc", 30*time.Minute)
+	require.NoError(t, os.MkdirAll(filepath.Join(c.root, "dir"), 0o700))
+	old := writePreserved(t, c, "dir/old.txt", "1234567", 10000*time.Hour)
 	require.NoError(t, c.reload(ctx))
-
-	c.updateUsed()
-	c.purgeOld(time.Hour)
-	assert.NoFileExists(t, oldPath)
-	assert.FileExists(t, youngPath)
 	kept := keptUnreadable(t, c, "rem.txt")
-	require.Len(t, kept, 1, "preservation restarts the file's age")
-	assert.Equal(t, int64(15), c.updateUsed())
-	assert.False(t, strings.Contains(kept[0], "old.txt"))
+	require.Len(t, kept, 1)
+
+	for range 2 {
+		c.updateUsed()
+		c.purgeOld(time.Nanosecond)
+		c.purgeOverQuota()
+		c.purgeClean()
+		assert.FileExists(t, old)
+		assert.Equal(t, int64(19), c.updateUsed())
+		assert.Equal(t, 1, logs.count(old))
+		assert.Equal(t, 1, logs.count(filepath.Join(c.root, filepath.Base(kept[0]))))
+		// The next start says so again.
+		logs = captureErrors(t)
+		c.item, c.preserved = map[string]*Item{}, map[string]struct{}{}
+		require.NoError(t, c.reload(ctx))
+	}
+}
+
+// A data file whose metadata is missing is only dropped if the remote has the
+// file.
+func TestDataWithoutMetadata(t *testing.T) {
+	r, c, f := newOutageCache(t)
+	f.restore()
+	ctx := context.Background()
+	r.WriteObject(ctx, "remote.txt", "remote bytes", time.Now())
+	require.NoError(t, os.MkdirAll(c.root, 0o700))
+	for _, name := range []string{"remote.txt", "only.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(c.root, name), []byte("local bytes"), 0o600))
+	}
+	require.NoError(t, c.reload(ctx))
+	assert.Empty(t, keptUnreadable(t, c, "remote.txt"))
+	assert.NoFileExists(t, filepath.Join(c.root, "remote.txt"))
+	kept := keptUnreadable(t, c, "only.txt")
+	require.Len(t, kept, 1)
+	assert.Equal(t, int64(11), c.updateUsed())
+	useName(t, c, func() *Item { item, _ := c.get("only.txt"); return item }())
+	checkObject(t, r, "only.txt", "again")
 }
 
 func TestPreservedFilesSurviveQuotaPurge(t *testing.T) {
@@ -73,23 +102,4 @@ func TestPreservedFilesSurviveQuotaPurge(t *testing.T) {
 	c.purgeOld(0)
 	assert.FileExists(t, p)
 	assert.Equal(t, int64(100), c.updateUsed())
-}
-
-// Preserved data may hold unsent changes, so it outlives a write-back delay
-// longer than max age; max age <= 0 still never expires it.
-func TestPreservedFilesKeptWithinWriteBack(t *testing.T) {
-	opt := vfscommon.Opt
-	opt.CachePollInterval = 0
-	opt.WriteBack = fs.Duration(3 * time.Hour)
-	_, c := newTestCacheOpt(t, opt)
-	within := writePreserved(t, c, "within.txt", "abc", 2*time.Hour)
-	past := writePreserved(t, c, "past.txt", "abcd", 4*time.Hour)
-	require.NoError(t, c.reload(context.Background()))
-
-	c.purgeOld(0)
-	assert.FileExists(t, past)
-	c.purgeOld(time.Hour)
-	assert.FileExists(t, within)
-	assert.NoFileExists(t, past)
-	assert.Equal(t, int64(3), c.updateUsed())
 }
