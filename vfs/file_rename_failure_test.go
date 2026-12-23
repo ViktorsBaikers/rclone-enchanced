@@ -36,6 +36,7 @@ func TestRenameCacheFailureKeepsOldName(t *testing.T) {
 	assert.Equal(t, "data", string(got))
 	_, err = r.Fremote.NewObject(context.Background(), "new")
 	require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	require.NoError(t, v.Remove("old")) // the cleanup would wait for its upload
 }
 
 // The same if the remote refuses the move.
