@@ -88,7 +88,7 @@ func TestItemReloadLookupErrorPresentUploads(t *testing.T) {
 	r, c, _ := newOutageCache(t)
 	writeDirtyEntry(t, c, "full.txt", "full bytes", 10, 10, "")
 	require.NoError(t, c.reload(context.Background()))
-	assert.Equal(t, []avInfo{{Remote: "full.txt", Size: 10}}, avInfos)
+	assert.Equal(t, []avInfo{{Remote: "full.txt", Size: 10}}, avInfos.get())
 	require.Eventually(t, func() bool {
 		_, err := r.Fremote.NewObject(context.Background(), "full.txt")
 		return err == nil
@@ -115,7 +115,7 @@ func TestItemReloadLookupErrorPartialRetries(t *testing.T) {
 	fingerprint := fs.Fingerprint(ctx, obj, vfscommon.Opt.FastFingerprint)
 	writeDirtyEntry(t, c, "part.txt", "ABCDE", 10, 5, fingerprint)
 	require.NoError(t, c.reload(ctx))
-	assert.Equal(t, []avInfo{{Remote: "part.txt", Size: 10}}, avInfos)
+	assert.Equal(t, []avInfo{{Remote: "part.txt", Size: 10}}, avInfos.get())
 	item, found := c.get("part.txt")
 	require.True(t, found)
 
@@ -160,7 +160,7 @@ func TestItemReloadLookupErrorPartialOpenCloseNotSentSparse(t *testing.T) {
 	f.mu.Unlock()
 	assert.Zero(t, puts)
 	assert.True(t, item.IsDirty())
-	assert.Equal(t, []avInfo{{Remote: "part.txt", Size: 10}}, avInfos)
+	assert.Equal(t, []avInfo{{Remote: "part.txt", Size: 10}}, avInfos.get())
 	checkObject(t, r, "part.txt", "0123456789")
 
 	f.restore()
@@ -199,10 +199,7 @@ func (l *lockedLog) count(s string) int {
 }
 
 func captureErrors(t *testing.T) *lockedLog {
-	l := new(lockedLog)
-	fs.SetLogger(slog.NewTextHandler(l, &slog.HandlerOptions{Level: slog.LevelError}))
-	t.Cleanup(func() { fs.SetLogger(slog.Default().Handler()) })
-	return l
+	return captureLog(t, slog.LevelError)
 }
 
 const incompleteMsg = "cannot complete partially cached file"
@@ -239,7 +236,7 @@ func TestItemPartialRenamedDuringOutageNotSentSparse(t *testing.T) {
 	_, puts := f.counts()
 	assert.Zero(t, puts)
 	assert.True(t, item.IsDirty())
-	assert.Contains(t, avInfos, avInfo{Remote: "moved.txt", Size: 10})
+	assert.Contains(t, avInfos.get(), avInfo{Remote: "moved.txt", Size: 10})
 	assert.Equal(t, 1, logs.count(incompleteMsg))
 	_, err = r.Fremote.NewObject(ctx, "moved.txt")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)

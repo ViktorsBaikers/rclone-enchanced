@@ -367,7 +367,7 @@ func TestItemReload(t *testing.T) {
 	// And check that AddVirtual was called
 	assert.Equal(t, []avInfo{
 		{Remote: "existing", Size: 109, IsDir: false},
-	}, avInfos)
+	}, avInfos.get())
 }
 
 func TestItemReloadRemoteGone(t *testing.T) {

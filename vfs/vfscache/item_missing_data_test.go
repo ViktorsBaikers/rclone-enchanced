@@ -35,7 +35,7 @@ func TestItemDirtyMetadataWithoutData(t *testing.T) {
 	assert.False(t, item.IsDirty())
 	assert.NoFileExists(t, c.toOSPathMeta("tmp.txt"))
 	assert.Equal(t, 1, logs.count(missingDataMsg))
-	assert.Empty(t, avInfos)
+	assert.Empty(t, avInfos.get())
 	useName(t, c, item)
 	checkObject(t, r, "tmp.txt", "again")
 }

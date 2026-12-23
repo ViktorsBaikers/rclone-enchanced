@@ -25,9 +25,13 @@ func newWrappedCache(t *testing.T, wrap func(fs.Fs) fs.Fs, writeBack time.Durati
 	opt.WriteBack = fs.Duration(writeBack)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	avInfos = nil
+	avInfos.reset()
 	c, err := New(ctx, wrap(r.Fremote), &opt, addVirtual)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancel()
+		c.WaitGuardedReconcile()
+	})
 	return r, c
 }
 

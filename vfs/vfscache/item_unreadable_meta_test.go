@@ -72,7 +72,7 @@ func TestItemUnreadableMetaNoRemotePreserved(t *testing.T) {
 	writeUnreadableEntry(t, c, "only.txt", "ABCDE")
 	require.NoError(t, os.Truncate(c.toOSPath("only.txt"), 10))
 	require.NoError(t, c.reload(context.Background()))
-	assert.Empty(t, avInfos)
+	assert.Empty(t, avInfos.get())
 	item, _ := c.get("only.txt")
 	assert.False(t, item.IsDirty())
 	assert.False(t, c.Exists("only.txt"))

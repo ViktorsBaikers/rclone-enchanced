@@ -33,16 +33,20 @@ func TestItemReloadLegacyDirtyMetadata(t *testing.T) {
 	t.Cleanup(cancel)
 	c, err := New(ctx, admissionAwareFs{r.Fremote}, &opt, addVirtual)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, c.CleanUp()) })
+	t.Cleanup(func() {
+		cancel()
+		c.WaitGuardedReconcile()
+		require.NoError(t, c.CleanUp())
+	})
 
 	writeLegacyDirty(t, c.root, c.metaRoot, "legacy", "legacy dirty")
 
-	avInfos = nil
+	avInfos.reset()
 	item, _ := c._get("legacy")
 	require.NoError(t, item.reload(context.Background()))
 	assert.False(t, item.IsDirty())
 	checkObject(t, r, "legacy", "legacy dirty")
-	assert.Equal(t, []avInfo{{Remote: "legacy", Size: 12, IsDir: false}}, avInfos)
+	assert.Equal(t, []avInfo{{Remote: "legacy", Size: 12, IsDir: false}}, avInfos.get())
 }
 
 // writeLegacyDirty writes a dirty cache entry in the v1.76.1 metadata format.

@@ -19,16 +19,7 @@ import (
 
 // captureDebug collects every log line at DEBUG and above.
 func captureDebug(t *testing.T) *lockedLog {
-	l := new(lockedLog)
-	ci := fs.GetConfig(context.Background())
-	old := ci.LogLevel
-	ci.LogLevel = fs.LogLevelDebug
-	fs.SetLogger(slog.NewTextHandler(l, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	t.Cleanup(func() {
-		ci.LogLevel = old
-		fs.SetLogger(slog.Default().Handler())
-	})
-	return l
+	return captureLog(t, slog.LevelDebug)
 }
 
 func (l *lockedLog) lines(level, msg string) int {

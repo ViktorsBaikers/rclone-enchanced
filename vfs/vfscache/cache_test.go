@@ -3,9 +3,13 @@ package vfscache
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +26,40 @@ import (
 
 // TestMain drives the tests
 func TestMain(m *testing.M) {
+	// Set once, as goroutines of earlier tests may still log.
+	fs.GetConfig(context.Background()).LogLevel = fs.LogLevelDebug
+	fs.SetLogger(testLogger{})
 	fstest.TestMain(m)
+}
+
+// testLogger logs to the handler in testLog, or like the default if there is
+// none.
+type testLogger struct{ slog.Handler }
+
+var testLog atomic.Pointer[slog.Handler]
+
+func (testLogger) handler() slog.Handler {
+	if h := testLog.Load(); h != nil {
+		return *h
+	}
+	return slog.Default().Handler()
+}
+
+func (l testLogger) Enabled(ctx context.Context, level slog.Level) bool {
+	return (testLog.Load() != nil || level >= fs.SlogLevelNotice) && l.handler().Enabled(ctx, level)
+}
+
+func (l testLogger) Handle(ctx context.Context, r slog.Record) error {
+	return l.handler().Handle(ctx, r)
+}
+
+// captureLog collects the log lines from level on.
+func captureLog(t *testing.T, level slog.Level) *lockedLog {
+	l := new(lockedLog)
+	var h slog.Handler = slog.NewTextHandler(l, &slog.HandlerOptions{Level: level})
+	testLog.Store(&h)
+	t.Cleanup(func() { testLog.Store(nil) })
+	return l
 }
 
 // convert c.item to a string
@@ -74,10 +111,31 @@ type avInfo struct {
 	IsDir  bool
 }
 
-var avInfos []avInfo
+// avInfoList is what the caches, which upload in the background, passed to
+// addVirtual.
+type avInfoList struct {
+	mu    sync.Mutex
+	infos []avInfo
+}
+
+var avInfos avInfoList
+
+func (l *avInfoList) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.infos = nil
+}
+
+func (l *avInfoList) get() []avInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.infos)
+}
 
 func addVirtual(remote string, size int64, isDir bool) error {
-	avInfos = append(avInfos, avInfo{
+	avInfos.mu.Lock()
+	defer avInfos.mu.Unlock()
+	avInfos.infos = append(avInfos.infos, avInfo{
 		Remote: remote,
 		Size:   size,
 		IsDir:  isDir,
@@ -90,15 +148,16 @@ func newTestCacheOpt(t *testing.T, opt vfscommon.Options) (r *fstest.Run, c *Cac
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	avInfos = nil
+	avInfos.reset()
 	c, err := New(ctx, r.Fremote, &opt, addVirtual)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
+		cancel()
+		c.WaitGuardedReconcile()
 		err := c.CleanUp()
 		require.NoError(t, err)
 		assertPathNotExist(t, c.root)
-		cancel()
 	})
 
 	return r, c
