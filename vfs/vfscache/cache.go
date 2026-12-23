@@ -62,18 +62,22 @@ type Cache struct {
 	localFn    func(remote string, size int64) error // if set, adds a local-only overlay entry
 	localRmFn  func(remote string)                   // if set, drops a local-only overlay entry
 
-	reconcileWG   sync.WaitGroup   // background guarded reconciliations
-	mu            sync.Mutex       // protects the following variables
-	cond          sync.Cond        // cond lock for synchronous cache cleaning
-	item          map[string]*Item // files/directories in the cache
-	errItems      map[string]error // items in error state
-	used          int64            // total size of files in the cache
-	outOfSpace    bool             // out of space
-	cleanerKicked bool             // some thread kicked the cleaner upon out of space
-	kickerMu      sync.Mutex       // mutex for cleanerKicked
-	kick          chan struct{}    // channel for kicking clear to start
-	preservedUsed int64            // bytes held by kept-aside unreadable-metadata data files
-	preservedNote bool             // the quota note about preserved data was logged
+	reconcileWG   sync.WaitGroup     // background guarded reconciliations and syncs
+	syncMu        sync.Mutex         // protects toSync
+	toSync        map[*Item]struct{} // new files to sync in the background
+	syncKick      chan struct{}      // toSync has items
+	syncDelay     time.Duration      // how long to collect items
+	mu            sync.Mutex         // protects the following variables
+	cond          sync.Cond          // cond lock for synchronous cache cleaning
+	item          map[string]*Item   // files/directories in the cache
+	errItems      map[string]error   // items in error state
+	used          int64              // total size of files in the cache
+	outOfSpace    bool               // out of space
+	cleanerKicked bool               // some thread kicked the cleaner upon out of space
+	kickerMu      sync.Mutex         // mutex for cleanerKicked
+	kick          chan struct{}      // channel for kicking clear to start
+	preservedUsed int64              // bytes held by kept-aside unreadable-metadata data files
+	preservedNote bool               // the quota note about preserved data was logged
 
 	moveMu sync.Mutex // held while an item gets a new name, taken before mu
 	moving string     // the old name until the move is finished, protected by mu
@@ -152,6 +156,8 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		hashOption: hashOption,
 		writeback:  writeback.New(ctx, opt),
 		avFn:       avFn,
+		syncKick:   make(chan struct{}, 1),
+		syncDelay:  time.Second,
 	}
 
 	c.moved = sync.NewCond(&c.mu)
@@ -180,6 +186,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c.cond = sync.Cond{L: &c.mu}
 
 	go c.cleaner(ctx)
+	c.reconcileWG.Go(func() { c.syncer(ctx) })
 
 	return c, nil
 }
@@ -552,8 +559,58 @@ func reconcileSleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// WaitGuardedReconcile waits for background guarded reconciliations, which
-// end once the cache context is cancelled.
+// syncSoon has the item synced in the background. So a power cut loses at most
+// the last seconds, and closing a new file does not wait for the disk.
+func (c *Cache) syncSoon(item *Item) {
+	c.syncMu.Lock()
+	if c.toSync == nil {
+		c.toSync = make(map[*Item]struct{})
+	}
+	c.toSync[item] = struct{}{}
+	c.syncMu.Unlock()
+	select {
+	case c.syncKick <- struct{}{}:
+	default:
+	}
+}
+
+// syncer syncs the items of syncSoon until the context is cancelled.
+func (c *Cache) syncer(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.syncKick:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(c.syncDelay):
+		}
+		c.syncMu.Lock()
+		items := c.toSync
+		c.toSync = nil
+		c.syncMu.Unlock()
+		dirs := make(map[string]struct{})
+		for item := range items {
+			if ctx.Err() != nil {
+				return
+			}
+			name, err := item.syncNew(dirs)
+			if err != nil {
+				fs.Errorf(name, "vfs cache: failed to sync a new file, a power cut may lose it before its upload: %v", err)
+			}
+		}
+		for dir := range dirs {
+			if err := syncDir(dir); err != nil && !os.IsNotExist(err) {
+				fs.Errorf(nil, "vfs cache: failed to sync directory: %v", err)
+			}
+		}
+	}
+}
+
+// WaitGuardedReconcile waits for background guarded reconciliations and syncs,
+// which end once the cache context is cancelled.
 func (c *Cache) WaitGuardedReconcile() {
 	c.reconcileWG.Wait()
 }

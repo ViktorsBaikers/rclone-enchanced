@@ -396,6 +396,9 @@ func (item *Item) _saveSynced(sync bool) (err error) {
 			return err
 		}
 	}
+	if !sync && item.info.Dirty && item.opens == 0 && (item._unsynced() || !item._isSaved()) {
+		item.c.syncSoon(item)
+	}
 	if item._isSaved() {
 		return nil
 	}
@@ -2287,14 +2290,39 @@ func (item *Item) Sync() (err error) {
 	defer item.postAccess()
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	return item._sync()
+	dirs := make(map[string]struct{})
+	if err = item._sync(dirs); err != nil {
+		return err
+	}
+	for dir := range dirs {
+		err = errors.Join(err, syncDir(dir))
+	}
+	if err != nil {
+		return fmt.Errorf("vfs cache item sync: failed to sync directory: %w", err)
+	}
+	return nil
 }
 
-// _sync is Sync. A clean file is on the remote and one without a name is lost
-// with its last handle, so there is nothing to do for them.
+// syncNew syncs the item if it still has changes, and adds the directories to
+// sync after it to dirs.
+func (item *Item) syncNew(dirs map[string]struct{}) (name string, err error) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.info.Dirty {
+		err = item._sync(dirs)
+	}
+	if !item.info.Dirty {
+		err = nil // it was uploaded meanwhile
+	}
+	return item.name, err
+}
+
+// _sync is Sync, but adds the directories to sync to dirs. A clean file is on
+// the remote and one without a name is lost with its last handle, so there is
+// nothing to do for them.
 //
 // call with the lock held
-func (item *Item) _sync() (err error) {
+func (item *Item) _sync(dirs map[string]struct{}) (err error) {
 	for item.admissionChanging {
 		item.cond.Wait() // a rename or the start of a change
 	}
@@ -2310,12 +2338,12 @@ func (item *Item) _sync() (err error) {
 	if err = item._fsync(true); err != nil {
 		return err
 	}
-	err = item._saveSynced(true)
-	if err == nil && !item.unlinked {
-		err = errors.Join(syncDir(filepath.Dir(item.c.toOSPath(item.name))), syncDir(filepath.Dir(item.c.toOSPathMeta(item.name))))
-	}
-	if err != nil {
+	if err = item._saveSynced(true); err != nil {
 		return fmt.Errorf("vfs cache item sync: failed to sync metadata: %w", err)
+	}
+	if !item.unlinked {
+		dirs[filepath.Dir(item.c.toOSPath(item.name))] = struct{}{}
+		dirs[filepath.Dir(item.c.toOSPathMeta(item.name))] = struct{}{}
 	}
 	return nil
 }
@@ -2571,7 +2599,11 @@ func (item *Item) _finishMove(name, record string, sync bool, saves int) {
 		item._removeMeta("rename")
 		item.admissionUnsaved = true
 		check("remove record", os.Remove(record))
-	} else if sync {
+	} else if !sync {
+		if item.info.Dirty {
+			item.c.syncSoon(item)
+		}
+	} else {
 		dir := filepath.Dir(item.c.toOSPathMeta(item.name))
 		unlockMutexForCall(&item.mu, func() { check("sync metadata directory", syncDir(dir)) })
 	}

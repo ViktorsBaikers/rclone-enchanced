@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,9 +133,10 @@ func (p *powerCuts) restart(image string, use func(c *Cache)) {
 	opt := *p.c.opt
 	opt.WriteBack = 1
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	c, err := New(ctx, p.c.fremote, &opt, addVirtual)
 	require.NoError(t, err)
+	defer c.WaitGuardedReconcile()
+	defer cancel()
 	if use != nil {
 		use(c)
 	}
@@ -346,6 +349,65 @@ func TestNewFileIsNotSynced(t *testing.T) {
 	require.NoError(t, item.Close(nil))
 	require.NoError(t, c.DirRename("d", "e"))
 	assert.Zero(t, p.syncs)
+}
+
+// A new file is safe from a power cut shortly after its close, also under a new
+// name, and closing the cache waits for a running sync.
+func TestNewFileIsSyncedSoon(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	c.syncDelay = time.Millisecond
+	p := watchPowerCuts(t, c)
+	dirs := func() []string {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return slices.Clone(p.dirs)
+	}
+	item, _ := c.get("d/new")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("contents"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	assert.Eventually(t, func() bool { return slices.Contains(dirs(), c.toOSPathMeta("d")) }, 10*time.Second, time.Millisecond)
+	assert.Contains(t, dirs(), c.toOSPath("d"))
+	require.NoError(t, c.Rename("d/new", "e/new", nil))
+	assert.Eventually(t, func() bool { return slices.Contains(dirs(), c.toOSPathMeta("e")) }, 10*time.Second, time.Millisecond)
+	p.cut()
+	p.restart(p.images[len(p.images)-1], nil)
+	assert.Equal(t, "contents", readRemote(t, r, "e/new"))
+}
+
+// Closing the cache waits for a running sync and starts no other.
+func TestCloseWaitsForBackgroundSync(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	previous := fsync
+	t.Cleanup(func() { fsync = previous })
+	started := make(chan struct{})
+	var calls, ended atomic.Int32
+	fsync = func(f *os.File) error {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		time.Sleep(50 * time.Millisecond)
+		ended.Add(1)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, err := New(ctx, c.fremote, c.opt, addVirtual)
+	require.NoError(t, err)
+	c.syncDelay = 20 * time.Millisecond
+	for i := range 10 {
+		item, _ := c.get("f" + strconv.Itoa(i))
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("contents"), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	<-started
+	cancel()
+	c.WaitGuardedReconcile()
+	assert.Equal(t, calls.Load(), ended.Load())
+	assert.Less(t, calls.Load(), int32(4), "one file has two syncs")
 }
 
 // A rename that fails on the disk leaves both files as they were.

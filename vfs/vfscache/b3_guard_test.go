@@ -173,6 +173,10 @@ func b3GuardCache(t *testing.T, root, endpoint string) (context.Context, *Cache)
 	opt.WriteBack, opt.CachePollInterval, opt.HandleCaching = fs.Duration(24*time.Hour), 0, 0
 	c, err := New(ctx, f, &opt, func(string, int64, bool) error { return nil })
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancel()
+		c.WaitGuardedReconcile()
+	})
 	return ctx, c
 }
 

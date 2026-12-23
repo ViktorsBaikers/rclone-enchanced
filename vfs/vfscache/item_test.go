@@ -1160,6 +1160,10 @@ func b2OwnedCache(t *testing.T, root, endpoint string) (context.Context, *Cache)
 		return nil
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		cancel()
+		c.WaitGuardedReconcile()
+	})
 	return ctx, c
 }
 
