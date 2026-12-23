@@ -1296,7 +1296,10 @@ func newB2DiscoveryOracle(t *testing.T, ctx context.Context) *b2DiscoveryOracle 
 		}
 		refuse := func() {
 			if x.cancel != nil {
+				_, _ = io.Copy(io.Discard, r.Body)
 				x.cancel()
+				<-r.Context().Done() // an answer could overtake the cancellation
+				return
 			}
 			w.WriteHeader(http.StatusConflict)
 			if x.truncate {

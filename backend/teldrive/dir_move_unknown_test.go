@@ -555,6 +555,25 @@ func TestDirMoveOntoItself(t *testing.T) {
 	assert.NotErrorIs(t, err, fs.ErrorDirExists)
 	assert.NotErrorIs(t, err, fs.ErrorCantDirMove)
 	s.requireFiles("dirA/one")
+
+	for stale, names := range map[string][2]string{"source": {"dirA", "dirB"}, "destination": {"dirB", "dirA"}} {
+		t.Run("stale "+stale+" root", func(t *testing.T) {
+			ctx := moveContext(t)
+			before, now := names[0], names[1]
+			s := newMoveServer(t, before+"/one")
+			old := s.remote(ctx, before)
+			s.relocate(s.child("", before).Id, "", now)
+			s.twins = map[string]string{before: now}
+			current := s.remote(ctx, now)
+			src, dst := old, current
+			if stale == "destination" {
+				src, dst = current, old
+			}
+			require.ErrorIs(t, dst.DirMove(ctx, src, "", ""), errSameDirectory)
+			s.requireFiles(now + "/one")
+			require.Zero(t, s.changes)
+		})
+	}
 }
 
 // The backup step renames the only copy, so the move that follows must not
