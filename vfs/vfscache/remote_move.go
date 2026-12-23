@@ -88,6 +88,26 @@ func (c *Cache) recordSaved(from, to, record string) (string, error) {
 	return (&Item{c: c})._record(info, true, record)
 }
 
+// moveSaved renames a saved item. After an interruption it can be called again.
+func (c *Cache) moveSaved(from, to string) error {
+	var info Info
+	if _, err := info.read(c.toOSPathMeta(from)); err == nil && len(info.UploadAdmission) != 0 {
+		record, err := c.recordSaved(from, to, "") // without it, as it is for the old name
+		if err != nil {
+			return err
+		} else if record != "" {
+			return c.finishMove(record)
+		}
+	}
+	if _, err := c.createItemDir(to); err != nil {
+		return err
+	}
+	if err := rename(c.toOSPath(from), c.toOSPath(to)); err != nil {
+		return err
+	}
+	return os.Rename(c.toOSPathMeta(from), c.toOSPathMeta(to))
+}
+
 // finishDirMove goes on with the rename of a directory from RecordDirMove, if
 // it has moved on the remote. Otherwise its files stay where they are.
 func (c *Cache) finishDirMove(record string, info Info) error {
@@ -106,11 +126,7 @@ func (c *Cache) finishDirMove(record string, info Info) error {
 				err = nil
 			}
 			for _, name := range names {
-				fileRecord, fileErr := c.recordSaved(path.Join(info.MoveFrom, name), path.Join(info.MoveTo, name), "")
-				if fileErr == nil && fileRecord != "" {
-					fileErr = c.finishMove(fileRecord)
-				}
-				err = errors.Join(err, fileErr)
+				err = errors.Join(err, c.moveSaved(path.Join(info.MoveFrom, name), path.Join(info.MoveTo, name)))
 			}
 		}
 	}
