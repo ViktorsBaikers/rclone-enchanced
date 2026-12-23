@@ -136,13 +136,12 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 // there is no remote object to complete it from, whatever the reason. The
 // missing ranges are fetched first from the item's object or, without one,
 // from an object with the item's fingerprint at its current name. Otherwise the store fails retryably and the item
-// stays dirty, listed and cached. done reports that a nested store already
-// finished the upload.
+// stays dirty, listed and cached.
 //
 // Call with the lock held. It may unlock.
-func (item *Item) _completeFromRemote(ctx context.Context) (done bool, err error) {
+func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {
-		return false, nil
+		return nil
 	}
 	name, fingerprint, obj := item.name, item.info.Fingerprint, item.o
 	unlockMutexForCall(&item.mu, func() {
@@ -153,28 +152,31 @@ func (item *Item) _completeFromRemote(ctx context.Context) (done bool, err error
 				return
 			}
 		}
-		if err = item.Open(obj); err == nil {
-			err = item.Close(nil)
+		if err = item.Open(obj); err != nil {
+			return
 		}
+		item.mu.Lock()
+		err = item._ensure(0, item.info.Size)
+		item.completing = true // this is the upload which a close would queue
+		item.mu.Unlock()
+		err = errors.Join(err, item.Close(nil))
 	})
-	if obj != nil && err == nil {
-		if !item.info.Dirty {
-			return true, nil
-		}
-		if item._presentFrom(obj) {
-			return false, nil
-		}
+	item.completing = false
+	if obj != nil && err == nil && item._presentFrom(obj) {
+		return nil
+	}
+	if err == nil {
+		err = ErrIncompleteSource
+	} else {
+		err = fmt.Errorf("vfs cache: failed to complete partially cached file: %w", err)
 	}
 	if !item.incompleteLogged {
 		item.incompleteLogged = true
-		fs.Errorf(item.name, "vfs cache: cannot complete partially cached file, its remote source is missing; keeping it locally")
+		fs.Errorf(item.name, "vfs cache: cannot complete partially cached file, keeping it locally: %v", err)
 	} else {
 		fs.Debugf(item.c.fremote, "vfs cache: partially cached file still has no remote source")
 	}
-	if err != nil {
-		return false, fmt.Errorf("vfs cache: failed to complete partially cached file: %w", err)
-	}
-	return false, ErrIncompleteSource
+	return err
 }
 
 // _presentFrom reports whether every byte that o could supply is cached. As

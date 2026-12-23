@@ -91,6 +91,7 @@ type Item struct {
 	renames           int         // number of renames, which replace the downloaders
 	unlinked          bool        // the name was removed or taken by another item
 	stale             bool        // unlinked because the remote object was replaced
+	completing        bool        // opened by the upload to fetch missing ranges
 	paused            bool        // admissionChanging was set by Cache.PauseUpload
 	handles           int         // file handles that hold the item, opened or not
 	owner             any         // the file of the first of these handles
@@ -854,12 +855,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	if item.storeCancel != nil {
 		return errors.New("vfs cache: writeback already active")
 	}
-	if done, err := item._completeFromRemote(ctx); done || err != nil {
-		if done && storeFn != nil && item.o != nil {
-			// The nested store uploaded without the caller's storeFn.
-			o := item.o
-			unlockMutexForCall(&item.mu, func() { storeFn(o) })
-		}
+	if err := item._completeFromRemote(ctx); err != nil {
 		return err
 	}
 	if item.guardActive {
@@ -1131,10 +1127,10 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	// FIXME It would be nice to do this asynchronously however it
 	// would require keeping the downloaders alive after the item
 	// has been closed
-	if item.info.Dirty && item.o != nil && !item.unlinked && !item.mutationUncertain && item.guardHeld == "" {
-		err = item._ensure(0, item.info.Size)
-		if err != nil {
-			return fmt.Errorf("vfs cache: failed to download missing parts of cache file: %w", err)
+	if item.info.Dirty && item.o != nil && !item.unlinked && !item.mutationUncertain && item.guardHeld == "" && !item.completing {
+		if ensureErr := item._ensure(0, item.info.Size); ensureErr != nil {
+			// The changes are kept and queued. The upload gets the rest.
+			fs.Errorf(item.name, "vfs cache: failed to download missing parts of cache file, retrying before upload: %v", ensureErr)
 		}
 	}
 
@@ -1201,7 +1197,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	}
 
 	// upload the file to backing store if changed
-	if item.info.Dirty {
+	if item.info.Dirty && !item.completing {
 		fs.Infof(item.name, "vfs cache: queuing for upload in %v", item.c.opt.WriteBack)
 		if syncWriteBack {
 			// do synchronous writeback
