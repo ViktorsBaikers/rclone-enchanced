@@ -86,6 +86,7 @@ type Item struct {
 	guardJournal      *fs.GuardedWriteJournal
 	guardHeld         string // sticky non-runnable reason
 	mutationUncertain bool   // a local mutation marker outlived its data sync
+	renames           int    // number of renames, which replace the downloaders
 }
 
 // Info is persisted to backing store
@@ -998,8 +999,6 @@ func (item *Item) closeAfterGrace() {
 //
 // Call with item.mu held. May temporarily unlock item.mu.
 func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) {
-	var dls *downloaders.Downloaders
-
 	// Update the size on close
 	_, _ = item._getSize()
 
@@ -1026,8 +1025,10 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 		}
 	}
 
-	// Close the downloaders
-	if dls = item.downloaders; dls != nil {
+	// Close the downloaders. A reader which is still waiting may have made
+	// new ones after a rename.
+	for item.downloaders != nil {
+		dls := item.downloaders
 		item.downloaders = nil
 		// FIXME need to unlock to kill downloader - should we
 		// re-arrange locking so this isn't necessary?  maybe
@@ -1543,8 +1544,31 @@ func (item *Item) FindMissing(r ranges.Range) (outr ranges.Range) {
 
 // ensure the range from offset, size is present in the backing file
 //
+// A rename closes the downloaders under a waiting reader, which then asks the
+// new ones.
+//
 // call with the item lock held
 func (item *Item) _ensure(offset, size int64) (err error) {
+	for {
+		renames := item.renames
+		err = item._ensureOnce(offset, size)
+		if !errors.Is(err, downloaders.ErrClosed) || item.renames == renames {
+			return err
+		}
+		for item.admissionChanging {
+			item.cond.Wait()
+		}
+		if item.fd == nil {
+			return err
+		}
+	}
+}
+
+// _ensureOnce is _ensure for one set of downloaders. It returns
+// downloaders.ErrClosed if they were closed before the range arrived.
+//
+// call with the item lock held
+func (item *Item) _ensureOnce(offset, size int64) (err error) {
 	// defer log.Trace(item.name, "offset=%d, size=%d", offset, size)("err=%v", &err)
 	if offset+size > item.info.Size {
 		size = item.info.Size - offset
@@ -1576,17 +1600,11 @@ func (item *Item) _ensure(offset, size int64) (err error) {
 		return errors.New("no space left on device")
 	} */
 	fs.Debugf(nil, "vfs cache: looking for range=%+v in %+v - present %v", r, item.info.Rs, present)
-	item.mu.Unlock()
-	defer item.mu.Lock()
-	if present {
-		// This is a file we are writing so no downloaders needed
-		if item.downloaders == nil {
+	if item.downloaders == nil {
+		if present {
+			// This is a file we are writing so no downloaders needed
 			return nil
 		}
-		// Otherwise start the downloader for the future if required
-		return item.downloaders.EnsureDownloader(r)
-	}
-	if item.downloaders == nil {
 		// Downloaders can be nil here if the file has been
 		// renamed, so need to make some more downloaders
 		// OK to call downloaders constructor with item.mu held
@@ -1595,15 +1613,34 @@ func (item *Item) _ensure(offset, size int64) (err error) {
 		// See: https://github.com/rclone/rclone/issues/6190
 		// See: https://github.com/rclone/rclone/issues/6235
 		if item.o == nil {
-			o, err := item.c.fremote.NewObject(item.c.ctx, item.name)
+			var o fs.Object
+			name, renames := item.name, item.renames
+			unlockMutexForCall(&item.mu, func() {
+				o, err = item.c.fremote.NewObject(item.c.ctx, name)
+			})
+			if item.renames != renames {
+				return downloaders.ErrClosed
+			}
 			if err != nil {
 				return err
 			}
-			item.o = o
+			if item.o == nil {
+				item.o = o
+			}
 		}
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item.o)
+		// Another reader may have made them during the lookup
+		if item.downloaders == nil {
+			item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item.o)
+		}
 	}
-	return item.downloaders.Download(r)
+	dls := item.downloaders
+	item.mu.Unlock()
+	defer item.mu.Lock()
+	if present {
+		// Start the downloader for the future if required
+		return dls.EnsureDownloader(r)
+	}
+	return dls.Download(r)
 }
 
 // _written marks the (offset, size) as present in the backing file
@@ -1893,6 +1930,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		return nil
 	}
 	item.admissionChanging = true
+	item.renames++
 	downloaders := item.downloaders
 	item.downloaders = nil
 	id := item.writeBackID

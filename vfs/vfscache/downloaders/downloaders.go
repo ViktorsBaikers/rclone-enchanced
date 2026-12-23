@@ -27,12 +27,16 @@ const (
 	// retryBaseDelay and retryMaxDelay bound retries after a source failure.
 	retryBaseDelay = 100 * time.Millisecond
 	retryMaxDelay  = 2 * time.Second
+	// how long Close waits for a source that hangs before cancelling it
+	closeTimeout = 5 * time.Second
 	// If a downloader is within this range or --buffer-size
 	// whichever is the larger, we will reuse the downloader
 	minWindow = 1024 * 1024
 )
 
-var errDownloadersClosed = errors.New("vfs cache: downloaders closed")
+// ErrClosed is returned to a waiter whose range had not arrived when the
+// downloaders were closed.
+var ErrClosed = errors.New("vfs cache: downloaders closed")
 
 // Item is the interface that an item to download must obey
 type Item interface {
@@ -237,7 +241,7 @@ func (dls *Downloaders) _removeClosed() {
 }
 
 // Close all running downloaders and return any unfulfilled waiters
-// with inErr
+// with inErr, or with ErrClosed if it is nil: their range is a hole.
 func (dls *Downloaders) Close(inErr error) (err error) {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
@@ -248,6 +252,7 @@ func (dls *Downloaders) Close(inErr error) (err error) {
 	}
 	dls.retryReady = false
 	dls._removeClosed()
+	defer time.AfterFunc(closeTimeout, dls.cancel).Stop()
 	for _, dl := range dls.dls {
 		dls.mu.Unlock()
 		closeErr := dl.stopAndClose(inErr)
@@ -264,6 +269,9 @@ func (dls *Downloaders) Close(inErr error) (err error) {
 	dls.mu.Lock()
 	dls.dls = nil
 	dls._dispatchWaiters()
+	if inErr == nil {
+		inErr = ErrClosed
+	}
 	dls._closeWaiters(inErr)
 	return err
 }
@@ -276,7 +284,7 @@ func (dls *Downloaders) Download(r ranges.Range) (err error) {
 	dls.mu.Lock()
 	if dls.closing {
 		dls.mu.Unlock()
-		return errDownloadersClosed
+		return ErrClosed
 	}
 	if err := dls.ctx.Err(); err != nil {
 		dls._resetErrorsLocked()
@@ -415,7 +423,7 @@ func (dls *Downloaders) EnsureDownloader(r ranges.Range) (err error) {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
 	if dls.closing {
-		return errDownloadersClosed
+		return ErrClosed
 	}
 	if err := dls.ctx.Err(); err != nil {
 		dls._resetErrorsLocked()

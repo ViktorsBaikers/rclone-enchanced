@@ -235,9 +235,9 @@ func TestDownloaders(t *testing.T) {
 		require.NoError(t, dls.Close(nil))
 
 		err := dls.Download(ranges.Range{Pos: 0, Size: 1024})
-		require.ErrorIs(t, err, errDownloadersClosed)
+		require.ErrorIs(t, err, ErrClosed)
 		err = dls.EnsureDownloader(ranges.Range{Pos: 0, Size: 1024})
-		require.ErrorIs(t, err, errDownloadersClosed)
+		require.ErrorIs(t, err, ErrClosed)
 	})
 
 	t.Run("TerminalErrorFailsWaitersWithActiveDownloader", func(t *testing.T) {
