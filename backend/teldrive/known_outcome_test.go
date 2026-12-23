@@ -415,10 +415,12 @@ func TestServerCopyFailedOnce(t *testing.T) {
 	})
 	t.Run("answer of a finished copy lost", func(t *testing.T) {
 		ctx, s := wrapContext(t), newWrapServer(t)
+		fs.GetConfig(ctx).LowLevelRetries = 4
 		s.server = copyKeylessServer
 		s.copyPost = func(post int) int { return map[int]int{1: http.StatusServiceUnavailable}[post] }
 		s.put("src/a", 2000, a)
 		require.NoError(t, pass(ctx, s))
+		require.Equal(t, 2, s.posts, "no wait for a copy that is there")
 		require.Empty(t, s.order)
 		requireWrapped(ctx, t, s.plain(ctx, "", false), map[string][]byte{"src/a": a, "dst/a": a})
 	})

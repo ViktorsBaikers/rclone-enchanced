@@ -2212,6 +2212,11 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	attempts := 0
 	// After a lost answer a plain conflict can also mean that the first request still runs.
 	mayRun := func() bool { return attempts > 1 || !fresh && !selected.finished }
+	var found []api.FileInfo // at the destination, after a conflict
+	var lookupErr error
+	lookup := func() {
+		found, lookupErr = f.findObject(ctx, parentIDOrRoot(selected.copyRequest.ParentId), f.opt.Enc.ToStandardName(selected.copyRequest.Name))
+	}
 	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		attempts++
 		resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
@@ -2219,6 +2224,9 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		case code == "copy_failed":
 			return false, err // the server repeats this answer for the key
 		case code == "conflict" && mayRun() && !admission.wrapped:
+			if lookup(); lookupErr != nil || len(found) != 0 {
+				return false, err
+			}
 			return true, pacer.RetryAfterError(err, copyRetryDelay)
 		}
 		return shouldRetry(ctx, resp, err)
@@ -2230,7 +2238,9 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 	code := apiErrorCode(err)
 	if code == "conflict" || code == "copy_conflict" {
-		found, lookupErr := f.findObject(ctx, parentIDOrRoot(selected.copyRequest.ParentId), f.opt.Enc.ToStandardName(selected.copyRequest.Name))
+		if code == "copy_conflict" || !mayRun() {
+			lookup()
+		}
 		if lookupErr != nil {
 			return nil, errors.Join(err, lookupErr)
 		}
