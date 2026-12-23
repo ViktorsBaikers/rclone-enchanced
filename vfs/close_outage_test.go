@@ -21,6 +21,17 @@ import (
 type outageFs struct {
 	fs.Fs
 	down atomic.Bool
+	puts atomic.Int32
+}
+
+func (f *outageFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	f.puts.Add(1)
+	return f.Fs.Put(ctx, in, src, options...)
+}
+
+func (o *outageObject) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
+	o.f.puts.Add(1)
+	return o.Object.Update(ctx, in, src, options...)
 }
 
 type outageObject struct {
@@ -79,7 +90,8 @@ func TestCloseDuringOutage(t *testing.T) {
 	uploadNow(t, v)
 	want := "tag" + contents[3:]
 	assert.True(t, want == getRemote(t, r, "f"), "the upload is not complete")
-	assert.False(t, v.cache.DirtyItem("f") != nil)
+	assert.Nil(t, v.cache.DirtyItem("f"))
+	assert.Equal(t, int32(1), f.puts.Load())
 	got, err := v.ReadFile("f")
 	require.NoError(t, err)
 	assert.True(t, want == string(got))

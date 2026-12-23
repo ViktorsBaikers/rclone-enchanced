@@ -2,9 +2,12 @@ package vfs
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,26 +227,79 @@ func TestOldHandleDoesNotListName(t *testing.T) {
 	assert.Empty(t, infos)
 }
 
-// An upload of old changes does not land on a file which was moved onto the
-// name on the remote, and is kept if that move fails.
-func TestRenameOverQueuedChanges(t *testing.T) {
-	r, v := newWriteBackVFS(t)
-	putRemote(t, r, "f", "old")
-	putRemote(t, r, "r", "moved file")
-	writeString(t, v, "f", "changes of the old file")
-	require.NoError(t, v.Rename("r", "f"))
-	assert.Zero(t, v.cache.Stats()["uploadsQueued"])
-	got, err := v.ReadFile("f")
-	require.NoError(t, err)
-	assert.Equal(t, "moved file", string(got))
-	assert.Equal(t, "moved file", getRemote(t, r, "f"))
+// uploadingFs holds back the first upload until it is cancelled and tells
+// moves whether an upload is running.
+type uploadingFs struct {
+	fs.Fs
+	features fs.Features
+	started  chan struct{}
+	puts     atomic.Int32
+	running  atomic.Int32
+	moves    atomic.Int32 // moves of r while an upload was running
+	moveErr  error
+}
 
-	writeString(t, v, "f", "more changes")
-	require.Error(t, v.Rename("missing", "f"))
-	resume := v.cache.PauseUpload("f")
-	resume()
-	uploadNow(t, v)
-	assert.Equal(t, "more changes", getRemote(t, r, "f"))
+func newUploadingFs(inner fs.Fs, moveErr error) *uploadingFs {
+	f := &uploadingFs{Fs: inner, features: *inner.Features(), started: make(chan struct{}), moveErr: moveErr}
+	move := f.features.Move
+	f.features.Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+		if src.Remote() == "r" { // an upload moves its partial file too
+			f.moves.Add(f.running.Load())
+			if f.moveErr != nil {
+				return nil, f.moveErr
+			}
+		}
+		return move(ctx, src, remote)
+	}
+	return f
+}
+
+func (f *uploadingFs) Features() *fs.Features { return &f.features }
+
+func (f *uploadingFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	f.running.Add(1)
+	defer f.running.Add(-1)
+	if f.puts.Add(1) == 1 {
+		close(f.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return f.Fs.Put(ctx, in, src, options...)
+}
+
+// An upload of old changes is over before another file is moved onto the name
+// on the remote, and goes on if that move fails.
+func TestRenameOverRunningUpload(t *testing.T) {
+	for _, moveErr := range []error{nil, errors.New("move failed")} {
+		t.Run(fmt.Sprint(moveErr), func(t *testing.T) {
+			r := fstest.NewRun(t)
+			putRemote(t, r, "r", "moved file")
+			f := newUploadingFs(r.Fremote, moveErr)
+			opt := vfscommon.Opt
+			opt.CacheMode = vfscommon.CacheModeFull
+			opt.WriteBack = fs.Duration(10 * time.Millisecond)
+			v := New(context.Background(), f, &opt)
+			t.Cleanup(func() { cleanupVFS(t, v) })
+			writeString(t, v, "f", "changes of the old file")
+			<-f.started
+			want := "moved file"
+			if err := v.Rename("r", "f"); moveErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, moveErr)
+				want = "changes of the old file"
+			}
+			assert.Zero(t, f.moves.Load(), "moved during the upload")
+			require.Eventually(t, func() bool {
+				s := v.cache.Stats()
+				return s["uploadsQueued"].(int)+s["uploadsInProgress"].(int) == 0
+			}, 10*time.Second, time.Millisecond)
+			assert.Equal(t, want, getRemote(t, r, "f"))
+			got, err := v.ReadFile("f")
+			require.NoError(t, err)
+			assert.Equal(t, want, string(got))
+		})
+	}
 }
 
 // A file which is replaced on the remote while a handle has the old version

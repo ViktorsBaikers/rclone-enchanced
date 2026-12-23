@@ -1501,6 +1501,7 @@ func (item *Item) _remove(reason string) (wasWriting bool) {
 	wasWriting = item.c.writeback.Remove(item.writeBackID)
 	item.mu.Lock()
 	item.info.clean()
+	item.unproven = false
 	if !item.unlinked {
 		item._removeFile(reason)
 		item._removeMeta(reason)
