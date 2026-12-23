@@ -19,6 +19,7 @@ import (
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/lib/sanitize"
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"golang.org/x/text/unicode/norm"
 )
@@ -402,8 +403,9 @@ func (d *Dir) renameTree(dirPath string) {
 // reading everything again
 //
 // The caller must move the entry between the old and the new parent's
-// directory entries itself, holding each parent's lock as it does so.
-func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
+// directory entries itself, holding each parent's lock as it does so. pause may
+// hold the uploads of the files and ends for them.
+func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) {
 	files := make(map[*File]struct{})
 	addFiles := func(d *Dir) {
 		for _, node := range d.items {
@@ -433,12 +435,12 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
 	d.renameTree(newPath)
 	d.walk(addFiles)
 	for f := range files {
-		f.renameDir(oldPath, newPath)
+		f.renameDir(oldPath, newPath, pause)
 	}
 
 	// Rename the rest in the cache
 	if d.vfs.cache != nil && d.vfs.cache.DirExists(oldPath) {
-		if err := d.vfs.cache.DirRename(oldPath, newPath); err != nil {
+		if err := d.vfs.cache.DirRename(oldPath, newPath, pause); err != nil {
 			fs.Infof(d, "Dir.Rename failed in Cache: %v", err)
 		}
 	}
@@ -1430,6 +1432,11 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		}
 		srcRemote := x.Remote()
 		dstRemote := newPath
+		var pause *vfscache.Pause
+		if d.vfs.cache != nil {
+			pause = d.vfs.cache.PauseDirUploads(oldPath)
+			defer pause.Resume()
+		}
 		err = operations.DirMove(d.vfs.ctx, d.f, srcRemote, dstRemote)
 		if err != nil {
 			fs.Errorf(oldPath, "Dir.Rename error: %v", err)
@@ -1440,7 +1447,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		if oldNode != nil {
 			if oldDir, ok := oldNode.(*Dir); ok {
 				fs.Debugf(x, "Updating dir with %v %p", newDir, oldDir)
-				oldDir.rename(destDir, newDir)
+				oldDir.rename(destDir, newDir, pause)
 			}
 		}
 	default:

@@ -893,7 +893,7 @@ func TestDirRenameParentEntries(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		dir.rename(root, fs.NewDir("dir2", t1))
+		dir.rename(root, fs.NewDir("dir2", t1), nil)
 	}()
 	<-done
 

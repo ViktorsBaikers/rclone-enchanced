@@ -348,7 +348,7 @@ func TestNewFileIsNotSynced(t *testing.T) {
 	_, err = item.WriteAt([]byte("contents"), 0)
 	require.NoError(t, err)
 	require.NoError(t, item.Close(nil))
-	require.NoError(t, c.DirRename("d", "e"))
+	require.NoError(t, c.DirRename("d", "e", nil))
 	assert.Zero(t, p.syncs)
 }
 

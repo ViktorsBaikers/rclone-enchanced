@@ -399,6 +399,7 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
 		// anything else serves; nothing is queued or sent before this.
 		cache.SetLocalAdd(vfs.AddLocalVirtual)
 		cache.SetLocalRemove(vfs.RemoveLocalVirtual)
+		cache.SetUploaded(vfs.setUploaded)
 		cache.ReconcileGuarded(vfs.ctx)
 		// Offline quarantine takes the exclusive form of this same lock, so a
 		// running client refuses separation instead of losing held bytes.
@@ -991,6 +992,18 @@ func (vfs *VFS) AddVirtual(remote string, size int64, isDir bool) (err error) {
 	}
 	dir.AddVirtual(leaf, size, isDir)
 	return nil
+}
+
+// setUploaded gives the object of an uploaded file to its directory entry, if
+// there is one that does not have it. A later listing brings it otherwise.
+func (vfs *VFS) setUploaded(name string, o fs.Object) {
+	leaf := name
+	if vfs.Opt.Links {
+		leaf = strings.TrimSuffix(name, fs.LinkSuffix)
+	}
+	if f, ok := vfs.root.cachedNode(leaf).(*File); ok && f.CachePath() == name && f.getObject() != o {
+		f.setObject(o)
+	}
 }
 
 // AddLocalVirtual publishes a local-only entry for a held guarded generation.

@@ -1683,7 +1683,7 @@ func b2CacheRenameTransitions(t *testing.T) {
 	unchanged, err := item.admissionStore().LoadUploadAdmission(ctx)
 	require.NoError(t, err)
 	require.Equal(t, before, unchanged)
-	require.NoError(t, c.DirRename("folder", "renamed"))
+	require.NoError(t, c.DirRename("folder", "renamed", nil))
 	renamed, err := item.admissionStore().LoadUploadAdmission(ctx)
 	require.NoError(t, err)
 	require.NotEqual(t, before.Generation, renamed.Generation)

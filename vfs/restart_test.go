@@ -1,0 +1,378 @@
+package vfs
+
+import (
+	"context"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/walk"
+	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
+	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// hookFs calls hook, if it is set, before it changes anything on the remote.
+type hookFs struct {
+	fs.Fs
+	features fs.Features
+	hook     func(ctx context.Context, op, remote string) error
+}
+
+func newHookFs(inner fs.Fs) *hookFs {
+	f := &hookFs{Fs: inner, features: *inner.Features()}
+	f.features.Copy, f.features.DirMove = nil, nil
+	if move := inner.Features().Move; move != nil {
+		f.features.Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+			if err := f.call(ctx, "move", src.Remote()); err != nil {
+				return nil, err
+			}
+			o, err := move(ctx, src.(*hookObject).Object, remote)
+			if err != nil {
+				return nil, err
+			}
+			return f.wrap(o), f.call(ctx, "moved", remote)
+		}
+	}
+	if move := inner.Features().DirMove; move != nil {
+		f.features.DirMove = func(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
+			if err := f.call(ctx, "dirmove", srcRemote); err != nil {
+				return err
+			}
+			if err := move(ctx, src.(*hookFs).Fs, srcRemote, dstRemote); err != nil {
+				return err
+			}
+			return f.call(ctx, "dirmoved", dstRemote)
+		}
+	}
+	return f
+}
+
+func (f *hookFs) call(ctx context.Context, op, remote string) error {
+	if f.hook == nil {
+		return nil
+	}
+	return f.hook(ctx, op, remote)
+}
+
+func (f *hookFs) Features() *fs.Features { return &f.features }
+
+func (f *hookFs) wrap(o fs.Object) fs.Object { return &hookObject{Object: o, f: f} }
+
+func (f *hookFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	entries, err := f.Fs.List(ctx, dir)
+	for i, entry := range entries {
+		if o, ok := entry.(fs.Object); ok {
+			entries[i] = f.wrap(o)
+		}
+	}
+	return entries, err
+}
+
+func (f *hookFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	if err := f.call(ctx, "lookup", remote); err != nil {
+		return nil, err
+	}
+	o, err := f.Fs.NewObject(ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrap(o), nil
+}
+
+func (f *hookFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if err := f.call(ctx, "put", src.Remote()); err != nil {
+		return nil, err
+	}
+	o, err := f.Fs.Put(ctx, in, src, options...)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrap(o), nil
+}
+
+type hookObject struct {
+	fs.Object
+	f *hookFs
+}
+
+func (o *hookObject) Fs() fs.Info { return o.f }
+
+func (o *hookObject) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
+	if err := o.f.call(ctx, "put", o.Remote()); err != nil {
+		return err
+	}
+	return o.Object.Update(ctx, in, src, options...)
+}
+
+func (o *hookObject) Remove(ctx context.Context) error {
+	if err := o.f.call(ctx, "remove", o.Remote()); err != nil {
+		return err
+	}
+	return o.Object.Remove(ctx)
+}
+
+func (o *hookObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	if err := o.f.call(ctx, "open", o.Remote()); err != nil {
+		return nil, err
+	}
+	return o.Object.Open(ctx, options...)
+}
+
+// newHookVFS returns a VFS which keeps changes for a day and its remote.
+func newHookVFS(t *testing.T) (*fstest.Run, *hookFs, *VFS) {
+	r := fstest.NewRun(t)
+	f := newHookFs(r.Fremote)
+	opt := vfscommon.Opt
+	opt.CacheMode, opt.WriteBack, opt.CachePollInterval = vfscommon.CacheModeFull, fs.Duration(24*time.Hour), 0
+	v := New(context.Background(), f, &opt)
+	t.Cleanup(func() {
+		require.NoError(t, v.CleanUp())
+		v.Shutdown()
+	})
+	return r, f, v
+}
+
+// restartVFS ends v and starts another one on the same remote and cache.
+func restartVFS(t *testing.T, v *VFS, change ...func(opt *vfscommon.Options)) *VFS {
+	t.Helper()
+	opt := v.Opt
+	for _, fn := range change {
+		fn(&opt)
+	}
+	v.Shutdown()
+	again := New(context.Background(), v.f, &opt)
+	t.Cleanup(again.Shutdown)
+	return again
+}
+
+func mustWrite(t *testing.T, v *VFS, name string, flags int, contents string) {
+	t.Helper()
+	fh, err := v.OpenFile(name, flags, 0o666)
+	require.NoError(t, err)
+	_, err = fh.WriteString(contents)
+	require.NoError(t, err)
+	require.NoError(t, fh.Close())
+}
+
+func mustRead(t *testing.T, v *VFS, name string) string {
+	t.Helper()
+	fh, err := v.OpenFile(name, os.O_RDONLY, 0)
+	require.NoError(t, err)
+	body, err := io.ReadAll(fh)
+	require.NoError(t, err)
+	require.NoError(t, fh.Close())
+	return string(body)
+}
+
+// A file which an earlier run queued is after its upload what any other file
+// is, whatever the directory cache knew of it before.
+func TestFileUploadedAfterRestart(t *testing.T) {
+	const old, body = "the old version", "written before the restart"
+	for _, listed := range []string{"before", "never", "during", "forgotten"} {
+		for _, replaces := range []bool{false, true} {
+			for _, act := range []string{"read", "append", "rename", "remove", "size"} {
+				name := listed + " " + act
+				if replaces {
+					name += " replaces"
+				}
+				t.Run(name, func(t *testing.T) {
+					ctx := context.Background()
+					r, f, first := newHookVFS(t)
+					require.NoError(t, r.Fremote.Mkdir(ctx, "d"))
+					if replaces {
+						putRemote(t, r, "d/f", old)
+					}
+					mustWrite(t, first, "d/f", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, body)
+					v := restartVFS(t, first)
+					if listed != "never" {
+						_, err := v.Stat("d/f")
+						require.NoError(t, err)
+					}
+					switch listed {
+					case "during":
+						started, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+						f.hook = func(_ context.Context, op, _ string) error {
+							if op == "put" {
+								close(started)
+								<-finish
+							}
+							return nil
+						}
+						go func() {
+							defer close(done)
+							uploadNow(t, v)
+						}()
+						<-started
+						require.NoError(t, v.root.readDirTree())
+						close(finish)
+						<-done
+						f.hook = nil
+					case "forgotten":
+						require.NoError(t, v.root.readDirTree())
+						v.root.ForgetAll()
+						_, err := v.Stat("d/f")
+						require.NoError(t, err)
+						fallthrough
+					default:
+						uploadNow(t, v)
+					}
+					want := body
+					switch act {
+					case "append":
+						mustWrite(t, v, "d/f", os.O_APPEND|os.O_WRONLY, "+")
+						want += "+"
+					case "rename":
+						mustWrite(t, v, "g", os.O_CREATE|os.O_WRONLY, "another file")
+						require.NoError(t, v.Rename("d/f", "g"))
+						assert.Equal(t, body, mustRead(t, v, "g"))
+						uploadNow(t, v)
+						assert.Equal(t, body, getRemote(t, r, "g"))
+						_, err := r.Fremote.NewObject(ctx, "d/f")
+						assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+						return
+					case "remove":
+						require.NoError(t, v.Remove("d/f"))
+						_, err := r.Fremote.NewObject(ctx, "d/f")
+						assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+						return
+					case "size":
+						node, err := v.Stat("d/f")
+						require.NoError(t, err)
+						assert.Equal(t, int64(len(body)), node.Size())
+						require.NotNil(t, node.DirEntry())
+						assert.Equal(t, int64(len(body)), node.DirEntry().Size())
+					}
+					assert.Equal(t, want, mustRead(t, v, "d/f"))
+					uploadNow(t, v)
+					assert.Equal(t, want, getRemote(t, r, "d/f"))
+				})
+			}
+		}
+	}
+}
+
+// An upload that is running while its file gets another name, is replaced or is
+// removed neither brings the old name back nor takes the file from its entry.
+func TestUploadEndsDuringRename(t *testing.T) {
+	const old, body = "the old version", "new contents"
+	for _, restart := range []bool{false, true} {
+		for _, replaces := range []bool{false, true} {
+			for _, act := range []string{"rename", "rename over", "rename directory", "replace", "remove", "rename, late", "rename over, late", "rename directory, late"} {
+				name := act
+				act, late := strings.CutSuffix(act, ", late")
+				if replaces {
+					name += ", old version on the remote"
+				}
+				if restart {
+					name += ", after a restart"
+				}
+				t.Run(name, func(t *testing.T) {
+					ctx := context.Background()
+					r, f, v := newHookVFS(t)
+					require.NoError(t, r.Fremote.Mkdir(ctx, "d"))
+					if replaces {
+						putRemote(t, r, "d/f", old)
+					}
+					putRemote(t, r, "other", "other contents")
+					putRemote(t, r, "g", "older contents")
+					if act == "rename over" {
+						mustWrite(t, v, "g", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, "changes of the replaced file")
+					}
+					mustWrite(t, v, "d/f", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, body)
+					if restart {
+						v = restartVFS(t, v)
+					}
+					_, err := v.Stat("d/f")
+					require.NoError(t, err)
+
+					started, finish := make(chan struct{}, 1), make(chan struct{})
+					f.hook = func(ctx context.Context, op, remote string) error {
+						switch op {
+						case "put":
+							if strings.HasPrefix(remote, "d/f") { // it can be a partial file
+								select {
+								case started <- struct{}{}:
+								default:
+								}
+								select {
+								case <-finish:
+								case <-ctx.Done():
+									return ctx.Err()
+								}
+							}
+						case "move", "moved", "dirmove", "dirmoved", "remove":
+							if late && !strings.HasSuffix(op, "moved") {
+								return nil
+							}
+							select {
+							case <-finish:
+							default:
+								close(finish)
+								time.Sleep(50 * time.Millisecond) // for an upload that was not stopped
+							}
+						}
+						return nil
+					}
+					item := v.cache.DirtyItem("d/f")
+					require.NotNil(t, item)
+					for _, queued := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
+						if queued.Name == "d/f" {
+							require.NoError(t, v.cache.QueueSetExpiry(queued.ID, time.Now(), 0))
+						}
+					}
+					<-started
+					remote := map[string]string{"other": "other contents", "g": "older contents"}
+					switch act {
+					case "rename", "rename over":
+						require.NoError(t, v.Rename("d/f", "g"))
+						remote["g"] = body
+					case "rename directory":
+						require.NoError(t, v.Rename("d", "e"))
+						remote["e/f"] = body
+					case "replace":
+						require.NoError(t, v.Rename("other", "d/f"))
+						remote["d/f"] = "other contents"
+						delete(remote, "other")
+					case "remove":
+						require.NoError(t, v.Remove("d/f"))
+					}
+					for name, want := range remote {
+						assert.Equal(t, want, mustRead(t, v, name), name)
+					}
+					uploadNow(t, v)
+					got := map[string]string{}
+					require.NoError(t, walk.ListR(ctx, r.Fremote, "", true, -1, walk.ListObjects, func(entries fs.DirEntries) error {
+						for _, entry := range entries {
+							got[entry.Remote()] = getRemote(t, r, entry.Remote())
+						}
+						return nil
+					}))
+					assert.Equal(t, remote, got)
+					for name, want := range remote {
+						assert.Equal(t, want, mustRead(t, v, name), name)
+					}
+				})
+			}
+		}
+	}
+}
+
+// An upload that ends before the VFS is up, here because there is no delay,
+// gives its file to the entry too.
+func TestFileUploadedAtStart(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	require.NoError(t, r.Fremote.Mkdir(context.Background(), "d/a"))
+	for _, name := range []string{"d/a/x", "d/f"} { // the first one lists d
+		mustWrite(t, v, name, os.O_CREATE|os.O_WRONLY, "contents")
+	}
+	v = restartVFS(t, v, func(opt *vfscommon.Options) { opt.WriteBack = 0 })
+	assert.Equal(t, "contents", getRemote(t, r, "d/f"))
+	mustWrite(t, v, "d/f", os.O_APPEND|os.O_WRONLY, "+")
+	assert.Equal(t, "contents+", mustRead(t, v, "d/f"))
+}

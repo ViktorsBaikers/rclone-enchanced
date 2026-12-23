@@ -95,7 +95,7 @@ type Item struct {
 	stale             bool        // unlinked because the remote object was replaced
 	mayReplace        bool        // dirty and renamed or from an earlier run, so it can replace a remote file unknown here
 	completing        bool        // opened by the upload to fetch missing ranges
-	paused            bool        // admissionChanging was set by Cache.PauseUpload
+	pause             *Pause      // this has set admissionChanging
 	handles           int         // file handles that hold the item, opened or not
 	owner             any         // the file of the first of these handles
 	saves             int         // number of saves of the metadata
@@ -1191,12 +1191,15 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// Write the object back to the VFS layer before we mark it as
 	// clean, otherwise it will become eligible for removal which
 	// can cause a deadlock
-	if storeFn != nil && item.o != nil {
+	if item.o != nil {
 		fs.Debugf(item.name, "vfs cache: writeback object to VFS layer")
 		// Write the object back to the VFS layer last with mutex unlocked
-		o := item.o
+		o, name := item.o, item.name
 		item.mu.Unlock()
-		storeFn(o)
+		if storeFn != nil {
+			storeFn(o)
+		}
+		item.c.noteUploaded(name, o)
 		item.mu.Lock()
 	}
 	if err := current(); err != nil {
@@ -1687,12 +1690,12 @@ func (item *Item) stopStore(name string) {
 	}
 }
 
-// _resume lets uploads and writes go on after Cache.PauseUpload.
+// _resume lets uploads and writes go on if they wait for pause.
 //
 // call with lock held
-func (item *Item) _resume() {
-	if item.paused {
-		item.paused, item.admissionChanging = false, false
+func (item *Item) _resume(pause *Pause) {
+	if pause != nil && item.pause == pause {
+		item.pause, item.admissionChanging = nil, false
 		item.cond.Broadcast()
 	}
 }
@@ -2393,10 +2396,11 @@ type renameCommit func(swap func() error) error
 //
 // The new name changes from the old file to this one in one step, on the disk
 // and in memory. Handles of the replaced item go on with its data.
-func (item *Item) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, commit renameCommit) (err error) {
+func (item *Item) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, pause *Pause, commit renameCommit) (err error) {
 	item.preAccess()
 	defer item.postAccess()
 	item.mu.Lock()
+	item._resume(pause)
 	for item.admissionChanging {
 		item.cond.Wait()
 	}

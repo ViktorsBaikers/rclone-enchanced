@@ -61,6 +61,8 @@ type Cache struct {
 	avFn       AddVirtualFn                          // if set, can be called to add dir entries
 	localFn    func(remote string, size int64) error // if set, adds a local-only overlay entry
 	localRmFn  func(remote string)                   // if set, drops a local-only overlay entry
+	uploadedFn UploadedFn                            // gets the object of each uploaded file, protected by mu
+	uploaded   map[string]fs.Object                  // objects from before uploadedFn was set, protected by mu
 
 	reconcileWG   sync.WaitGroup     // background guarded reconciliations
 	syncWG        sync.WaitGroup     // syncer
@@ -96,6 +98,41 @@ type Cache struct {
 // This is used when reloading the Cache and uploading items need to
 // go into the directory tree.
 type AddVirtualFn func(remote string, size int64, isDir bool) error
+
+// UploadedFn gets the object of a file after its upload. name is the one of
+// the item.
+type UploadedFn func(name string, o fs.Object)
+
+// SetUploaded sets the function which gives uploaded objects to the directory
+// tree. It gets those of the uploads which are done already at once.
+func (c *Cache) SetUploaded(fn UploadedFn) {
+	c.mu.Lock()
+	c.uploadedFn = fn
+	uploaded := c.uploaded
+	c.uploaded = nil
+	c.mu.Unlock()
+	for name, o := range uploaded {
+		fn(name, o)
+	}
+}
+
+// noteUploaded gives an uploaded object to the directory tree. The file handle
+// which queued the upload may be of an earlier run or of an entry that the tree
+// has forgotten.
+func (c *Cache) noteUploaded(name string, o fs.Object) {
+	c.mu.Lock()
+	fn := c.uploadedFn
+	if fn == nil {
+		if c.uploaded == nil {
+			c.uploaded = make(map[string]fs.Object)
+		}
+		c.uploaded[name] = o
+	}
+	c.mu.Unlock()
+	if fn != nil {
+		fn(name, o)
+	}
+}
 
 // New creates a new cache hierarchy for fremote
 //
@@ -956,7 +993,7 @@ func rename(osOldPath, osNewPath string) error {
 
 // Rename the item in cache
 func (c *Cache) Rename(name string, newName string, newObj fs.Object) (err error) {
-	return c.RenameCaptured(name, newName, newObj, nil, nil)
+	return c.RenameCaptured(name, newName, newObj, nil, nil, nil)
 }
 
 // CaptureRename captures the guarded write destination at newName for a
@@ -973,30 +1010,32 @@ func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, erro
 }
 
 // RenameCaptured renames the item in cache with the destination from
-// CaptureRename. A directory rename never re-captures. commit, if not nil, has
-// to run its argument, which changes the name.
-func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture, commit func(swap func() error) error) (err error) {
+// CaptureRename. A directory rename never re-captures. pause, if not nil, may
+// hold the uploads of the item and ends for it. commit, if not nil, has to run
+// its argument, which changes the name.
+func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture, pause *Pause, commit func(swap func() error) error) (err error) {
 	if commit == nil {
 		commit = func(swap func() error) error { return swap() }
 	}
-	return c.rename(clean(name), clean(newName), newObj, capture, true, commit)
+	return c.rename(clean(name), clean(newName), newObj, capture, true, pause, commit)
 }
 
 // DirRenameFile renames the item in the cache for a rename of a directory above.
-// commit has to run its argument, which changes the name.
-func (c *Cache) DirRenameFile(name string, newName string, commit func(swap func() error) error) error {
-	return c.rename(clean(name), clean(newName), nil, nil, false, commit)
+// commit has to run its argument, which changes the name. pause is as for
+// RenameCaptured.
+func (c *Cache) DirRenameFile(name string, newName string, pause *Pause, commit func(swap func() error) error) error {
+	return c.rename(clean(name), clean(newName), nil, nil, false, pause, commit)
 }
 
 // rename renames the item in the cache. overwrites says that newName can be a
 // file on the remote.
-func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, commit renameCommit) (err error) {
+func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, pause *Pause, commit renameCommit) (err error) {
 	for {
 		c.mu.Lock()
 		item := c.item[name]
 		c.mu.Unlock()
 		if item != nil {
-			if err = item.rename(name, newName, newObj, capture, overwrites, commit); errors.Is(err, errUnlinked) {
+			if err = item.rename(name, newName, newObj, capture, overwrites, pause, commit); errors.Is(err, errUnlinked) {
 				continue
 			} else if err != nil {
 				return err
@@ -1045,8 +1084,8 @@ func (c *Cache) DirExists(name string) bool {
 	return err == nil
 }
 
-// DirRename the dir in cache
-func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
+// DirRename the dir in cache. pause is as for RenameCaptured.
+func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (err error) {
 	// Make sure names are / suffixed for reading keys out of c.item
 	if !strings.HasSuffix(oldDirName, "/") {
 		oldDirName += "/"
@@ -1055,20 +1094,10 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 		newDirName += "/"
 	}
 
-	// Find all items to rename
-	var renames []string
-	c.mu.Lock()
-	for itemName := range c.item {
-		if strings.HasPrefix(itemName, oldDirName) {
-			renames = append(renames, itemName)
-		}
-	}
-	c.mu.Unlock()
-
 	// Rename the items
-	for _, itemName := range renames {
+	for _, itemName := range c.below(oldDirName) {
 		newPath := newDirName + itemName[len(oldDirName):]
-		renameErr := c.rename(itemName, newPath, nil, nil, false, func(swap func() error) error { return swap() })
+		renameErr := c.rename(itemName, newPath, nil, nil, false, pause, func(swap func() error) error { return swap() })
 		if renameErr != nil {
 			err = renameErr
 		}
@@ -1079,6 +1108,19 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 
 	fs.Infof(oldDirName, "vfs cache: renamed dir in cache to %q", newDirName)
 	return err
+}
+
+// below returns the names of the items in the directory dir, which ends in a
+// slash, and in those below it.
+func (c *Cache) below(dir string) (names []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name := range c.item {
+		if strings.HasPrefix(name, dir) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // Remove should be called if name is deleted
@@ -1125,24 +1167,46 @@ func (c *Cache) _detach(item *Item, reason string) {
 	delete(c.item, item.name)
 }
 
-// PauseUpload stops the upload of the changes under name, if there are any,
-// before the remote file there is replaced. The caller calls resume if it was
-// not. A rename in the cache does so too.
-func (c *Cache) PauseUpload(name string) (resume func()) {
-	item := c.DirtyItem(name)
-	if item == nil {
-		return func() {}
-	}
-	item.mu.Lock()
-	for item.admissionChanging {
-		item.cond.Wait()
-	}
-	item.admissionChanging, item.paused = true, true
-	item.mu.Unlock()
-	item.stopStore(name)
-	return func() {
+// Pause holds back the uploads of items and changes to them. It is taken before
+// the files change on the remote, where an upload would undo that or lose its
+// file.
+type Pause struct {
+	items []*Item
+}
+
+// PauseUploads stops the uploads of the changes under names, if there are any.
+// The caller has to call Resume. A rename in the cache does so too for the
+// items it renames or replaces.
+func (c *Cache) PauseUploads(names ...string) *Pause {
+	pause := &Pause{}
+	slices.Sort(names) // or two of them could wait for each other
+	for _, name := range slices.Compact(names) {
+		item := c.DirtyItem(name)
+		if item == nil {
+			continue
+		}
 		item.mu.Lock()
-		item._resume()
+		for item.admissionChanging {
+			item.cond.Wait()
+		}
+		item.admissionChanging, item.pause = true, pause
+		item.mu.Unlock()
+		item.stopStore(clean(name))
+		pause.items = append(pause.items, item)
+	}
+	return pause
+}
+
+// PauseDirUploads is PauseUploads for all files below the directory dir.
+func (c *Cache) PauseDirUploads(dir string) *Pause {
+	return c.PauseUploads(c.below(clean(dir) + "/")...)
+}
+
+// Resume ends the pause.
+func (pause *Pause) Resume() {
+	for _, item := range pause.items {
+		item.mu.Lock()
+		item._resume(pause)
 		item.mu.Unlock()
 	}
 }

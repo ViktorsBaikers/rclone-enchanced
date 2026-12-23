@@ -197,8 +197,8 @@ func (f *File) Node() Node {
 }
 
 // renameDir - call when a directory above has been renamed from oldPath to
-// newPath
-func (f *File) renameDir(oldPath, newPath string) {
+// newPath. pause may hold the upload of the file and ends for it.
+func (f *File) renameDir(oldPath, newPath string, pause *vfscache.Pause) {
 	f.mu.RLock()
 	d, dPath, cachePath, gone := f.d, f.dPath, f._cachePath(), f.gone
 	f.mu.RUnlock()
@@ -218,7 +218,7 @@ func (f *File) renameDir(oldPath, newPath string) {
 	}
 	var err error
 	if d.vfs.cache != nil {
-		err = d.vfs.cache.DirRenameFile(cachePath, path.Join(newPath+rest, path.Base(cachePath)), commit)
+		err = d.vfs.cache.DirRenameFile(cachePath, path.Join(newPath+rest, path.Base(cachePath)), pause, commit)
 	} else {
 		err = commit(func() error { return nil })
 	}
@@ -292,6 +292,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		d := f.d
 		f.mu.RUnlock()
 		var newObject fs.Object
+		var pause *vfscache.Pause
 		// if o is nil then are writing the file so no need to rename the object
 		if o != nil {
 			if o.Remote() == newPath {
@@ -303,7 +304,8 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			}
 
 			if d.vfs.cache != nil && oldPath != newPath {
-				defer d.vfs.cache.PauseUpload(newPath)()
+				pause = d.vfs.cache.PauseUploads(oldPath, newPath)
+				defer pause.Resume()
 			}
 
 			// do the move of the remote object
@@ -345,7 +347,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		if d.vfs.cache == nil {
 			return commit(func() error { return nil })
 		}
-		if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture, commit); err != nil {
+		if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture, pause, commit); err != nil {
 			fs.Errorf(f.Path(), "File.Rename failed in Cache: %v", err)
 			if newObject == nil {
 				return err // the file is only in the cache, under its old name
@@ -838,7 +840,7 @@ func (f *File) Remove() (err error) {
 
 	if d.vfs.cache != nil {
 		// The end of a running upload needs mu
-		defer d.vfs.cache.PauseUpload(f.CachePath())()
+		defer d.vfs.cache.PauseUploads(f.CachePath()).Resume()
 	}
 
 	// Remove the object from the cache
