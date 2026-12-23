@@ -206,7 +206,7 @@ func TestOpenUsesNamedContentPath(t *testing.T) {
 
 func TestPageSizeClampsToServerMaximum(t *testing.T) {
 	for _, test := range []struct{ configured, want string }{
-		{"2000", "2000"}, {"2001", "2000"}, {"5000", "2000"}, {"500", "500"},
+		{"", "2000"}, {"2000", "2000"}, {"2001", "2000"}, {"5000", "2000"}, {"500", "500"},
 	} {
 		t.Run(test.configured, func(t *testing.T) {
 			var gotLimit string
@@ -223,7 +223,13 @@ func TestPageSizeClampsToServerMaximum(t *testing.T) {
 				}
 			}))
 			t.Cleanup(server.Close)
-			f, err := NewFs(context.Background(), "test", "", configmap.Simple{"api_host": server.URL, "api_key": "test", "page_size": test.configured})
+			config := configmap.Simple{"api_host": server.URL, "api_key": "test"}
+			if test.configured != "" {
+				config.Set("page_size", test.configured)
+			}
+			info, err := fs.Find("teldrive")
+			require.NoError(t, err)
+			f, err := NewFs(context.Background(), "test", "", fs.ConfigMap("", info.Options, "test", config))
 			require.NoError(t, err)
 			_, err = f.List(context.Background(), "")
 			require.NoError(t, err)

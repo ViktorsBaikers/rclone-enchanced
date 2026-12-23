@@ -3,6 +3,7 @@ package vfscache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	iofs "io/fs"
 	"os"
@@ -30,6 +31,7 @@ type powerCuts struct {
 	syncs  int
 	mu     sync.Mutex // a delayed save syncs too
 	first  int        // the first image with synced data
+	dirs   []string   // the directories that were synced
 }
 
 type syncedData struct {
@@ -57,6 +59,9 @@ func watchPowerCuts(t *testing.T, c *Cache) *powerCuts {
 				p.first = len(p.images)
 			}
 			p.synced = append(p.synced, syncedData{fi: fi, body: body})
+		}
+		if fi.IsDir() {
+			p.dirs = append(p.dirs, f.Name())
 		}
 		p.image()
 		return nil
@@ -196,6 +201,7 @@ func TestPowerCutWhileChanging(t *testing.T) {
 			for _, step := range steps {
 				step(t, item)
 				p.cut()
+				assert.Contains(t, p.dirs, c.metaRoot)
 			}
 			require.NoError(t, item.Close(nil))
 			p.cut()
@@ -250,6 +256,10 @@ func TestPowerCutWhileRenaming(t *testing.T) {
 				p := watchPowerCuts(t, c)
 				require.NoError(t, c.Rename("tmp/g", "d/f", nil))
 				p.cut()
+				for _, dir := range []string{"d", "tmp"} {
+					assert.Contains(t, p.dirs, c.toOSPath(dir))
+					assert.Contains(t, p.dirs, c.toOSPathMeta(dir))
+				}
 				if open {
 					_, err = item.WriteAt([]byte("new"), 0)
 					require.NoError(t, err)
@@ -323,4 +333,38 @@ func TestNewFileIsNotSynced(t *testing.T) {
 	require.NoError(t, item.Close(nil))
 	require.NoError(t, c.DirRename("d", "e"))
 	assert.Zero(t, p.syncs)
+}
+
+// A rename that fails on the disk leaves both files as they were.
+func TestFailedRenameKeepsBothFiles(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	for name, body := range map[string]string{"f": "changes of f", "g": "changes of g"} {
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte(body), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	previous := fsync
+	t.Cleanup(func() { fsync = previous })
+	fsync = func(f *os.File) error {
+		if strings.HasPrefix(filepath.Base(f.Name()), ".admission-") {
+			return errors.New("no space left")
+		}
+		return nil
+	}
+	require.ErrorContains(t, c.Rename("g", "f", nil), "no space left")
+	fsync = previous
+	_, queued := c.writeback.Stats()
+	assert.Equal(t, 2, queued)
+	assert.Empty(t, keptData(t, c.root))
+	for _, info := range c.writeback.Queue() {
+		require.NoError(t, c.writeback.SetExpiry(info.ID, time.Now(), 0))
+	}
+	require.Eventually(t, func() bool {
+		uploading, queued := c.writeback.Stats()
+		return uploading+queued == 0
+	}, 10*time.Second, time.Millisecond)
+	assert.Equal(t, "changes of f", readRemote(t, r, "f"))
+	assert.Equal(t, "changes of g", readRemote(t, r, "g"))
 }

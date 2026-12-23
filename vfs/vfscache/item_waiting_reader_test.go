@@ -11,6 +11,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/random"
+	"github.com/rclone/rclone/vfs/vfscache/downloaders"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -148,4 +149,39 @@ func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
 			require.NoError(t, item.Close(nil))
 		})
 	}
+}
+
+// A close does not wait for ever for a source that hangs, and also ends the
+// downloaders which a waiting reader made while it was waiting.
+func TestItemCloseWithHangingSource(t *testing.T) {
+	r, c, f := newGatedCache(t)
+	r.WriteObject(context.Background(), "file.bin", "contents", time.Now())
+	item, _ := c.get("file.bin")
+	obj, err := c.fremote.NewObject(context.Background(), "file.bin")
+	require.NoError(t, err)
+	require.NoError(t, item.Open(obj))
+	var wg sync.WaitGroup
+	wg.Go(func() { _, _ = item.ReadAt(make([]byte, 8), 0) })
+	<-f.opening
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = item.Close(nil)
+	}()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		if item.downloaders != nil {
+			return false
+		}
+		item.downloaders = downloaders.New(c.ctx, item, c.opt, item.name, obj)
+		return true
+	}, 10*time.Second, time.Millisecond)
+	select {
+	case <-closed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the close hangs")
+	}
+	wg.Wait()
+	assert.Nil(t, item.downloaders)
 }
