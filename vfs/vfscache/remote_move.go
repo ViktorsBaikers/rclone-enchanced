@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 
 	"github.com/rclone/rclone/fs"
@@ -43,15 +44,80 @@ func (c *Cache) ReplacesUnknown(name string) bool {
 	return !item.guardActive && item.o == nil && item._replacesRemote()
 }
 
+// RecordDirMove is RecordMove for a directory. The record stays until Resume,
+// as the files in it are renamed one by one.
+func (pause *Pause) RecordDirMove(name, newName string) (err error) {
+	c := pause.c
+	if len(pause.items) == 0 || c.guarded() {
+		return nil
+	}
+	info := Info{MoveFrom: clean(name), MoveTo: clean(newName), MoveCheck: true, MoveDir: true}
+	pause.dirRecord, err = (&Item{c: c})._record(info, true, "")
+	return err
+}
+
 // dropRecord removes the record of RecordMove, if it is still there.
 func (pause *Pause) dropRecord() {
-	if pause == nil || pause.record == "" {
+	if pause != nil {
+		pause.c.removeRecord(pause.record)
+		pause.record = ""
+	}
+}
+
+func (c *Cache) removeRecord(record string) {
+	if record == "" {
 		return
 	}
-	if err := os.Remove(pause.record); err != nil && !os.IsNotExist(err) {
-		fs.Errorf(pause.c.fremote, "vfs cache: failed to remove the record of a rename: %v", err)
+	if err := os.Remove(record); err != nil && !os.IsNotExist(err) {
+		fs.Errorf(c.fremote, "vfs cache: failed to remove the record of a rename: %v", err)
 	}
-	pause.record = ""
+}
+
+// recordSaved writes the record of a move of a saved item, over the one at
+// record if that is set. It returns "" if there is no such item.
+func (c *Cache) recordSaved(from, to, record string) (string, error) {
+	var info Info
+	if _, err := os.Stat(c.toOSPath(from)); err != nil {
+		return "", nil
+	}
+	if exists, err := info.read(c.toOSPathMeta(from)); !exists || err != nil {
+		return "", nil
+	}
+	info.MoveFrom, info.MoveTo = from, to
+	info.UploadGeneration, info.UploadAdmission = "", nil // those are for the old name
+	return (&Item{c: c})._record(info, true, record)
+}
+
+// finishDirMove goes on with the rename of a directory from RecordDirMove, if
+// it has moved on the remote. Otherwise its files stay where they are.
+func (c *Cache) finishDirMove(record string, info Info) error {
+	ctx := context.WithoutCancel(c.ctx)
+	_, err := c.fremote.List(ctx, info.MoveFrom)
+	if moved := errors.Is(err, fs.ErrorDirNotFound); moved {
+		if _, err = c.fremote.List(ctx, info.MoveTo); err == nil {
+			var names []string
+			err = c.walk(c.toOSPathMeta(info.MoveFrom), func(osPath string, fi os.FileInfo, name string) error {
+				if !fi.IsDir() {
+					names = append(names, name)
+				}
+				return nil
+			})
+			if os.IsNotExist(err) {
+				err = nil
+			}
+			for _, name := range names {
+				fileRecord, fileErr := c.recordSaved(path.Join(info.MoveFrom, name), path.Join(info.MoveTo, name), "")
+				if fileErr == nil && fileRecord != "" {
+					fileErr = c.finishMove(fileRecord)
+				}
+				err = errors.Join(err, fileErr)
+			}
+		}
+	}
+	if err != nil && !errors.Is(err, fs.ErrorDirNotFound) {
+		fs.Errorf(info.MoveTo, "vfs cache: rclone ended while the directory %q was renamed to this. Files in it which are not uploaded may still be there: %v", info.MoveFrom, err)
+	}
+	return os.Remove(record)
 }
 
 // checkRemoteMove looks whether the move of a record from RecordMove happened on
@@ -79,12 +145,7 @@ func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error)
 		c.addPreserved(kept)
 		fs.Errorf(to, "vfs cache: rclone ended while %q was renamed to this and it is unknown whether that happened: %v. Kept the changes that were not uploaded as %q", from, err, filepath.Base(kept))
 	case moved:
-		var moving Info
-		_, statErr := os.Stat(c.toOSPath(from))
-		if exists, err := moving.read(c.toOSPathMeta(from)); exists && err == nil && statErr == nil {
-			moving.MoveFrom, moving.MoveTo = from, to
-			moving.UploadGeneration, moving.UploadAdmission = "", nil // those are for the old name
-			_, err = (&Item{c: c})._record(moving, true, record)
+		if saved, err := c.recordSaved(from, to, record); saved != "" || err != nil {
 			return err == nil, err
 		}
 		for _, osPath := range []string{c.toOSPath(to), c.toOSPathMeta(to)} {

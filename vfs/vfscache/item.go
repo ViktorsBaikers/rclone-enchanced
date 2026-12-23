@@ -126,6 +126,7 @@ type Info struct {
 	GuardHold        string          `json:",omitempty"` // sticky non-runnable reason
 	MoveFrom         string          `json:",omitempty"` // in a record of a move only: names of the file
 	MoveTo           string          `json:",omitempty"`
+	MoveDir          bool            `json:",omitempty"` // the record is of a directory
 	MoveCheck        bool            `json:",omitempty"` // the record is from before the file moved on the remote
 }
 
@@ -2634,7 +2635,11 @@ func (item *Item) _record(info Info, sync bool, record string) (string, error) {
 		return "", err
 	}
 	if record == "" {
-		record = filepath.Join(item.c.metaTmp, movePrefix+filepath.Base(tmp))
+		prefix := movePrefix
+		if info.MoveDir {
+			prefix = dirMovePrefix
+		}
+		record = filepath.Join(item.c.metaTmp, prefix+filepath.Base(tmp))
 	}
 	if err = os.Rename(tmp, record); err != nil {
 		return "", errors.Join(fmt.Errorf("vfs cache item: failed to record a move: %w", err), os.Remove(tmp))

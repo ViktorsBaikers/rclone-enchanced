@@ -3,10 +3,12 @@ package vfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ type hookFs struct {
 	fs.Fs
 	features fs.Features
 	hook     func(ctx context.Context, op, remote string) error
+	lists    atomic.Int32
 }
 
 func newHookFs(inner fs.Fs) *hookFs {
@@ -68,6 +71,9 @@ func (f *hookFs) Features() *fs.Features { return &f.features }
 func (f *hookFs) wrap(o fs.Object) fs.Object { return &hookObject{Object: o, f: f} }
 
 func (f *hookFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if err := f.call(ctx, "list", dir); err != nil {
+		return nil, err
+	}
 	entries, err := f.Fs.List(ctx, dir)
 	for i, entry := range entries {
 		if o, ok := entry.(fs.Object); ok {
@@ -538,4 +544,89 @@ func TestUnknownEndOfRename(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, len("contents of x"), o.Size())
 	v.Shutdown()
+}
+
+// A kill during the rename of a directory hides none of the files in it that
+// wait for their upload. If the directory has moved on the remote, they follow.
+func TestKillDuringDirRename(t *testing.T) {
+	names := []string{"f0", "f1", "f2", "sub/f3", "sub/f4", "sub/f5"}
+	for _, at := range []string{"dirmove", "dirmoved", "half"} {
+		for _, answers := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, answers %v", at, answers), func(t *testing.T) {
+				ctx := context.Background()
+				r, f, v := newHookVFS(t)
+				putRemote(t, r, "a/old", "old")
+				putRemote(t, r, "a/sub/old", "old")
+				for _, name := range names {
+					mustWrite(t, v, "a/"+name, os.O_CREATE|os.O_WRONLY, "contents of "+name)
+				}
+				mustWrite(t, v, "a/old", os.O_RDWR, "new") // no truncation
+				killed := t.TempDir()
+				f.hook = func(ctx context.Context, op, remote string) error {
+					if op == at || at == "half" && op == "dirmoved" {
+						return os.CopyFS(killed, os.DirFS(config.GetCacheDir()))
+					}
+					return nil
+				}
+				if at == "dirmove" {
+					f.hook = func(ctx context.Context, op, remote string) error {
+						if op == at {
+							return errors.Join(errors.New("not moved"), os.CopyFS(killed, os.DirFS(config.GetCacheDir())))
+						}
+						return nil
+					}
+					require.Error(t, v.Rename("a", "b"))
+				} else {
+					require.NoError(t, v.Rename("a", "b"))
+				}
+				f.hook = nil
+				if at == "half" { // some of the files have moved in the cache
+					for _, tree := range []string{"path", "pathMeta"} {
+						root := strings.Replace(v.cache.Stats()[tree].(string), config.GetCacheDir(), killed, 1)
+						require.NoError(t, os.MkdirAll(filepath.Join(root, "b", "sub"), 0o700))
+						for _, name := range []string{"f1", "sub/f4"} {
+							require.NoError(t, os.Rename(filepath.Join(root, "a", name), filepath.Join(root, "b", name)))
+						}
+					}
+				}
+
+				previous := config.GetCacheDir()
+				require.NoError(t, config.SetCacheDir(killed))
+				defer func() { require.NoError(t, config.SetCacheDir(previous)) }()
+				if !answers {
+					f.hook = func(ctx context.Context, op, remote string) error {
+						if op == "list" && f.lists.Add(1) == 1 {
+							return errors.New("no answer")
+						}
+						return nil
+					}
+				}
+				v = restartVFS(t, v)
+				defer v.Shutdown()
+				f.hook = nil
+				dir := "b/"
+				if at == "dirmove" {
+					dir = "a/"
+				}
+				for _, name := range names {
+					where := dir + name
+					if _, err := v.Stat(where); !answers && err != nil {
+						where = "a/" + name
+					}
+					assert.Equal(t, "contents of "+name, mustRead(t, v, where))
+				}
+				if answers {
+					assert.Equal(t, "new", mustRead(t, v, dir+"old"))
+					uploadNow(t, v)
+					entries, err := walk.NewDirTree(ctx, r.Fremote, "", true, -1)
+					require.NoError(t, err)
+					assert.Len(t, entries.Dirs(), 3) // the root, dir and dir/sub
+					assert.Equal(t, "new", getRemote(t, r, dir+"old"))
+					for _, name := range names {
+						assert.Equal(t, "contents of "+name, getRemote(t, r, dir+name))
+					}
+				}
+			})
+		}
+	}
 }

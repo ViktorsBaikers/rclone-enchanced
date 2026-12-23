@@ -280,6 +280,10 @@ const metaTmpDir = "#vfsMetaTmp"
 // movePrefix starts the name of the record of a move, see Item._recordMove.
 const movePrefix = "move-"
 
+// dirMovePrefix is that of a directory. It sorts behind movePrefix, as the
+// interrupted move of a file in the directory has to be finished first.
+const dirMovePrefix = "movedir-"
+
 // The metadata of changed files must be saved on a full disk too, or they can be
 // neither read nor uploaded. So this file keeps some space for that. finishSaves
 // removes it at the start, which makes room for the reload.
@@ -348,7 +352,7 @@ func (c *Cache) finishSaves() error {
 			continue // of a cache for a directory of this remote
 		}
 		osPath := filepath.Join(c.metaTmp, entry.Name())
-		if strings.HasPrefix(entry.Name(), movePrefix) {
+		if strings.HasPrefix(entry.Name(), movePrefix) || strings.HasPrefix(entry.Name(), dirMovePrefix) {
 			if err := c.finishMove(osPath); err != nil {
 				return fmt.Errorf("failed to finish an interrupted rename: %w", err)
 			}
@@ -369,7 +373,9 @@ func (c *Cache) finishMove(record string) error {
 		fs.Errorf(c.fremote, "vfs cache: ignoring a damaged record of a rename: %v", err)
 		return os.Remove(record)
 	}
-	if info.MoveCheck {
+	if info.MoveDir {
+		return c.finishDirMove(record, info)
+	} else if info.MoveCheck {
 		if goOn, err := c.checkRemoteMove(record, info); !goOn || err != nil {
 			return err
 		}
@@ -1242,6 +1248,8 @@ type Pause struct {
 	c      *Cache
 	items  []*Item
 	record string // see RecordMove
+	// see RecordDirMove
+	dirRecord string
 }
 
 // PauseUploads stops the uploads of the changes under names, if there are any.
@@ -1275,6 +1283,8 @@ func (c *Cache) PauseDirUploads(dir string) *Pause {
 // Resume ends the pause.
 func (pause *Pause) Resume() {
 	pause.dropRecord()
+	pause.c.removeRecord(pause.dirRecord)
+	pause.dirRecord = ""
 	for _, item := range pause.items {
 		item.mu.Lock()
 		item._resume(pause)

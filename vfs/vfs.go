@@ -982,8 +982,10 @@ func (vfs *VFS) AddVirtual(remote string, size int64, isDir bool) (err error) {
 	var parent, leaf string
 	if vfs.f.Features().CanHaveEmptyDirectories {
 		dir, leaf, err = vfs.StatParent(remote)
-	} else {
+	}
+	if dir == nil && (err == nil || err == ENOENT) {
 		// Create parent of virtual directory since backend can't have empty directories
+		// or it has gone, and the file in the cache would not show
 		parent, leaf = path.Split(remote)
 		dir, err = vfs.mkdirAll(parent, os.FileMode(vfs.Opt.DirPerms))
 	}

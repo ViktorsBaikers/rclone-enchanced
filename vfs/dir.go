@@ -1436,6 +1436,10 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		if d.vfs.cache != nil {
 			pause = d.vfs.cache.PauseDirUploads(oldPath)
 			defer pause.Resume()
+			if err = pause.RecordDirMove(oldPath, newPath); err != nil {
+				fs.Errorf(oldPath, "Dir.Rename error: %v", err)
+				return err
+			}
 		}
 		err = operations.DirMove(d.vfs.ctx, d.f, srcRemote, dstRemote)
 		if err != nil {
