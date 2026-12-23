@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	fssync "github.com/rclone/rclone/fs/sync"
 	"github.com/stretchr/testify/assert"
@@ -69,6 +70,10 @@ func TestMoveBothNamesTakenRollbackLost(t *testing.T) {
 	_, err = f.Move(ctx, src, "dst/b")
 	require.ErrorContains(t, err, tempMoveName(src.(*Object).id))
 	s.requireFiles("src/"+tempMoveName(src.(*Object).id), "src/b", "dst/a")
+	s.setOutcome(nil)
+	_, err = f.Move(ctx, src, "dst/b")
+	require.NoError(t, err)
+	s.requireFiles("dst/b", "src/b", "dst/a")
 
 	s = newMoveServer(t, "src/a/one", "src/b/two", "dst/a/three")
 	from, to := s.remote(ctx, "src/a"), s.remote(ctx, "dst/b")
@@ -77,6 +82,48 @@ func TestMoveBothNamesTakenRollbackLost(t *testing.T) {
 	s.setOutcome(nil)
 	require.NoError(t, fssync.MoveDir(ctx, to, from, false, false))
 	s.requireFiles("dst/b/one", "src/b/two", "dst/a/three")
+}
+
+// A file which was left under its temporary name in either folder is moved by
+// the next attempt, whether that looks the source up again or not.
+func TestMoveRetryFromTemporaryName(t *testing.T) {
+	for _, tc := range []struct {
+		left string // folder in which the first attempt leaves it
+		from int    // the first request that fails
+	}{
+		{"src", 3},
+		{"dst", 4},
+	} {
+		for _, lookup := range []bool{false, true} {
+			t.Run(tc.left+strconv.FormatBool(lookup), func(t *testing.T) {
+				ctx := moveContext(t)
+				s := newMoveServer(t, "src/a", "src/b", "dst/a")
+				f := s.remote(ctx, "")
+				src, err := f.NewObject(ctx, "src/a")
+				require.NoError(t, err)
+				id := src.(*Object).id
+				s.setOutcome(func(change int) moveOutcome {
+					if change >= tc.from {
+						return moveFailed
+					}
+					return moveWorks
+				})
+				_, err = f.Move(ctx, src, "dst/b")
+				require.Error(t, err)
+				s.requireFiles(tc.left+"/"+tempMoveName(id), "src/b", "dst/a")
+				s.setOutcome(nil)
+				if lookup {
+					src, err = f.NewObject(ctx, "src/a")
+					require.NoError(t, err)
+				}
+				_, err = f.Move(ctx, src, "dst/b")
+				require.NoError(t, err)
+				s.requireFiles("dst/b", "src/b", "dst/a")
+				_, err = f.NewObject(ctx, "src/a")
+				require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+			})
+		}
+	}
 }
 
 // An overwriting move, which trashes its destination first, arrives.

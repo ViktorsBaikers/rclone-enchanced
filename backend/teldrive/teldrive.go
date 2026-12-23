@@ -248,19 +248,20 @@ type Options struct {
 // It manages the connection to the TelDrive API, directory cache,
 // rate-limiting pacers, and per-remote configuration.
 type Fs struct {
-	root     string       // Root path on this remote
-	name     string       // Name of this remote in the config
-	opt      Options      // Backend configuration
-	features *fs.Features // Optional feature flags for this backend
-	srv      *rest.Client // HTTP client for API calls
-	pacer    *fs.Pacer    // Rate limiter for metadata API requests
-	sseSrv   *rest.Client // Ordered event stream has its own deadlines
-	sseClock sseClock
-	userId   int64              // Authenticated user ID from session
-	dirCache *dircache.DirCache // Cached directory tree for fast path resolution
-	guarded  *guardedIncarnation
-	dirMove  *atomic.Pointer[unknownDirMove]           // last DirMove to this remote that failed
-	listWait func(context.Context, time.Duration) bool // nil waits on a timer; tests inject
+	root      string       // Root path on this remote
+	name      string       // Name of this remote in the config
+	opt       Options      // Backend configuration
+	features  *fs.Features // Optional feature flags for this backend
+	srv       *rest.Client // HTTP client for API calls
+	pacer     *fs.Pacer    // Rate limiter for metadata API requests
+	sseSrv    *rest.Client // Ordered event stream has its own deadlines
+	sseClock  sseClock
+	userId    int64              // Authenticated user ID from session
+	dirCache  *dircache.DirCache // Cached directory tree for fast path resolution
+	guarded   *guardedIncarnation
+	dirMove   *atomic.Pointer[unknownDirMove]           // last DirMove to this remote that failed
+	fileMoves *sync.Map                                 // id of a file whose last Move failed to its *unknownDirMove
+	listWait  func(context.Context, time.Duration) bool // nil waits on a timer; tests inject
 
 	// Separate pacers, so a slow or throttled metadata call cannot stall
 	// reads or part uploads. --max-connections applies to each pacer.
@@ -547,6 +548,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		partPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
+		fileMoves: new(sync.Map),
 	}
 
 	f.root = strings.Trim(root, "/")
@@ -1068,6 +1070,35 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (o fs.Object, err err
 	err = f.retryNamespace(ctx, func() (err error) {
 		o, err = f.newObject(ctx, remote)
 		return err
+	})
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		if left, leftErr := f.partlyMovedObject(ctx, remote); left != nil || leftErr != nil {
+			return left, leftErr
+		}
+	}
+	return o, err
+}
+
+// partlyMovedObject returns the file whose Move from remote failed a short time
+// ago and left it under its temporary name, so that a retry can go on.
+func (f *Fs) partlyMovedObject(ctx context.Context, remote string) (o fs.Object, err error) {
+	srcPath := path.Join(f.root, remote)
+	f.fileMoves.Range(func(_, value any) bool {
+		move := value.(*unknownDirMove)
+		if move.srcPath != srcPath || move.expired(ctx) {
+			return true
+		}
+		var info *api.FileInfo
+		var leaf string
+		var ok bool
+		if info, _, leaf, ok, err = move.partLocation(ctx, f); err != nil {
+			return false
+		}
+		if !ok || leaf != tempMoveName(move.id) {
+			return true
+		}
+		o, err = f.newObjectWithInfo(ctx, remote, info)
+		return false
 	})
 	return o, err
 }
@@ -1713,7 +1744,27 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		}
 		srcParentID, srcLeaf = parentIDOrRoot(info.ParentId), f.opt.Enc.ToStandardName(info.Name)
 	}
+	move := &unknownDirMove{
+		srcPath: path.Join(srcObj.fs.root, src.Remote()), id: srcObj.id,
+		srcDirectoryID: srcParentID, srcLeaf: srcLeaf, dstDirectoryID: directoryID, dstLeaf: dstLeaf,
+	}
+	if last, ok := srcObj.fs.fileMoves.Load(srcObj.id); ok {
+		// An earlier attempt can have left it anywhere on its way.
+		_, parentID, leaf, ok, err := last.(*unknownDirMove).partLocation(ctx, f)
+		if err != nil {
+			return nil, fmt.Errorf("move: failed to find a partly moved file: %w", err)
+		}
+		if ok {
+			srcParentID, srcLeaf = parentID, leaf
+		}
+	}
 	err = f.moveTo(ctx, srcObj.id, srcLeaf, dstLeaf, srcParentID, directoryID)
+	if err != nil {
+		move.failedAt = time.Now()
+		srcObj.fs.fileMoves.Store(srcObj.id, move)
+	} else {
+		srcObj.fs.fileMoves.Delete(srcObj.id)
+	}
 	// A file move changes no directory alias; only both parents' fences move.
 	// A failed move may still have changed either parent.
 	f.dirCache.BumpDir(srcParentID, directoryID)
@@ -1731,11 +1782,11 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	return newObj, nil
 }
 
-// unknownDirMove is a DirMove that returned an error although the server may
-// have applied all or part of it.
+// unknownDirMove is a DirMove, or a Move, that returned an error although the
+// server may have applied all or part of it.
 type unknownDirMove struct {
 	srcPath, dstPath string // paths from the account root
-	id               string // the folder being moved
+	id               string // the folder or file being moved
 	srcDirectoryID   string
 	srcLeaf          string
 	dstDirectoryID   string
@@ -1747,6 +1798,10 @@ type unknownDirMove struct {
 // --retries-sleep: enough for the retries of one command, which start at once.
 const unknownDirMoveMaxAge = time.Minute
 
+func (m *unknownDirMove) expired(ctx context.Context) bool {
+	return time.Since(m.failedAt) > unknownDirMoveMaxAge+time.Duration(fs.GetConfig(ctx).RetriesInterval)
+}
+
 var errSameDirectory = errors.New("source and destination are the same directory")
 
 // forgetUnknownDirMove drops the remembered DirMove of the folder id.
@@ -1756,21 +1811,21 @@ func (f *Fs) forgetUnknownDirMove(id string) {
 	}
 }
 
-// partLocation returns the parent and leaf of the folder if it is still where
-// a step of this move or its rollback can have left it.
-func (m *unknownDirMove) partLocation(ctx context.Context, f *Fs) (directoryID, leaf string, ok bool, err error) {
-	info, err := f.getFileByID(ctx, m.id)
+// partLocation returns the entry with its parent and leaf. ok says that it is
+// still where a step of this move or its rollback can have left it.
+func (m *unknownDirMove) partLocation(ctx context.Context, f *Fs) (info *api.FileInfo, directoryID, leaf string, ok bool, err error) {
+	info, err = f.getFileByID(ctx, m.id)
 	if errors.Is(err, fs.ErrorObjectNotFound) {
-		return "", "", false, nil
+		return nil, "", "", false, nil
 	}
 	if err != nil {
-		return "", "", false, err
+		return nil, "", "", false, err
 	}
 	directoryID, leaf = parentIDOrRoot(info.ParentId), f.opt.Enc.ToStandardName(info.Name)
 	ok = info.Status == "active" &&
 		(directoryID == m.srcDirectoryID || directoryID == m.dstDirectoryID) &&
 		(leaf == m.srcLeaf || leaf == m.dstLeaf || leaf == tempMoveName(m.id))
-	return directoryID, leaf, ok, nil
+	return info, directoryID, leaf, ok, nil
 }
 
 // findDirID returns the ID of dir, or "" if there is no such directory.
@@ -1807,8 +1862,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	}
 	srcPath, dstPath := path.Join(srcFs.root, srcRemote), path.Join(f.root, dstRemote)
 	last := f.dirMove.Load()
-	if last == nil || last.srcPath != srcPath || last.dstPath != dstPath ||
-		time.Since(last.failedAt) > unknownDirMoveMaxAge+time.Duration(fs.GetConfig(ctx).RetriesInterval) {
+	if last == nil || last.srcPath != srcPath || last.dstPath != dstPath || last.expired(ctx) {
 		last = new(unknownDirMove)
 	}
 	move := unknownDirMove{srcPath: srcPath, dstPath: dstPath}
@@ -1857,7 +1911,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		}
 	}
 	if errors.Is(err, fs.ErrorDirNotFound) && last.id != "" {
-		directoryID, leaf, ok, locateErr := last.partLocation(ctx, f)
+		_, directoryID, leaf, ok, locateErr := last.partLocation(ctx, f)
 		if locateErr != nil {
 			return fmt.Errorf("dirmove: failed to find a partly moved directory: %w", locateErr)
 		}
