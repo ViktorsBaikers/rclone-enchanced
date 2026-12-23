@@ -508,7 +508,8 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 					dst, err := m.Fdst.NewObject(discoveryCtx, path.Join(job.dstRemote, leaf))
 					m.newObjectSem.Release(1)
 					if err != nil {
-						if err != fs.ErrorObjectNotFound || fs.IsUploadAdmissionError(err) {
+						missing := errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound)
+						if !missing || fs.IsUploadAdmissionError(err) {
 							lookupErrors.Store(t.src.Remote(), err)
 						}
 						dst = nil
@@ -606,7 +607,12 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		} else {
 			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory: %v", err)
 		}
-		return nil, fs.CountError(m.Ctx, err)
+		err = fs.CountError(m.Ctx, err)
+		if dstListErr != nil {
+			return nil, err
+		}
+		// A failed lookup concerns one file only, so go on with the folders.
+		return jobs, err
 	}
 
 	return jobs, nil

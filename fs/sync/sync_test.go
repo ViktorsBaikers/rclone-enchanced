@@ -217,6 +217,24 @@ func TestCopyNoTraverse(t *testing.T) {
 	r.CheckRemoteItems(t, file1)
 }
 
+// One failed destination lookup fails its own file only, not the subfolders.
+func TestCopyNoTraverseLookupError(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	r := fstest.NewRun(t)
+	if !r.Fremote.Features().IsLocal {
+		t.Skip("Only runs on local")
+	}
+	ci.NoTraverse = true
+
+	r.WriteFile("clash", "a file", t1)
+	file2 := r.WriteFile("sub/deep/x", "x", t1)
+	require.NoError(t, r.Fremote.Mkdir(ctx, "clash"))
+
+	accounting.GlobalStats().ResetCounters()
+	require.Error(t, CopyDir(ctx, r.Fremote, r.Flocal, false))
+	r.CheckRemoteItems(t, file2)
+}
+
 func TestCopyNoTraverseDeadlock(t *testing.T) {
 	r := fstest.NewRun(t)
 	if !r.Fremote.Features().IsLocal {
