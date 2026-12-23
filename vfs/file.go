@@ -286,7 +286,10 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		// Rename in the cache
 		if d.vfs.cache != nil && d.vfs.cache.Exists(oldPath) {
 			if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture); err != nil {
-				fs.Infof(f.Path(), "File.Rename failed in Cache: %v", err)
+				fs.Errorf(f.Path(), "File.Rename failed in Cache: %v", err)
+				if newObject == nil {
+					return err // the file is only in the cache, under its old name
+				}
 			}
 		}
 		// Update the node with the new details
@@ -305,6 +308,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	// rename the file object
 	dPath := destDir.Path()
 	f.mu.Lock()
+	oldDPath, oldLeaf := f.dPath, f.leaf
 	f.d = destDir
 	f.dPath = dPath
 	f.leaf = newName
@@ -324,7 +328,13 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		return nil
 	}
 
-	return renameCall(ctx)
+	err := renameCall(ctx)
+	if err != nil {
+		f.mu.Lock()
+		f.d, f.dPath, f.leaf = d, oldDPath, oldLeaf
+		f.mu.Unlock()
+	}
+	return err
 }
 
 // addWriter adds a write handle to the file
