@@ -102,6 +102,7 @@ type Item struct {
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
 	savedInfo         *Info        // what the metadata on the disk is, if it was synced
+	loadedInfo        *Info        // what it was at the start, until the first save
 	rangeSaves        int          // immediate saves of written ranges since the file was opened
 	saveTimer         *time.Timer  // pending save of written ranges
 	writing           ranges.Range // where a write is under way, which a download must not touch
@@ -266,6 +267,11 @@ func newItem(c *Cache, name string) (item *Item) {
 	if guarded {
 		item.guardActive = true
 		item._loadGuard()
+	} else if item.mayReplace && err == nil {
+		// What was added here follows from what is on the disk.
+		info := item.info
+		info.Rs = slices.Clone(info.Rs)
+		item.loadedInfo = &info
 	}
 	return item
 }
@@ -344,6 +350,12 @@ func (item *Item) _save() (err error) {
 //
 // call with the lock held
 func (item *Item) _saveUnchanged() error {
+	if item._isUnchanged() {
+		// The start opens all queued files, so their syncs are left to the background.
+		item.admissionUnsaved = true
+		item.c.syncSoon(item)
+		return nil
+	}
 	err := item._save()
 	if item.info.Dirty && !item.modified && fserrors.IsErrNoSpace(err) {
 		fs.Logf(item.name, "vfs cache: using the file without saving its metadata: %v", err)
@@ -506,7 +518,7 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 //
 // call with the lock held
 func (item *Item) _noteSaved(synced bool) {
-	item.savedInfo = nil
+	item.savedInfo, item.loadedInfo = nil, nil
 	if synced && item.info.Dirty {
 		info := item.info
 		info.Rs = slices.Clone(info.Rs)
@@ -520,12 +532,25 @@ func (item *Item) _noteSaved(synced bool) {
 //
 // call with the lock held
 func (item *Item) _isSaved() bool {
-	if item.savedInfo == nil {
-		return false
-	}
+	return item.savedInfo != nil && item._equalsInfo(item.savedInfo)
+}
+
+// _isUnchanged reports whether a file with changes from an earlier run is still
+// as it was at the start.
+//
+// call with the lock held
+func (item *Item) _isUnchanged() bool {
+	return item.loadedInfo != nil && item.info.Dirty && !item.modified && item._equalsInfo(item.loadedInfo)
+}
+
+// _equalsInfo compares the metadata without the access time and the run of the
+// machine.
+//
+// call with the lock held
+func (item *Item) _equalsInfo(saved *Info) bool {
 	info := item.info
-	info.ATime = item.savedInfo.ATime
-	return reflect.DeepEqual(info, *item.savedInfo)
+	info.ATime, info.Boot = saved.ATime, saved.Boot
+	return reflect.DeepEqual(info, *saved)
 }
 
 const (
@@ -1452,7 +1477,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	if item.fd == nil {
 		checkErr(errors.New("vfs cache item: internal error: didn't Open file"))
 	} else {
-		if item.info.Dirty {
+		if item.info.Dirty && !item._isUnchanged() {
 			checkErr(item._syncData())
 		}
 		checkErr(item.fd.Close())
@@ -1704,7 +1729,7 @@ func (item *Item) _removeFile(reason string) {
 // call with lock held
 func (item *Item) _removeMeta(reason string) {
 	item._stopSaveTimer()
-	item.savedInfo = nil
+	item.savedInfo, item.loadedInfo = nil, nil
 	if item.unlinked {
 		return // the path belongs to another item
 	}
@@ -2739,7 +2764,7 @@ func (item *Item) _finishMove(name, record string, sync bool, saves int) {
 			err = os.Rename(tmp, record)
 		}
 	}
-	item.savedInfo = nil
+	item.savedInfo, item.loadedInfo = nil, nil
 	if err == nil {
 		err = os.Rename(record, item.c.toOSPathMeta(item.name))
 	}

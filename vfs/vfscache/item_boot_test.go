@@ -3,9 +3,11 @@ package vfscache
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,4 +142,39 @@ func TestRemoteChangesDuringEdit(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The start opens each file that waits for its upload. That does not write to
+// the disk before the cache is up, and the background makes up for it.
+func TestStartDoesNotSync(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	for i := range 20 {
+		item, _ := c.get(fmt.Sprintf("d/f%d", i))
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("contents"), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	syncs := atomic.Int32{}
+	previous := fsync
+	fsync = func(f *os.File) error {
+		syncs.Add(1)
+		return previous(f)
+	}
+	defer func() { fsync = previous }()
+	ctx, cancel := context.WithCancel(context.Background())
+	again, err := New(ctx, c.fremote, c.opt, addVirtual)
+	require.NoError(t, err)
+	defer again.Wait()
+	defer cancel()
+	assert.Zero(t, syncs.Load())
+	assert.Len(t, again.writeback.Queue(), 20)
+	assert.Eventually(t, func() bool { return syncs.Load() >= 20 }, 10*time.Second, 10*time.Millisecond)
+
+	item, _ := again.get("d/f3")
+	require.NoError(t, item.Open(nil))
+	_, err = item.WriteAt([]byte("CON"), 0)
+	require.NoError(t, err)
+	assert.Equal(t, bootID(), diskInfo(t, again, "d/f3").Boot)
+	require.NoError(t, item.Close(nil))
 }
