@@ -116,9 +116,9 @@ func (f *File) IsSymlink() bool {
 
 // setSymlink marks this File as being a symlink
 func (f *File) setSymlink() {
-	f.mu.RLock()
+	f.mu.Lock()
 	f.isLink = true
-	f.mu.RUnlock()
+	f.mu.Unlock()
 }
 
 // Mode bits of the file or directory - satisfies Node interface
@@ -197,9 +197,9 @@ func (f *File) Node() Node {
 
 // renameDir - call when parent directory has been renamed
 func (f *File) renameDir(dPath string) {
-	f.mu.RLock()
+	f.mu.Lock()
 	f.dPath = dPath
-	f.mu.RUnlock()
+	f.mu.Unlock()
 }
 
 // applyPendingRename runs a previously set rename operation if there are no
