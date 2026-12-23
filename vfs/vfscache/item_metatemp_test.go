@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/rclone/rclone/fs/config"
@@ -84,4 +85,33 @@ func TestItemMetadataTempOutsideMirroredTree(t *testing.T) {
 	_, found := restarted.get("sub/file.txt")
 	assert.True(t, found)
 	checkObject(t, r, "sub/file.txt", "hello")
+}
+
+// A temporary file that another cache in the same directory finishes meanwhile
+// is no reason to do without a cache.
+func TestFinishSavesIgnoresVanishedFile(t *testing.T) {
+	_, c := newMetaTempCache(t)
+	require.NoError(t, os.MkdirAll(c.metaTmp, 0o700))
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(done)
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if f, err := os.CreateTemp(c.metaTmp, ".admission-*"); err == nil {
+					_ = f.Close()
+					_ = os.Remove(f.Name())
+				}
+			}
+		})
+	}
+	for range 2000 {
+		require.NoError(t, c.finishSaves())
+	}
 }

@@ -253,7 +253,7 @@ func (c *Cache) finishSaves() error {
 			if err := c.finishMove(osPath); err != nil {
 				return fmt.Errorf("failed to finish an interrupted rename: %w", err)
 			}
-		} else if err := os.Remove(osPath); err != nil {
+		} else if err := os.Remove(osPath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
@@ -616,11 +616,17 @@ func (c *Cache) WaitGuardedReconcile() {
 	c.reconcileWG.Wait()
 }
 
-// Wait waits for all background work which writes to the cache, after its
-// context was cancelled.
+// Wait ends all background work which writes to the cache, after its context
+// was cancelled.
 func (c *Cache) Wait() {
 	c.reconcileWG.Wait()
 	c.syncWG.Wait()
+	c.mu.Lock()
+	items := slices.Collect(maps.Values(c.item))
+	c.mu.Unlock()
+	for _, item := range items {
+		item.endGrace()
+	}
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.

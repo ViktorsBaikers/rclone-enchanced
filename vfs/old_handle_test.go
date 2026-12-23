@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -267,6 +268,23 @@ func (f *uploadingFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 		return nil, ctx.Err()
 	}
 	return f.Fs.Put(ctx, in, src, options...)
+}
+
+// A file that was closed shortly before the shutdown does not write its metadata
+// over that of a changed file after the remote is mounted again.
+func TestShutdownEndsGracePeriods(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "f", "contents")
+	_, err := v.ReadFile("f")
+	require.NoError(t, err)
+	meta := filepath.Join(v.cache.Stats()["pathMeta"].(string), "f")
+	v.Shutdown()
+	before, err := os.ReadFile(meta)
+	require.NoError(t, err)
+	time.Sleep(time.Duration(v.Opt.HandleCaching) + 500*time.Millisecond)
+	after, err := os.ReadFile(meta)
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after))
 }
 
 // A modification time that waits for the last writer goes with the old file. It

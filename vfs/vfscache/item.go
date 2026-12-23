@@ -1277,6 +1277,20 @@ func (item *Item) closeAfterGrace() {
 	}
 }
 
+// endGrace closes an item in its grace period now. Later it would write its
+// metadata over that of the next cache in the same directory.
+func (item *Item) endGrace() {
+	item.closeAfterGrace()
+	item.mu.Lock()
+	closing := item.closing
+	item.mu.Unlock()
+	if closing != nil {
+		<-closing
+		item.mu.Lock() // the timer closes the item and saves it with the lock held
+		defer item.mu.Unlock()
+	}
+}
+
 // _actualClose performs the actual close operations on the item.
 //
 // Call with item.mu held. May temporarily unlock item.mu.
