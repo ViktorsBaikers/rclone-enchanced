@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -110,8 +111,8 @@ Files larger than this will be uploaded in multiple chunks. The chunk size
 is automatically aligned to the nearest 16 MiB multiple (the BLAKE3 tree
 hash block size) for optimal hashing performance.
 
-Larger chunk sizes reduce the number of API calls but use more memory
-during uploads (one chunk is buffered per concurrent upload stream).
+Larger chunk sizes reduce the number of API calls. Uploads of unknown size
+use more memory with them: one chunk is buffered per concurrent upload stream.
 Minimum: 64 MiB, Maximum: 1984 MiB.
 `,
 			Name:    "chunk_size",
@@ -132,15 +133,15 @@ but may increase response time and memory usage for each request.
 Values above 2000 (the server maximum) are reduced to 2000.
 `,
 			Name:    "page_size",
-			Default: 200,
+			Default: maxPageSize,
 		}, {
 			Name:    "upload_concurrency",
 			Default: 4,
 			Help: `Number of chunks to upload in parallel per file.
 
 Higher concurrency can speed up large file uploads at the cost of
-more memory usage and potential rate-limiting. Each concurrent upload
-buffers one chunk in memory.
+potential rate-limiting. For an upload of unknown size each concurrent
+stream also buffers one chunk in memory.
 `,
 			Advanced: true,
 		}, {
@@ -301,7 +302,9 @@ func (o *Object) assign(src *Object) {
 	src.mu.Unlock()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.fs = src.fs
+	if o.fs != src.fs { // readers of fs take no lock
+		o.fs = src.fs
+	}
 	o.remote = src.remote
 	o.id = src.id
 	o.size = src.size
@@ -377,7 +380,7 @@ func errorHandler(resp *http.Response) error {
 		Code:       envelope.Error.Code,
 		Message:    envelope.Error.Message,
 	}
-	if err.StatusCode == http.StatusConflict && err.Code == "upload_parent_unavailable" {
+	if err.StatusCode == http.StatusConflict && err.Code == "upload_parent_unavailable" && storesFile(resp.Request) {
 		return fserrors.FatalError(err)
 	}
 	// A guarded mismatch is a typed, non-retryable refusal of this attempt.
@@ -388,6 +391,12 @@ func errorHandler(resp *http.Response) error {
 		return &guardedProtocolError{apiError: err, sentinel: errUploadDestinationChanged}
 	}
 	return err
+}
+
+// storesFile reports whether r, the request of an error answer, belongs to an
+// upload or a copy: it is neither a new folder nor a move.
+func storesFile(r *http.Request) bool {
+	return r == nil || !strings.HasSuffix(r.URL.Path, "/folders") && !strings.HasSuffix(r.URL.Path, "/move")
 }
 
 // Name of the remote (as passed into NewFs)
@@ -452,6 +461,29 @@ func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, err
 		return true, err
 	}
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
+}
+
+// deleteOnce sends a request that removes an entry. After an attempt that may
+// have reached the server, a missing entry means that the attempt worked.
+func (f *Fs) deleteOnce(ctx context.Context, opts *rest.Opts) error {
+	unknown := false
+	return f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		resp, err := f.srv.Call(ctx, opts)
+		if unknown && errors.Is(err, fs.ErrorObjectNotFound) {
+			return false, nil
+		}
+		unknown = unknown || outcomeUnknown(resp, err)
+		return shouldRetry(ctx, resp, err)
+	})
+}
+
+// outcomeUnknown reports whether a failed request may have been applied.
+func outcomeUnknown(resp *http.Response, err error) bool {
+	if resp != nil {
+		return resp.StatusCode >= http.StatusInternalServerError
+	}
+	opErr, ok := errors.AsType[*net.OpError](err)
+	return err != nil && !(ok && opErr.Op == "dial")
 }
 
 // retryAfter parses Retry-After as seconds or an HTTP-date, capped at retryAfterCap.
@@ -667,21 +699,6 @@ func (f *Fs) getFileShares(ctx context.Context, id string) ([]api.FileShare, err
 	}
 }
 
-func (f *Fs) getFileShare(ctx context.Context, id string) (*api.FileShare, error) {
-	res, err := f.getFileShares(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().UTC()
-	for i := range res {
-		if res[i].ExpiresAt != nil && res[i].ExpiresAt.UTC().Before(now) {
-			continue
-		}
-		return &res[i], nil
-	}
-	return nil, fs.ErrorObjectNotFound
-}
-
 // List the objects and directories in dir into entries.  The
 // entries can be returned in any order but should be for a
 // complete directory.
@@ -721,7 +738,7 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 		}
 		if errors.Is(err, dircache.ErrNamespaceChanged) && attempt < attempts {
 			fs.Debugf(f, "list crossed a namespace event, restarting (attempt %d/%d)", attempt, attempts)
-			if !wait(ctx, min(listRestartBase<<min(attempt-1, 5), time.Second)) {
+			if !wait(ctx, listRestartWait(attempt)) {
 				return cmp.Or(ctx.Err(), context.Canceled)
 			}
 			continue
@@ -759,23 +776,29 @@ func (f *Fs) refreshRoot(ctx context.Context, missing error) error {
 // listRestartBase is the first ListP restart delay; it doubles up to 1s.
 const listRestartBase = 50 * time.Millisecond
 
-// retryNamespace reruns lookup when a namespace event crossed it, at most
-// postUploadLookupAttempts times in all. lookup may create missing folders,
-// which the next attempt finds, but must not change the remote otherwise.
+// listRestartWait is the delay after the given 1-based attempt.
+func listRestartWait(attempt int) time.Duration {
+	return min(listRestartBase<<min(attempt-1, 5), time.Second)
+}
+
+// retryNamespace reruns lookup when a namespace event crossed it, with the
+// waits and the limit of ListP. lookup may create missing folders, which the
+// next attempt finds, but must not change the remote otherwise.
 func (f *Fs) retryNamespace(ctx context.Context, lookup func() error) error {
+	attempts := max(fs.GetConfig(ctx).LowLevelRetries, 1)
 	wait := f.listWait
 	if wait == nil {
 		wait = waitSSE
 	}
 	for attempt := 1; ; attempt++ {
 		err := lookup()
-		if !errors.Is(err, dircache.ErrNamespaceChanged) || attempt >= postUploadLookupAttempts {
+		if !errors.Is(err, dircache.ErrNamespaceChanged) || attempt >= attempts {
 			return err
 		}
 		if fserrors.ContextError(ctx, &err) {
 			return err
 		}
-		if !wait(ctx, listRestartBase<<(attempt-1)) {
+		if !wait(ctx, listRestartWait(attempt)) {
 			return cmp.Or(ctx.Err(), context.Canceled)
 		}
 	}
@@ -1063,6 +1086,18 @@ func (f *Fs) newObject(ctx context.Context, remote string) (fs.Object, error) {
 	}
 
 	res, err := f.findObject(ctx, directoryID, leaf)
+	if dir, _ := dircache.SplitPath(remote); dir != "" && errors.Is(err, fs.ErrorObjectNotFound) && !f.opt.GuardedUpload {
+		// The server does not know the folder any more. A guarded upload must
+		// not follow the name to another folder.
+		switch refreshErr := f.refreshPath(ctx, dir); {
+		case refreshErr == nil:
+			return nil, dircache.ErrNamespaceChanged
+		case errors.Is(refreshErr, fs.ErrorDirNotFound):
+			return nil, fs.ErrorObjectNotFound
+		case !errors.Is(refreshErr, errRootMissing):
+			return nil, refreshErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1499,6 +1534,12 @@ func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (string, error)
 		resp, err := f.srv.CallJSON(ctx, &opts, &mkdir, &info)
 		return shouldRetry(ctx, resp, err)
 	})
+	if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "conflict" {
+		// Created by an attempt without an answer, or by another client.
+		if id, found, findErr := f.FindLeaf(ctx, pathID, leaf); findErr == nil && found {
+			return id, nil
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1590,10 +1631,7 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		}
 	}
 	opts := rest.Opts{Method: "DELETE", Path: "/api/v1/files/" + directoryID, NoResponse: true}
-	if err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-		resp, err := f.srv.Call(ctx, &opts)
-		return shouldRetry(ctx, resp, err)
-	}); err != nil {
+	if err := f.deleteOnce(ctx, &opts); err != nil {
 		return err
 	}
 	if dir == "" {
@@ -1689,6 +1727,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	newObj := srcObj.clone()
 	newObj.remote = remote
 	newObj.fs = f
+	newObj.name, newObj.parentId = f.opt.Enc.FromStandardName(dstLeaf), directoryID
 	return newObj, nil
 }
 
@@ -1859,10 +1898,7 @@ func (o *Object) Remove(ctx context.Context) error {
 		return err
 	}
 	opts := rest.Opts{Method: "DELETE", Path: "/api/v1/files/" + o.id, NoResponse: true}
-	return o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
-		resp, err := o.fs.srv.Call(ctx, &opts)
-		return shouldRetry(ctx, resp, err)
-	})
+	return o.fs.deleteOnce(ctx, &opts)
 }
 
 // PublicLink adds a "readable by anyone with link" permission on the given file or folder.
@@ -1931,16 +1967,20 @@ var errContentChanged = errors.New("teldrive: file content changed during read")
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.ReadCloser, err error) {
 	var resp *http.Response
 
-	fs.FixRangeOption(options, o.size)
+	// An upload may replace the fields of o at any time.
+	o.mu.Lock()
+	id, name, size, hash := o.id, o.name, o.size, o.hash
+	o.mu.Unlock()
+	fs.FixRangeOption(options, size)
 
 	opts := rest.Opts{
 		Method:  "GET",
-		Path:    fmt.Sprintf("/api/v1/files/%s/content", o.id),
+		Path:    fmt.Sprintf("/api/v1/files/%s/content", id),
 		Options: options,
 	}
 	// "." and ".." would be resolved as path segments by proxies.
-	if o.name != "" && o.name != "." && o.name != ".." {
-		opts.Path += "/" + url.PathEscape(o.name)
+	if name != "" && name != "." && name != ".." {
+		opts.Path += "/" + url.PathEscape(name)
 	}
 	var requestRange string
 	for _, option := range options {
@@ -1951,11 +1991,9 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	// The server's content ETag is the quoted content hash; generation ETags
 	// of hash-less files also move on metadata edits, so those stay unbound.
 	var expected string
-	o.mu.Lock()
-	if o.hash != "" {
-		expected = `"` + o.hash + `"`
+	if hash != "" {
+		expected = `"` + hash + `"`
 	}
-	o.mu.Unlock()
 	if requestRange != "" && expected != "" {
 		opts.ExtraHeaders = map[string]string{"If-Range": expected}
 	}
@@ -1967,7 +2005,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		if resp != nil {
 			status = resp.StatusCode
 		}
-		fs.Debugf(o.fs, "open range: file %s, range %q, status %d, cause %s", o.id, requestRange, status, logCause(err))
+		fs.Debugf(o.fs, "open range: file %s, range %q, status %d, cause %s", id, requestRange, status, logCause(err))
 	}()
 
 	err = o.fs.openPacer.CallRetryAfter(ctx, func() (bool, error) {
@@ -1982,7 +2020,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		_ = resp.Body.Close()
 		return nil, err
 	}
-	if err := validateRangeResponse(resp, requestRange, o.size, expected == ""); err != nil {
+	if err := validateRangeResponse(resp, requestRange, size, expected == ""); err != nil {
 		_ = resp.Body.Close()
 		return nil, err
 	}
@@ -2012,7 +2050,7 @@ func checkContentVersion(resp *http.Response, expected, requestRange string) err
 // different complete size means the content changed.
 func validateRangeResponse(resp *http.Response, requestRange string, size int64, hashless bool) error {
 	if served := servedSize(resp); hashless && size >= 0 && served >= 0 && served != size {
-		return fserrors.NoRetryError(errContentChanged)
+		return fserrors.NoRetryError(fmt.Errorf("%w: %d bytes, expected %d", errContentChanged, served, size))
 	}
 	if requestRange == "" {
 		// A truthful but short Content-Length would otherwise end in a clean EOF.

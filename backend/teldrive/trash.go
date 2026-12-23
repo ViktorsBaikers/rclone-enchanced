@@ -2,6 +2,7 @@ package teldrive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -89,11 +90,20 @@ func (f *Fs) restoreFile(ctx context.Context, fileID string) (*api.FileInfo, err
 	}
 	var file api.FileInfo
 	var resp *http.Response
+	unknown := false
 	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &file)
+		unknown = unknown || outcomeUnknown(resp, callErr)
 		return shouldRetry(ctx, resp, callErr)
 	})
+	if unknown && errors.Is(err, fs.ErrorObjectNotFound) {
+		// The server restores only trashed entries, so an earlier attempt
+		// without an answer may have worked.
+		if info, infoErr := f.getFileByID(ctx, fileID); infoErr == nil && info.Status == "active" {
+			return info, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -109,10 +119,7 @@ func (f *Fs) purgeFile(ctx context.Context, fileID string) error {
 		Path:       "/api/v1/files/" + fileID + "/purge",
 		NoResponse: true,
 	}
-	return f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-		resp, err := f.srv.Call(ctx, &opts)
-		return shouldRetry(ctx, resp, err)
-	})
+	return f.deleteOnce(ctx, &opts)
 }
 
 // listTopLevelTrash walks only the active directory tree. Trashed children of

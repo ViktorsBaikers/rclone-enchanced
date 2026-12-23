@@ -22,6 +22,7 @@ features:
 - DirCacheFlush
 - DirMove
 - ListP
+- ListR
 - Move
 - OpenChunkWriter
 - PublicLink

@@ -201,7 +201,7 @@ rclone backend purge remote: FILE_ID
 
 ### Option notes
 
-- `page_size` accepts 1 to 2000 and defaults to 200. A value below 1 uses
+- `page_size` accepts 1 to 2000 and defaults to 2000. A value below 1 uses
   100; a value above 2000, the server maximum, is reduced to 2000.
 - `no_pool` is accepted for compatibility with the upstream TelDrive rclone
   build and has no effect.
@@ -305,8 +305,8 @@ Files larger than this will be uploaded in multiple chunks. The chunk size
 is automatically aligned to the nearest 16 MiB multiple (the BLAKE3 tree
 hash block size) for optimal hashing performance.
 
-Larger chunk sizes reduce the number of API calls but use more memory
-during uploads (one chunk is buffered per concurrent upload stream).
+Larger chunk sizes reduce the number of API calls. Uploads of unknown size
+use more memory with them: one chunk is buffered per concurrent upload stream.
 Minimum: 64 MiB, Maximum: 1984 MiB.
 
 
@@ -347,7 +347,7 @@ Properties:
 - Config:      page_size
 - Env Var:     RCLONE_TELDRIVE_PAGE_SIZE
 - Type:        int
-- Default:     200
+- Default:     2000
 
 #### --teldrive-upload-host
 
@@ -410,8 +410,8 @@ Here are the Advanced options specific to teldrive (Tel Drive).
 Number of chunks to upload in parallel per file.
 
 Higher concurrency can speed up large file uploads at the cost of
-more memory usage and potential rate-limiting. Each concurrent upload
-buffers one chunk in memory.
+potential rate-limiting. For an upload of unknown size each concurrent
+stream also buffers one chunk in memory.
 
 
 Properties:
