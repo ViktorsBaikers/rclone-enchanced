@@ -415,10 +415,10 @@ func (vfs *VFS) shutdownCache() {
 	if vfs.cancelCache != nil {
 		vfs.cancelCache()
 		vfs.cancelCache = nil
-		// Background reconciliations end with the cache context; none may
-		// write after the cache root is released.
+		// Background reconciliations and syncs end with the cache context;
+		// none may write after the cache root is released.
 		if vfs.cache != nil {
-			vfs.cache.WaitGuardedReconcile()
+			vfs.cache.Wait()
 		}
 	}
 	if vfs.releaseCacheRoot != nil {

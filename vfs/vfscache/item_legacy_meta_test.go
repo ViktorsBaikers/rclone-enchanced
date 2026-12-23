@@ -35,7 +35,7 @@ func TestItemReloadLegacyDirtyMetadata(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		cancel()
-		c.WaitGuardedReconcile()
+		c.Wait()
 		require.NoError(t, c.CleanUp())
 	})
 

@@ -31,7 +31,7 @@ func newWrappedCache(t *testing.T, wrap func(fs.Fs) fs.Fs, writeBack time.Durati
 	c.syncDelay = time.Hour // the tests that need this sync set it
 	t.Cleanup(func() {
 		cancel()
-		c.WaitGuardedReconcile()
+		c.Wait()
 	})
 	return r, c
 }

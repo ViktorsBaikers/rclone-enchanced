@@ -135,7 +135,7 @@ func (p *powerCuts) restart(image string, use func(c *Cache)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c, err := New(ctx, p.c.fremote, &opt, addVirtual)
 	require.NoError(t, err)
-	defer c.WaitGuardedReconcile()
+	defer c.Wait()
 	defer cancel()
 	if use != nil {
 		use(c)
@@ -405,7 +405,7 @@ func TestCloseWaitsForBackgroundSync(t *testing.T) {
 	}
 	<-started
 	cancel()
-	c.WaitGuardedReconcile()
+	c.Wait()
 	assert.Equal(t, calls.Load(), ended.Load())
 	assert.Less(t, calls.Load(), int32(4), "one file has two syncs")
 }

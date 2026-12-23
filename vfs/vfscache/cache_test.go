@@ -154,7 +154,7 @@ func newTestCacheOpt(t *testing.T, opt vfscommon.Options) (r *fstest.Run, c *Cac
 
 	t.Cleanup(func() {
 		cancel()
-		c.WaitGuardedReconcile()
+		c.Wait()
 		err := c.CleanUp()
 		require.NoError(t, err)
 		assertPathNotExist(t, c.root)

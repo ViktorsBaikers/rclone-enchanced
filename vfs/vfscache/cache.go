@@ -62,7 +62,8 @@ type Cache struct {
 	localFn    func(remote string, size int64) error // if set, adds a local-only overlay entry
 	localRmFn  func(remote string)                   // if set, drops a local-only overlay entry
 
-	reconcileWG   sync.WaitGroup     // background guarded reconciliations and syncs
+	reconcileWG   sync.WaitGroup     // background guarded reconciliations
+	syncWG        sync.WaitGroup     // syncer
 	syncMu        sync.Mutex         // protects toSync
 	toSync        map[*Item]struct{} // new files to sync in the background
 	syncKick      chan struct{}      // toSync has items
@@ -186,7 +187,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c.cond = sync.Cond{L: &c.mu}
 
 	go c.cleaner(ctx)
-	c.reconcileWG.Go(func() { c.syncer(ctx) })
+	c.syncWG.Go(func() { c.syncer(ctx) })
 
 	return c, nil
 }
@@ -609,10 +610,17 @@ func (c *Cache) syncer(ctx context.Context) {
 	}
 }
 
-// WaitGuardedReconcile waits for background guarded reconciliations and syncs,
-// which end once the cache context is cancelled.
+// WaitGuardedReconcile waits for background guarded reconciliations, which
+// end once the cache context is cancelled.
 func (c *Cache) WaitGuardedReconcile() {
 	c.reconcileWG.Wait()
+}
+
+// Wait waits for all background work which writes to the cache, after its
+// context was cancelled.
+func (c *Cache) Wait() {
+	c.reconcileWG.Wait()
+	c.syncWG.Wait()
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.

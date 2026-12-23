@@ -1162,7 +1162,7 @@ func b2OwnedCache(t *testing.T, root, endpoint string) (context.Context, *Cache)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		cancel()
-		c.WaitGuardedReconcile()
+		c.Wait()
 	})
 	return ctx, c
 }
