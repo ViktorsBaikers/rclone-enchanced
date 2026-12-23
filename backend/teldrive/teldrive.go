@@ -1190,6 +1190,7 @@ func (f *Fs) moveFileToParent(ctx context.Context, id, destinationID string) err
 		Method:       "POST",
 		Path:         "/api/v1/files/" + id + "/move",
 		ExtraHeaders: map[string]string{"Idempotency-Key": uuid.NewString()},
+		NoResponse:   true,
 	}
 	move := api.MoveFileRequest{ParentId: requestParentID(destinationID), ConflictPolicy: "fail"}
 	return f.pacer.CallRetryAfter(ctx, func() (bool, error) {
