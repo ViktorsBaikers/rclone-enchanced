@@ -50,7 +50,7 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 	// Data whose metadata is unreadable is not listed until it is known to be the only copy.
 	if !unknown {
 		if err = item.c.AddVirtual(name, size, false); err != nil {
-			return false, fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
+			fs.Errorf(name, "vfs cache: failed to add virtual dir entry: %v", err) // the next try does it
 		}
 	}
 	// A separate handle: the real upload is queued under item.writeBackID once the lookup succeeds.

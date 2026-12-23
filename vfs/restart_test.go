@@ -630,3 +630,27 @@ func TestKillDuringDirRename(t *testing.T) {
 		}
 	}
 }
+
+// If the remote does not answer at the start, a file whose missing parts have to
+// come from there is still queued.
+func TestStartWithoutAnswerKeepsQueue(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "d/f", strings.Repeat("o", 1000))
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "open" || op == "lookup" || op == "list" && f.lists.Load() == 1 {
+			return fs.ErrorPermissionDenied // which nobody tries again
+		}
+		return nil
+	}
+	mustWrite(t, v, "d/f", os.O_WRONLY, "new") // the rest can not be read
+	f.lists.Store(1)
+	v = restartVFS(t, v)
+	f.hook = nil
+	require.Eventually(t, func() bool { // the lookup is a task of its own in the queue
+		for _, queued := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
+			_ = v.cache.QueueSetExpiry(queued.ID, time.Now(), 0)
+		}
+		return !v.cache.Item("d/f").IsDirty()
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, "new"+strings.Repeat("o", 997), getRemote(t, r, "d/f"))
+}
