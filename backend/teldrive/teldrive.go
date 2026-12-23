@@ -248,20 +248,20 @@ type Options struct {
 // It manages the connection to the TelDrive API, directory cache,
 // rate-limiting pacers, and per-remote configuration.
 type Fs struct {
-	root      string       // Root path on this remote
-	name      string       // Name of this remote in the config
-	opt       Options      // Backend configuration
-	features  *fs.Features // Optional feature flags for this backend
-	srv       *rest.Client // HTTP client for API calls
-	pacer     *fs.Pacer    // Rate limiter for metadata API requests
-	sseSrv    *rest.Client // Ordered event stream has its own deadlines
-	sseClock  sseClock
-	userId    int64              // Authenticated user ID from session
-	dirCache  *dircache.DirCache // Cached directory tree for fast path resolution
-	guarded   *guardedIncarnation
-	dirMove   *atomic.Pointer[unknownDirMove]           // last DirMove to this remote that failed
-	fileMoves *sync.Map                                 // id of a file whose last Move failed to its *unknownDirMove
-	listWait  func(context.Context, time.Duration) bool // nil waits on a timer; tests inject
+	root     string       // Root path on this remote
+	name     string       // Name of this remote in the config
+	opt      Options      // Backend configuration
+	features *fs.Features // Optional feature flags for this backend
+	srv      *rest.Client // HTTP client for API calls
+	pacer    *fs.Pacer    // Rate limiter for metadata API requests
+	sseSrv   *rest.Client // Ordered event stream has its own deadlines
+	sseClock sseClock
+	userId   int64              // Authenticated user ID from session
+	dirCache *dircache.DirCache // Cached directory tree for fast path resolution
+	guarded  *guardedIncarnation
+	dirMove  *atomic.Pointer[unknownDirMove]           // last DirMove to this remote that failed
+	moves    *sync.Map                                 // id of a file whose last Move failed to its *unknownDirMove
+	listWait func(context.Context, time.Duration) bool // nil waits on a timer; tests inject
 
 	// Separate pacers, so a slow or throttled metadata call cannot stall
 	// reads or part uploads. --max-connections applies to each pacer.
@@ -548,7 +548,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		partPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
-		fileMoves: new(sync.Map),
+		moves:     new(sync.Map),
 	}
 
 	f.root = strings.Trim(root, "/")
@@ -1083,7 +1083,7 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (o fs.Object, err err
 // ago and left it under its temporary name, so that a retry can go on.
 func (f *Fs) partlyMovedObject(ctx context.Context, remote string) (o fs.Object, err error) {
 	srcPath := path.Join(f.root, remote)
-	f.fileMoves.Range(func(_, value any) bool {
+	f.moves.Range(func(_, value any) bool {
 		move := value.(*unknownDirMove)
 		if move.srcPath != srcPath || move.expired(ctx) {
 			return true
@@ -1748,7 +1748,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		srcPath: path.Join(srcObj.fs.root, src.Remote()), id: srcObj.id,
 		srcDirectoryID: srcParentID, srcLeaf: srcLeaf, dstDirectoryID: directoryID, dstLeaf: dstLeaf,
 	}
-	if last, ok := srcObj.fs.fileMoves.Load(srcObj.id); ok {
+	if last, ok := srcObj.fs.moves.Load(srcObj.id); ok {
 		// An earlier attempt can have left it anywhere on its way.
 		_, parentID, leaf, ok, err := last.(*unknownDirMove).partLocation(ctx, f)
 		if err != nil {
@@ -1761,9 +1761,9 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	err = f.moveTo(ctx, srcObj.id, srcLeaf, dstLeaf, srcParentID, directoryID)
 	if err != nil {
 		move.failedAt = time.Now()
-		srcObj.fs.fileMoves.Store(srcObj.id, move)
+		srcObj.fs.moves.Store(srcObj.id, move)
 	} else {
-		srcObj.fs.fileMoves.Delete(srcObj.id)
+		srcObj.fs.moves.Delete(srcObj.id)
 	}
 	// A file move changes no directory alias; only both parents' fences move.
 	// A failed move may still have changed either parent.

@@ -52,7 +52,7 @@ func newUploadTestObject(t *testing.T, handler http.HandlerFunc) *Object {
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
 		partPacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
-		fileMoves: new(sync.Map),
+		moves:     new(sync.Map),
 	}
 	f.srv = rest.NewClient(server.Client()).SetRoot(server.URL).SetErrorHandler(errorHandler)
 	f.dirCache = dircache.New("", rootID, f)
