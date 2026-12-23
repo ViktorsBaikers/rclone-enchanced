@@ -70,6 +70,8 @@ type Cache struct {
 	toSync        map[*Item]struct{} // new files to sync in the background
 	syncKick      chan struct{}      // toSync has items
 	syncDelay     time.Duration      // how long to collect items
+	reserveMu     sync.Mutex         // protects the reserve file
+	hasCleaner    atomic.Bool        // the cleaner runs
 	mu            sync.Mutex         // protects the following variables
 	cond          sync.Cond          // cond lock for synchronous cache cleaning
 	item          map[string]*Item   // files/directories in the cache
@@ -223,6 +225,10 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c.kick = make(chan struct{}, 1)
 	c.cond = sync.Cond{L: &c.mu}
 
+	c.reserveMu.Lock()
+	c._fillReserve()
+	c.reserveMu.Unlock()
+	c.hasCleaner.Store(true)
 	go c.cleaner(ctx)
 	c.syncWG.Go(func() { c.syncer(ctx) })
 
@@ -273,6 +279,62 @@ const metaTmpDir = "#vfsMetaTmp"
 
 // movePrefix starts the name of the record of a move, see Item._recordMove.
 const movePrefix = "move-"
+
+// The metadata of changed files must be saved on a full disk too, or they can be
+// neither read nor uploaded. So this file keeps some space for that. finishSaves
+// removes it at the start, which makes room for the reload.
+const (
+	reserveFile = ".reserve"
+	reserveSize = 1 << 20
+	reserveStep = 64 << 10
+)
+
+// withReserve runs save, which writes a small file. If the disk is full it does
+// that with space from the reserve.
+func (c *Cache) withReserve(save func() error) error {
+	err := save()
+	if !fserrors.IsErrNoSpace(err) {
+		return err
+	}
+	c.reserveMu.Lock()
+	defer c.reserveMu.Unlock()
+	osPath := filepath.Join(c.metaTmp, reserveFile)
+	for fserrors.IsErrNoSpace(err) {
+		fi, statErr := os.Stat(osPath)
+		if statErr != nil || fi.Size() == 0 {
+			return err
+		}
+		if truncErr := os.Truncate(osPath, max(0, fi.Size()-reserveStep)); truncErr != nil {
+			return errors.Join(err, truncErr)
+		}
+		err = save()
+	}
+	c._fillReserve()
+	return err
+}
+
+// _fillReserve makes the reserve as large as it should be, or as the disk allows.
+//
+// Call with reserveMu held.
+func (c *Cache) _fillReserve() {
+	osPath := filepath.Join(c.metaTmp, reserveFile)
+	if fi, err := os.Stat(osPath); err == nil && fi.Size() >= reserveSize {
+		return
+	}
+	err := createDir(c.metaTmp)
+	if err == nil {
+		var out *os.File
+		if out, err = file.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+			for fi, statErr := out.Stat(); err == nil && statErr == nil && fi.Size() < reserveSize; fi, statErr = out.Stat() {
+				_, err = out.Write(make([]byte, 4096))
+			}
+			err = errors.Join(err, out.Close())
+		}
+	}
+	if err != nil {
+		fs.Debugf(c.fremote, "vfs cache: no full reserve for metadata: %v", err)
+	}
+}
 
 // finishSaves finishes the moves which a crash interrupted and removes
 // interrupted saves, whose target was never replaced.
@@ -1296,11 +1358,11 @@ func (c *Cache) reload(ctx context.Context) error {
 
 // KickCleaner kicks cache cleaner upon out of space situation
 //
-// This does nothing when the cleaner is disabled. Only the cleaner clears the
-// out of space condition, so with no cleaner running the wait below would never
-// return.
+// This does nothing when the cleaner is disabled or not running yet, as while
+// the cache reloads. Only the cleaner clears the out of space condition, so with
+// no cleaner running the wait below would never return.
 func (c *Cache) KickCleaner() {
-	if c.opt.CachePollInterval <= 0 {
+	if c.opt.CachePollInterval <= 0 || !c.hasCleaner.Load() {
 		return
 	}
 
@@ -1630,6 +1692,10 @@ func (c *Cache) clean(kicked bool) {
 		c.purgeClean()
 		c.retryFailedResets()
 	}
+
+	c.reserveMu.Lock()
+	c._fillReserve()
+	c.reserveMu.Unlock()
 
 	// Was kicked?
 	if kicked {

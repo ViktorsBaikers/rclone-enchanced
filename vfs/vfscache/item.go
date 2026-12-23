@@ -333,6 +333,20 @@ func (item *Item) _save() (err error) {
 	return item._saveSynced(item._mustSync())
 }
 
+// _saveUnchanged is _save for when a file is opened or closed. If a program has
+// not written to it, the metadata on the disk is still right, so a full disk does
+// not matter. The next change saves first.
+//
+// call with the lock held
+func (item *Item) _saveUnchanged() error {
+	err := item._save()
+	if item.info.Dirty && !item.modified && fserrors.IsErrNoSpace(err) {
+		fs.Logf(item.name, "vfs cache: using the file without saving its metadata: %v", err)
+		return nil
+	}
+	return err
+}
+
 // _replacesRemote reports whether an upload of the item can replace a file on
 // the remote. A new file can not.
 //
@@ -445,6 +459,15 @@ func (item *Item) _saveSynced(sync bool) (err error) {
 //
 // call with the lock held
 func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
+	err = item.c.withReserve(func() error {
+		tmp, err = item._writeInfoOnce(info, sync)
+		return err
+	})
+	return tmp, err
+}
+
+// call with the lock held
+func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 	if err = createDir(item.c.metaTmp); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
 	}
@@ -898,7 +921,7 @@ func (item *Item) _createFile(osPath string) (err error) {
 	}
 	item.fd = fd
 
-	err = item._save()
+	err = item._saveUnchanged()
 	if err != nil {
 		closeErr := item.fd.Close()
 		if closeErr != nil {
@@ -1227,6 +1250,12 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// until the VFS callback returns.
 	item.info.Dirty, item.info.Distrusted = false, nil
 	err = item._save()
+	diskFull := fserrors.IsErrNoSpace(err) && !item.guardActive
+	if diskFull {
+		// The file is on the remote, so the cache can do without it.
+		item._removeMeta("uploaded with a full disk")
+		err = nil
+	}
 	item.info.Dirty = true
 	item.admissionUnsaved = true // a write from now on must save the flag first
 	if err != nil {
@@ -1261,6 +1290,10 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	item.admissionUnsaved = false
 	item.incompleteLogged = false
 	// Clean metadata was committed before exposing the result.
+	if diskFull && item.opens == 0 {
+		item.info.clean()
+		item._removeFile("uploaded with a full disk")
+	}
 
 	return nil
 }
@@ -1431,7 +1464,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 
 	// save the metadata once more since it may be dirty
 	// after the downloader
-	checkErr(item._save())
+	checkErr(item._saveUnchanged())
 
 	// if the item hasn't been changed but has been completed then
 	// set the modtime from the object otherwise set it from the info
