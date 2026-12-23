@@ -42,6 +42,7 @@ type Dir struct {
 	listing *dirRead
 	seen    bool                 // the root was listed and the VFS did not remove it since
 	own     map[string]time.Time // when the VFS last changed an entry on the remote - may be nil
+	missing bool                 // the missing root was logged
 	forgot  time.Time            // when own was last forgotten; an older listing is not used
 
 	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
@@ -594,7 +595,10 @@ func (d *Dir) _readDir() (err error) {
 			// Not the cause: a mount would translate it to ENOENT, which
 			// programs take for a deletion. Logging d would lock d.mu again.
 			err = errRootMissing
-			fs.Errorf(nil, "Dir.ReadDir failed: %v", err)
+			if !d.missing { // a scan of the mount would log it for every folder
+				fs.Errorf(nil, "Dir.ReadDir failed: %v", err)
+			}
+			d.missing = true
 		}
 		return err
 	} else {

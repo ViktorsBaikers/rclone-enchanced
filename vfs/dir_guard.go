@@ -161,6 +161,7 @@ func (d *Dir) _readDirRetry() error {
 // error, not an empty folder, until the VFS removes it. Without real folders a
 // root goes missing with its last file. Call with d.mu held.
 func (d *Dir) _sawRoot() {
+	d.missing = false
 	d.seen = d.parent == nil && d.f.Features().CanHaveEmptyDirectories
 }
 

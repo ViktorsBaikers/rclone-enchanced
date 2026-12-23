@@ -313,7 +313,7 @@ func TestKnownRootIsNotEmptyAfterError(t *testing.T) {
 				require.NotErrorIs(t, err, ENOENT)
 			}
 			fs.SetLogger(slog.Default().Handler())
-			require.Contains(t, logged.String(), "Dir.ReadDir failed: root folder of the mount is missing on the server")
+			require.Equal(t, 1, strings.Count(logged.String(), "Dir.ReadDir failed: root folder of the mount is missing on the server"))
 			c.replace(b3VFSNestedRows(false)...)
 			c.fail(tc.parent, http.StatusForbidden)
 			_, err := v.ReadDir("")
