@@ -42,17 +42,10 @@ func (fh *RWFileHandle) Unlock() error {
 
 func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	defer log.Trace(f.Path(), "")("err=%v", &err)
-	// get an item to represent this from the cache
-	item := d.vfs.cache.Item(f.CachePath())
-
-	exists := f.exists() || (item.Exists() && !item.WrittenBack())
-
-	// if O_CREATE and O_EXCL are set and if path already exists, then return EEXIST
-	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {
-		return nil, EEXIST
+	item, exists, err := f.handleItem(flags)
+	if err != nil {
+		return nil, err
 	}
-
-	item = d.vfs.cache.HandleItem(f.CachePath(), f, flags&os.O_CREATE != 0 && !exists)
 	fh = &RWFileHandle{
 		file:  f,
 		d:     d,
@@ -81,6 +74,26 @@ func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	}
 
 	return fh, nil
+}
+
+// handleItem gets the cache item for a new handle of f. It also returns whether
+// the file exists.
+func (f *File) handleItem(flags int) (item *vfscache.Item, exists bool, err error) {
+	// With the lock held the path does not change before the handle has its item
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.gone {
+		return nil, false, ESTALE
+	}
+	cache, name := f.d.vfs.cache, f._cachePath()
+	item = cache.Item(name)
+	exists = f.o != nil || (item.Exists() && !item.WrittenBack())
+
+	// if O_CREATE and O_EXCL are set and if path already exists, then return EEXIST
+	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {
+		return nil, true, EEXIST
+	}
+	return cache.HandleItem(name, f, flags&os.O_CREATE != 0 && !exists), exists, nil
 }
 
 // readOnly returns whether flags say fh is read only

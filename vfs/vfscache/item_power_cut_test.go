@@ -8,6 +8,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,13 +31,14 @@ type powerCuts struct {
 	images []string
 	syncs  int
 	mu     sync.Mutex // a delayed save syncs too
-	first  int        // the first image with synced data
 	dirs   []string   // the directories that were synced
+	off    bool       // a restarted cache syncs too
 }
 
 type syncedData struct {
-	fi   os.FileInfo
-	body []byte
+	fi    os.FileInfo
+	body  []byte
+	image int // the first image with this data
 }
 
 func watchPowerCuts(t *testing.T, c *Cache) *powerCuts {
@@ -45,6 +47,9 @@ func watchPowerCuts(t *testing.T, c *Cache) *powerCuts {
 	fsync = func(f *os.File) error {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		if p.off {
+			return nil
+		}
 		p.syncs++
 		fi, err := f.Stat()
 		if err != nil {
@@ -55,10 +60,7 @@ func watchPowerCuts(t *testing.T, c *Cache) *powerCuts {
 			if err != nil {
 				return err
 			}
-			if p.synced == nil {
-				p.first = len(p.images)
-			}
-			p.synced = append(p.synced, syncedData{fi: fi, body: body})
+			p.synced = append(p.synced, syncedData{fi: fi, body: body, image: len(p.images)})
 		}
 		if fi.IsDir() {
 			p.dirs = append(p.dirs, f.Name())
@@ -116,6 +118,13 @@ func (p *powerCuts) image() {
 // restart starts a cache on an image and lets it upload what it finds.
 func (p *powerCuts) restart(image string, use func(c *Cache)) {
 	t := p.t
+	setOff := func(off bool) {
+		p.mu.Lock()
+		p.off = off
+		p.mu.Unlock()
+	}
+	setOff(true)
+	defer setOff(false)
 	previous := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(image))
 	defer func() { require.NoError(t, config.SetCacheDir(previous)) }()
@@ -235,6 +244,7 @@ func TestPowerCutWhileRenaming(t *testing.T) {
 				r.WriteObject(context.Background(), "d/f", older, time.Now())
 				obj, err := c.fremote.NewObject(context.Background(), "d/f")
 				require.NoError(t, err)
+				p := watchPowerCuts(t, c)
 				if target != "remote" {
 					item, _ := c.get("d/f")
 					require.NoError(t, item.Open(obj))
@@ -253,15 +263,12 @@ func TestPowerCutWhileRenaming(t *testing.T) {
 				if !open {
 					require.NoError(t, item.Close(nil))
 				}
-				p := watchPowerCuts(t, c)
+				p.dirs = nil
 				require.NoError(t, c.Rename("tmp/g", "d/f", nil))
 				p.cut()
-				assert.Contains(t, p.dirs, c.toOSPath("d"))
-				assert.Contains(t, p.dirs, c.toOSPathMeta("d"))
-				if target != "remote" {
-					// The old data is gone before there is new metadata.
-					assert.Equal(t, c.toOSPath("d"), p.dirs[0])
-				}
+				// The record is there before the data moves, and the data is
+				// before there is new metadata.
+				assert.Equal(t, []string{c.metaTmp, c.toOSPath("d"), c.toOSPathMeta("d")}, p.dirs)
 				if open {
 					_, err = item.WriteAt([]byte("new"), 0)
 					require.NoError(t, err)
@@ -270,8 +277,10 @@ func TestPowerCutWhileRenaming(t *testing.T) {
 				}
 				assert.Empty(t, keptData(t, c.root))
 
+				first := slices.IndexFunc(p.synced, func(s syncedData) bool { return string(s.body) == newer })
+				require.GreaterOrEqual(t, first, 0)
 				for i, image := range p.images {
-					if i < p.first {
+					if i < p.synced[first].image {
 						continue // the new file was not synced before the rename
 					}
 					r.WriteObject(context.Background(), "d/f", older, time.Now())
@@ -371,4 +380,55 @@ func TestFailedRenameKeepsBothFiles(t *testing.T) {
 	}, 10*time.Second, time.Millisecond)
 	assert.Equal(t, "changes of f", readRemote(t, r, "f"))
 	assert.Equal(t, "changes of g", readRemote(t, r, "g"))
+}
+
+// A start after a crash at any step of a rename over another file finds the
+// file under the new name and sends it.
+func TestCrashWhileRenaming(t *testing.T) {
+	const older, newer = "old changes which are longer", "new contents"
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	p := watchPowerCuts(t, c)
+	for name, body := range map[string]string{"d/f": older, "tmp/g": newer} {
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte(body), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Sync())
+		require.NoError(t, item.Close(nil))
+	}
+	item, _ := c.get("tmp/g")
+	item.mu.Lock()
+	record, err := item._recordMove("tmp/g", "d/f", false)
+	item.mu.Unlock()
+	require.NoError(t, err)
+	rel, err := filepath.Rel(config.GetCacheDir(), record)
+	require.NoError(t, err)
+	p.images = nil
+	p.cut()
+	assert.FileExists(t, filepath.Join(p.images[0], rel))
+	require.NoError(t, os.Rename(c.toOSPath("tmp/g"), c.toOSPath("d/f")))
+	p.cut()
+	require.NoError(t, os.Remove(c.toOSPathMeta("tmp/g")))
+	p.cut()
+	body, err := os.ReadFile(record)
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(record, c.toOSPathMeta("d/f")))
+	p.cut()
+	for i, image := range p.images {
+		p.restart(image, nil)
+		assert.Equal(t, newer, readRemote(t, r, "d/f"), "crash %d", i)
+		assert.Empty(t, readRemote(t, r, "tmp/g"))
+		assert.Empty(t, keptData(t, image))
+		_, err = os.Stat(filepath.Join(image, rel))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		require.NoError(t, r.Fremote.Mkdir(context.Background(), "d"))
+		require.NoError(t, os.Remove(filepath.Join(r.Fremote.Root(), "d/f")))
+	}
+
+	// Half a record is one of a rename that has not begun.
+	image := p.images[3]
+	require.NoError(t, os.WriteFile(filepath.Join(image, rel), body[:len(body)/2], 0o600))
+	p.restart(image, nil)
+	_, err = os.Stat(filepath.Join(image, rel))
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }

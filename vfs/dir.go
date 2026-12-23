@@ -369,7 +369,7 @@ func (d *Dir) _age(when time.Time) (age time.Duration, stale bool) {
 
 // renameTree renames the directories under this directory
 //
-// path should be the desired path
+// path should be the desired path. The files keep theirs, see File.renameDir.
 func (d *Dir) renameTree(dirPath string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -384,13 +384,12 @@ func (d *Dir) renameTree(dirPath string) {
 		d.entry = fs.NewDirCopy(d.vfs.ctx, d.entry).SetRemote(dirPath)
 	}
 
-	// Do the same to any child directories and files
+	// Do the same to any child directories
 	for leaf, node := range d.items {
 		switch x := node.(type) {
 		case *Dir:
 			x.renameTree(path.Join(dirPath, leaf))
 		case *File:
-			x.renameDir(dirPath)
 		default:
 			panic("bad dir entry")
 		}
@@ -405,6 +404,15 @@ func (d *Dir) renameTree(dirPath string) {
 // The caller must move the entry between the old and the new parent's
 // directory entries itself, holding each parent's lock as it does so.
 func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
+	files := make(map[*File]struct{})
+	addFiles := func(d *Dir) {
+		for _, node := range d.items {
+			if f, ok := node.(*File); ok {
+				files[f] = struct{}{}
+			}
+		}
+	}
+	d.walk(addFiles) // before some are forgotten, which may be open
 	d.ForgetAll()
 
 	modTime := fsDir.ModTime(d.vfs.ctx)
@@ -422,9 +430,13 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
 	d.mu.Unlock()
 
 	// Rename any remaining items in the tree that we couldn't forget
-	d.renameTree(d.path)
+	d.renameTree(newPath)
+	d.walk(addFiles)
+	for f := range files {
+		f.renameDir(oldPath, newPath)
+	}
 
-	// Rename in the cache
+	// Rename the rest in the cache
 	if d.vfs.cache != nil && d.vfs.cache.DirExists(oldPath) {
 		if err := d.vfs.cache.DirRename(oldPath, newPath); err != nil {
 			fs.Infof(d, "Dir.Rename failed in Cache: %v", err)
@@ -453,9 +465,26 @@ func (d *Dir) addObject(node Node) {
 
 // addNode is addObject. changed says that the VFS has just changed the entry
 // on the remote, so that an older listing does not undo it.
+//
+// A file which has left the directory meanwhile is not added.
 func (d *Dir) addNode(node Node, changed bool) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	leaf := node.Name()
+	if f, ok := node.(*File); ok {
+		f.mu.RLock()
+		leaf = f.leaf
+		left := f.gone || f.d != d
+		f.mu.RUnlock()
+		if left {
+			return
+		}
+	}
+	d._addNode(leaf, node, changed)
+}
+
+// _addNode adds node as leaf. Call with d.mu held.
+func (d *Dir) _addNode(leaf string, node Node, changed bool) {
 	if changed {
 		d._ownChange(leaf)
 	}
@@ -472,7 +501,6 @@ func (d *Dir) addNode(node Node, changed bool) {
 	}
 	d.virtual[leaf] = vAdd
 	fs.Debugf(d.path, "Added virtual directory entry %v: %q", vAdd, leaf)
-	d.mu.Unlock()
 }
 
 // AddVirtual adds a virtual object of name and size to the directory
@@ -522,6 +550,31 @@ func (d *Dir) AddVirtual(leaf string, size int64, isDir bool) {
 // from a remote directory listing.
 func (d *Dir) delObject(leaf string) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	d._delObject(leaf)
+}
+
+// delNode is delObject for node, unless leaf is another node by now.
+func (d *Dir) delNode(leaf string, node Node) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if got, ok := d.items[leaf]; !ok || got == node {
+		d._delObject(leaf)
+	}
+}
+
+// dropNode removes f, which was removed or replaced, if it is still there.
+func (d *Dir) dropNode(f *File) {
+	leaf := f.Name()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.items[leaf] == Node(f) {
+		d._delObject(leaf)
+	}
+}
+
+// _delObject is delObject. Call with d.mu held.
+func (d *Dir) _delObject(leaf string) {
 	d._ownChange(leaf)
 	delete(d.items, leaf)
 	if d.virtual == nil {
@@ -532,7 +585,6 @@ func (d *Dir) delObject(leaf string) {
 	}
 	d.virtual[leaf] = vDel
 	fs.Debugf(d.path, "Added virtual directory entry %v: %q", vDel, leaf)
-	d.mu.Unlock()
 }
 
 // DelVirtual removes an object from the directory listing
@@ -1398,7 +1450,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	}
 
 	// Show moved - delete from old dir and add to new
-	d.delObject(oldLeaf)
+	d.delNode(oldLeaf, oldNode)
 	destDir.addNode(oldNode, true)
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Rename failed to set modtime on parent dir: %v", err)

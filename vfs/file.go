@@ -60,6 +60,7 @@ type File struct {
 	nwriters         atomic.Int32                    // len(writers)
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
+	gone             bool                            // removed or replaced, the path belongs to another file
 }
 
 // newFile creates a new File
@@ -195,11 +196,35 @@ func (f *File) Node() Node {
 	return f
 }
 
-// renameDir - call when parent directory has been renamed
-func (f *File) renameDir(dPath string) {
-	f.mu.Lock()
-	f.dPath = dPath
-	f.mu.Unlock()
+// renameDir - call when a directory above has been renamed from oldPath to
+// newPath
+func (f *File) renameDir(oldPath, newPath string) {
+	f.mu.RLock()
+	d, dPath, cachePath, gone := f.d, f.dPath, f._cachePath(), f.gone
+	f.mu.RUnlock()
+	rest, ok := strings.CutPrefix(dPath, oldPath)
+	if !ok || gone || rest != "" && rest[0] != '/' {
+		return
+	}
+	commit := func(swap func() error) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.d != d || f.dPath != dPath || f._cachePath() != cachePath {
+			return errors.New("file was renamed meanwhile")
+		}
+		err := swap()
+		f.dPath = newPath + rest
+		return err
+	}
+	var err error
+	if d.vfs.cache != nil {
+		err = d.vfs.cache.DirRenameFile(cachePath, path.Join(newPath+rest, path.Base(cachePath)), commit)
+	} else {
+		err = commit(func() error { return nil })
+	}
+	if err != nil {
+		fs.Infof(cachePath, "Dir.Rename failed in Cache: %v", err)
+	}
 }
 
 // applyPendingRename runs a previously set rename operation if there are no
@@ -227,7 +252,11 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	oldPendingRenameFun := f.pendingRenameFun
 	oldPath := f._cachePath()
 	newCacheName := f._fixCachePath(newName)
+	gone := f.gone
 	f.mu.RUnlock()
+	if gone {
+		return ESTALE
+	}
 
 	if features := d.Fs().Features(); features.Move == nil && features.Copy == nil {
 		err := fmt.Errorf("Fs %q can't rename files (no server-side Move or Copy)", d.Fs())
@@ -248,6 +277,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		}
 	}
 
+	delayed := false // the file has its new name already
 	renameCall := func(ctx context.Context) (err error) {
 		// chain rename calls if any
 		if oldPendingRenameFun != nil {
@@ -265,7 +295,11 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		// if o is nil then are writing the file so no need to rename the object
 		if o != nil {
 			if o.Remote() == newPath {
-				return nil // no need to rename
+				// no need to rename
+				if delayed {
+					return nil
+				}
+				return f.commitRename(destDir, newName, nil, func() error { return nil })
 			}
 
 			if d.vfs.cache != nil && oldPath != newPath {
@@ -287,58 +321,130 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 				return err
 			}
 		}
-		// Rename in the cache
-		if d.vfs.cache != nil {
-			if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture); err != nil {
-				fs.Errorf(f.Path(), "File.Rename failed in Cache: %v", err)
-				if newObject == nil {
-					return err // the file is only in the cache, under its old name
+		// Rename in the cache and update the node with the new details
+		fs.Debugf(f.Path(), "Updating file with %v %p", newObject, f)
+		commit := func(swap func() error) error {
+			finish := func() error {
+				err := swap()
+				if err == nil || newObject != nil {
+					f.pendingRenameFun = nil
 				}
+				return err
+			}
+			if !delayed {
+				return f.commitRename(destDir, newName, newObject, finish)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if newObject != nil {
+				f.o = newObject
+				f._setIsLink()
+			}
+			return finish()
+		}
+		if d.vfs.cache == nil {
+			return commit(func() error { return nil })
+		}
+		if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture, commit); err != nil {
+			fs.Errorf(f.Path(), "File.Rename failed in Cache: %v", err)
+			if newObject == nil {
+				return err // the file is only in the cache, under its old name
 			}
 		}
-		// Update the node with the new details
-		fs.Debugf(f.Path(), "Updating file with %v %p", newObject, f)
-		// f.rename(destDir, newObject)
-		f.mu.Lock()
-		if newObject != nil {
-			f.o = newObject
-			f._setIsLink()
-		}
-		f.pendingRenameFun = nil
-		f.mu.Unlock()
 		return nil
 	}
-
-	// rename the file object
-	dPath := destDir.Path()
-	f.mu.Lock()
-	oldDPath, oldLeaf := f.dPath, f.leaf
-	f.d = destDir
-	f.dPath = dPath
-	f.leaf = newName
-	writing := f._writingInProgress()
-	f.mu.Unlock()
 
 	// Delay the rename if not using RW caching. For the minimal case we
 	// need to look in the cache to see if caching is in use.
 	CacheMode := d.vfs.Opt.CacheMode
-	if writing &&
+	if f.writingInProgress() &&
 		(CacheMode < vfscommon.CacheModeMinimal ||
 			(CacheMode == vfscommon.CacheModeMinimal && !destDir.vfs.cache.Exists(oldPath))) {
 		fs.Debugf(oldPath, "File is currently open, delaying rename %p", f)
-		f.mu.Lock()
-		f.pendingRenameFun = renameCall
-		f.mu.Unlock()
-		return nil
+		delayed = true
+		return f.commitRename(destDir, newName, nil, func() error {
+			f.pendingRenameFun = renameCall
+			return nil
+		})
 	}
 
-	err := renameCall(ctx)
-	if err != nil {
-		f.mu.Lock()
-		f.d, f.dPath, f.leaf = d, oldDPath, oldLeaf
-		f.mu.Unlock()
+	return renameCall(ctx)
+}
+
+// commitRename runs swap, which renames f in the cache, with mu held and makes f
+// the entry newName of destDir in the same step. So at any time each file has
+// the cache item of its path, and the name leads to the old file or to the new
+// one.
+//
+// If the file has moved on the remote, to newObject, its name changes whatever
+// swap returns.
+func (f *File) commitRename(destDir *Dir, newName string, newObject fs.Object, swap func() error) error {
+	f.mu.RLock()
+	d, leaf := f.d, f.leaf
+	f.mu.RUnlock()
+	failed := false
+	if d != destDir {
+		d.delNode(leaf, f)
+		defer func() { // with the locks below released
+			if failed {
+				d.addObject(f)
+			}
+		}()
 	}
+	destDir.mu.Lock()
+	defer destDir.mu.Unlock()
+	replaced, _ := destDir.items[newName].(*File)
+	if replaced == f {
+		replaced = nil
+	}
+	if replaced != nil {
+		replaced.mu.Lock()
+		defer replaced.mu.Unlock()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.gone {
+		return ESTALE
+	}
+	stay := func() {}
+	if replaced != nil {
+		stay = replaced._leave()
+	}
+	err := swap()
+	if err != nil && newObject == nil {
+		stay()
+		failed = true
+		return err
+	}
+	if d == destDir && d.items[leaf] == Node(f) {
+		d._delObject(leaf)
+	}
+	f.d, f.dPath, f.leaf = destDir, destDir.path, newName
+	if newObject != nil {
+		f.o = newObject
+		f._setIsLink()
+	}
+	destDir._addNode(newName, f, true)
 	return err
+}
+
+// _leave notes that another file takes the name of f or that f is removed. From
+// then on f is what open handles have, and opening it again fails. stay undoes
+// it.
+//
+// Call both with lock held.
+func (f *File) _leave() (stay func()) {
+	pendingModTime := f.pendingModTime
+	f.size.Store(f._size())
+	if f.d.vfs.Opt.CacheMode >= vfscommon.CacheModeMinimal {
+		if item := f.d.vfs.cache.DirtyItem(f._cachePath()); item != nil {
+			if modTime, err := item.GetModTime(); err == nil {
+				f.pendingModTime = modTime
+			}
+		}
+	}
+	f.gone = true
+	return func() { f.gone, f.pendingModTime = false, pendingModTime }
 }
 
 // addWriter adds a write handle to the file
@@ -395,6 +501,10 @@ func (f *File) _roundModTime(modTime time.Time) time.Time {
 func (f *File) ModTime() (modTime time.Time) {
 	f.mu.RLock()
 	d, o, pendingModTime, virtualModTime := f.d, f.o, f.pendingModTime, f.virtualModTime
+	var dirty *vfscache.Item
+	if d.vfs.Opt.CacheMode >= vfscommon.CacheModeMinimal && !f.gone {
+		dirty = d.vfs.cache.DirtyItem(f._cachePath())
+	}
 	f.mu.RUnlock()
 
 	// Set the virtual modtime up for backends which don't support setting modtime
@@ -412,14 +522,12 @@ func (f *File) ModTime() (modTime time.Time) {
 		return d.ModTime()
 	}
 	// Read the modtime from a dirty item if it exists
-	if f.d.vfs.Opt.CacheMode >= vfscommon.CacheModeMinimal {
-		if item := f.d.vfs.cache.DirtyItem(f._cachePath()); item != nil {
-			modTime, err := item.GetModTime()
-			if err != nil {
-				fs.Errorf(f._path(), "ModTime: Item GetModTime failed: %v", err)
-			} else {
-				return f._roundModTime(modTime)
-			}
+	if dirty != nil {
+		modTime, err := dirty.GetModTime()
+		if err != nil {
+			fs.Errorf(f._path(), "ModTime: Item GetModTime failed: %v", err)
+		} else {
+			return f._roundModTime(modTime)
 		}
 	}
 	if !pendingModTime.IsZero() {
@@ -447,6 +555,15 @@ func nonNegative(i int64) int64 {
 func (f *File) Size() int64 {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f._size()
+}
+
+// _size returns the size of the file
+// use when lock is held
+func (f *File) _size() int64 {
+	if f.gone {
+		return f.size.Load()
+	}
 
 	// Read the size from a dirty item if it exists
 	if f.d.vfs.Opt.CacheMode >= vfscommon.CacheModeMinimal {
@@ -481,6 +598,9 @@ func (f *File) SetModTime(modTime time.Time) error {
 	}
 
 	f.pendingModTime = modTime
+	if f.gone {
+		return nil
+	}
 
 	// set the time of the file in the cache
 	if f.d.vfs.cache != nil && f.d.vfs.cache.Exists(f._cachePath()) {
@@ -499,7 +619,7 @@ func (f *File) SetModTime(modTime time.Time) error {
 // Apply a pending mod time
 // Call with the mutex held
 func (f *File) _applyPendingModTime() error {
-	if f.pendingModTime.IsZero() {
+	if f.pendingModTime.IsZero() || f.gone {
 		return nil
 	}
 	defer func() { f.pendingModTime = time.Time{} }()
@@ -704,19 +824,27 @@ func (f *File) Remove() (err error) {
 		}
 	}
 
-	// Remove the object from the cache
-	wasWriting := false
 	if d.vfs.cache != nil {
-		wasWriting = d.vfs.cache.Remove(f.CachePath())
+		// The end of a running upload needs mu
+		defer d.vfs.cache.PauseUpload(f.CachePath())()
 	}
 
+	// Remove the object from the cache
+	wasWriting := false
 	f.muRW.Lock() // muRW must be locked before mu to avoid
 	f.mu.Lock()   // deadlock in RWFileHandle.openPending and .close
+	if f.gone {   // and another file may have its name
+		f.mu.Unlock()
+		f.muRW.Unlock()
+		return nil
+	}
+	stay := f._leave()
+	if d.vfs.cache != nil {
+		wasWriting = d.vfs.cache.Remove(f._cachePath())
+	}
 	if f.o != nil {
 		err = f.o.Remove(f.ctx)
 	}
-	f.mu.Unlock()
-	f.muRW.Unlock()
 	if err != nil {
 		if wasWriting {
 			// Ignore error deleting file if was writing it as it may not be uploaded yet
@@ -724,13 +852,18 @@ func (f *File) Remove() (err error) {
 			fs.Debugf(f._path(), "Ignoring File.Remove file error as uploading: %v", err)
 		} else {
 			fs.Debugf(f._path(), "File.Remove file error: %v", err)
+			stay()
 		}
 	}
+	d = f.d
+	leaf := f.leaf
+	f.mu.Unlock()
+	f.muRW.Unlock()
 
 	// Remove the item from the directory listing
 	// called with File.mu released when there is no error removing the underlying file
 	if err == nil {
-		d.delObject(f.Name())
+		d.delNode(leaf, f)
 	}
 	return err
 }
@@ -919,10 +1052,12 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 
 	// Open the correct sort of handle
 	f.mu.RLock()
-	d := f.d
+	d, gone := f.d, f.gone
 	f.mu.RUnlock()
 	CacheMode := d.vfs.Opt.CacheMode
-	if CacheMode >= vfscommon.CacheModeMinimal && (d.vfs.cache.InUse(f.CachePath()) || d.vfs.cache.Exists(f.CachePath())) {
+	if gone {
+		err = ESTALE
+	} else if CacheMode >= vfscommon.CacheModeMinimal && (d.vfs.cache.InUse(f.CachePath()) || d.vfs.cache.Exists(f.CachePath())) {
 		fd, err = f.openRW(flags)
 	} else if read && write {
 		if CacheMode >= vfscommon.CacheModeMinimal {
@@ -948,6 +1083,10 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 	} else {
 		fs.Debugf(f.Path(), "Can't figure out how to open with flags: 0x%X", flags)
 		return nil, EPERM
+	}
+	if err == ESTALE {
+		// The caller looks the name up again, so it must not find f.
+		d.dropNode(f)
 	}
 	// if creating a file, add the file to the directory
 	if err == nil && flags&os.O_CREATE != 0 {

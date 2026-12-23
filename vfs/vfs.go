@@ -643,6 +643,16 @@ func (vfs *VFS) OpenFile(name string, flags int, perm os.FileMode) (fd Handle, e
 		return nil, EINVAL
 	}
 
+	for range 10 {
+		fd, err = vfs.openFile(name, flags)
+		if err != ESTALE { // the file was replaced after the lookup
+			break
+		}
+	}
+	return fd, err
+}
+
+func (vfs *VFS) openFile(name string, flags int) (fd Handle, err error) {
 	node, err := vfs.Stat(name)
 	if err != nil {
 		if err != ENOENT || flags&os.O_CREATE == 0 {

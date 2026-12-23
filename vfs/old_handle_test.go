@@ -219,8 +219,10 @@ func TestOldHandleDoesNotListName(t *testing.T) {
 	assert.Equal(t, "contents", string(buf))
 	require.NoError(t, h.Close())
 	require.NoError(t, used.Close())
-	_, err = unused.ReadAt(buf, 0)
-	require.Error(t, err)
+	clear(buf)
+	_, err = unused.ReadAt(buf, 0) // as on a local disk
+	require.NoError(t, err)
+	assert.Equal(t, "contents", string(buf))
 	require.NoError(t, unused.Close())
 	infos, err := v.ReadDir("/")
 	require.NoError(t, err)

@@ -3,6 +3,7 @@ package vfscache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -74,6 +75,10 @@ type Cache struct {
 	preservedUsed int64            // bytes held by kept-aside unreadable-metadata data files
 	preservedNote bool             // the quota note about preserved data was logged
 
+	moveMu sync.Mutex // held while an item gets a new name, taken before mu
+	moving string     // the old name until the move is finished, protected by mu
+	moved  *sync.Cond // signals the end of a move, uses mu
+
 	preservedMu sync.Mutex          // protects preserved; never held while taking another lock
 	preserved   map[string]struct{} // OS paths of kept-aside unreadable-metadata data files
 
@@ -122,11 +127,6 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	fs.Debugf(fremote, "vfs cache: data root is %q", dataOSPath)
 	fs.Debugf(fremote, "vfs cache: metadata root is %q", metaOSPath)
 	metaTmpOSPath := file.UNCPath(filepath.Join(parentOSPath, "vfsMeta", metaTmpDir, relativeDirOSPath))
-	// Leftovers are interrupted saves whose target was never replaced.
-	if err = os.RemoveAll(metaTmpOSPath); err != nil {
-		return nil, fmt.Errorf("failed to clear metadata temporary directory: %w", err)
-	}
-
 	// Get (create) cache backends
 	var fdata, fmeta fs.Fs
 	if fdata, fmeta, err = getBackends(ctx, parentPath, relativeDirPath); err != nil {
@@ -154,11 +154,16 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		avFn:       avFn,
 	}
 
+	c.moved = sync.NewCond(&c.mu)
 	if guard, ok := fremote.(fs.GuardedWriteFs); ok && guard.GuardedWriteEnabled() {
 		c.writeback.SetTerminalStops(true)
 	}
 	if s, ok := fremote.(interface{ SanitizeWriteBackLogs() bool }); ok && s.SanitizeWriteBackLogs() {
 		c.writeback.SetSanitizedLogs(true)
+	}
+
+	if err = c.finishSaves(); err != nil {
+		return nil, fmt.Errorf("failed to clear metadata temporary directory: %w", err)
 	}
 
 	// load in the cache and metadata off disk
@@ -220,6 +225,56 @@ func (c *Cache) QueueSetExpiry(id writeback.Handle, expiry time.Time, relative t
 // metaTmpDir holds temporary metadata files outside every mirrored metadata
 // tree. '#' cannot occur in a remote name, so it never collides with one.
 const metaTmpDir = "#vfsMetaTmp"
+
+// movePrefix starts the name of the record of a move, see Item._recordMove.
+const movePrefix = "move-"
+
+// finishSaves finishes the moves which a crash interrupted and removes
+// interrupted saves, whose target was never replaced.
+func (c *Cache) finishSaves() error {
+	entries, err := os.ReadDir(c.metaTmp)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue // of a cache for a directory of this remote
+		}
+		osPath := filepath.Join(c.metaTmp, entry.Name())
+		if strings.HasPrefix(entry.Name(), movePrefix) {
+			if err := c.finishMove(osPath); err != nil {
+				return fmt.Errorf("failed to finish an interrupted rename: %w", err)
+			}
+		} else if err := os.Remove(osPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Cache) finishMove(record string) error {
+	body, err := os.ReadFile(record)
+	if err != nil {
+		return err
+	}
+	var info Info
+	if err = json.Unmarshal(body, &info); err != nil || info.MoveTo == "" {
+		fs.Errorf(c.fremote, "vfs cache: ignoring a damaged record of a rename: %v", err)
+		return os.Remove(record)
+	}
+	if _, err = c.createItemDir(info.MoveTo); err != nil {
+		return err
+	}
+	// This does nothing if the data has moved already.
+	if err = rename(c.toOSPath(info.MoveFrom), c.toOSPath(info.MoveTo)); err != nil {
+		return err
+	}
+	if err = os.Remove(c.toOSPathMeta(info.MoveFrom)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	fs.Infof(info.MoveTo, "vfs cache: finished an interrupted rename from %q", info.MoveFrom)
+	return os.Rename(record, c.toOSPathMeta(info.MoveTo))
+}
 
 // metaTempName matches the names os.CreateTemp gives metadata saves.
 var metaTempName = regexp.MustCompile(`^\.admission-[0-9]+$`)
@@ -325,6 +380,9 @@ func (c *Cache) toOSPathMeta(name string) string {
 //
 // must be called with mu held
 func (c *Cache) _get(name string) (item *Item, found bool) {
+	for c.moving == name && name != "" {
+		c.moved.Wait()
+	}
 	item = c.item[name]
 	found = item != nil
 	if !found {
@@ -334,22 +392,27 @@ func (c *Cache) _get(name string) (item *Item, found bool) {
 	return item, found
 }
 
-// put puts item under name in the cache
-//
-// It returns an old item if there was one or nil if not.
-//
-// name should be a remote path not an osPath
-func (c *Cache) put(name string, item *Item) (oldItem *Item) {
-	name = clean(name)
+// put puts item in the cache if the cleaner has dropped it, unless it has lost
+// its name meanwhile.
+func (c *Cache) put(item *Item) error {
 	c.mu.Lock()
-	oldItem = c.item[name]
-	if oldItem != item {
-		c.item[name] = item
-	} else {
-		oldItem = nil
+	defer c.mu.Unlock()
+	item.mu.Lock()
+	name, unlinked := item.name, item.unlinked
+	item.mu.Unlock()
+	oldItem := c.item[name]
+	if unlinked || oldItem == item {
+		return nil
 	}
-	c.mu.Unlock()
-	return oldItem
+	if oldItem != nil {
+		oldItem.mu.Lock()
+		defer oldItem.mu.Unlock()
+		if oldItem.opens != 0 {
+			return fmt.Errorf("internal error: item %q already open in the cache", name)
+		}
+	}
+	c.item[name] = item
+	return nil
 }
 
 // InUse returns whether the name is in use in the cache
@@ -731,10 +794,10 @@ func (c *Cache) FreshItem(item *Item, o fs.Object) *Item {
 		c.mu.Unlock()
 		return item
 	}
-	delete(c.item, name)
 	item.stale = true
+	c._detach(item, "stale (remote is different)")
 	c.mu.Unlock()
-	item._removeName("stale (remote is different)")
+	item._unlink()
 	item.mu.Unlock()
 	c.ReleaseHandle(item)
 	return c.HandleItem(name, owner, false)
@@ -745,8 +808,14 @@ func (c *Cache) ReleaseHandle(item *Item) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	item.handles--
-	if item.handles == 0 {
-		item.owner = nil
+	if item.handles > 0 {
+		return
+	}
+	item.owner = nil
+	if item.unlinked && item.opens == 0 && item.fd != nil && item.graceTimer == nil && item.closing == nil {
+		if err := item._actualClose(nil, false); err != nil {
+			fs.Errorf(item.name, "vfs cache: failed to close the data of a replaced file: %v", err)
+		}
 	}
 }
 
@@ -800,7 +869,7 @@ func rename(osOldPath, osNewPath string) error {
 
 // Rename the item in cache
 func (c *Cache) Rename(name string, newName string, newObj fs.Object) (err error) {
-	return c.RenameCaptured(name, newName, newObj, nil)
+	return c.RenameCaptured(name, newName, newObj, nil, nil)
 }
 
 // CaptureRename captures the guarded write destination at newName for a
@@ -817,59 +886,69 @@ func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, erro
 }
 
 // RenameCaptured renames the item in cache with the destination from
-// CaptureRename. A directory rename never re-captures.
-func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture) (err error) {
-	return c.rename(name, newName, newObj, capture, true)
+// CaptureRename. A directory rename never re-captures. commit, if not nil, has
+// to run its argument, which changes the name.
+func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture, commit func(swap func() error) error) (err error) {
+	if commit == nil {
+		commit = func(swap func() error) error { return swap() }
+	}
+	return c.rename(clean(name), clean(newName), newObj, capture, true, commit)
+}
+
+// DirRenameFile renames the item in the cache for a rename of a directory above.
+// commit has to run its argument, which changes the name.
+func (c *Cache) DirRenameFile(name string, newName string, commit func(swap func() error) error) error {
+	return c.rename(clean(name), clean(newName), nil, nil, false, commit)
 }
 
 // rename renames the item in the cache. overwrites says that newName can be a
 // file on the remote.
-func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool) (err error) {
-	c.mu.Lock()
-	item, replaced := c.item[name], c.item[newName]
-	c.mu.Unlock()
-	if item == nil {
-		c.Remove(newName)
-		return nil
-	}
-	kept := ""
-	if replaced == item {
-		replaced = nil
-	} else if replaced != nil {
-		if kept, err = replaced.setAside(); err != nil {
+func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, commit renameCommit) (err error) {
+	for {
+		c.mu.Lock()
+		item := c.item[name]
+		c.mu.Unlock()
+		if item != nil {
+			if err = item.rename(name, newName, newObj, capture, overwrites, commit); errors.Is(err, errUnlinked) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			fs.Infof(name, "vfs cache: renamed in cache to %q", newName)
+			return nil
+		}
+		// The replaced file still has to go.
+		var replaced *Item
+		created := false
+		err = commit(func() error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if created = c.item[name] != nil; created {
+				return errUnlinked
+			}
+			if replaced = c.item[newName]; replaced != nil {
+				replaced.mu.Lock()
+				defer replaced.mu.Unlock()
+				c._detach(replaced, "replaced by another file")
+			}
+			return nil
+		})
+		if replaced != nil {
+			replaced.mu.Lock()
+			replaced._unlink()
+			replaced.mu.Unlock()
+		}
+		if !created {
 			return err
 		}
 	}
-	err = item.rename(name, newName, newObj, capture, overwrites)
-	if err != nil && kept != "" && newObj == nil {
-		return errors.Join(err, replaced.relink(kept))
-	}
+}
 
-	// Move the item in the cache
+// has reports whether there is an item for name.
+func (c *Cache) has(name string) bool {
 	c.mu.Lock()
-	if err == nil && c.item[name] == item {
-		c.item[newName] = item
-		delete(c.item, name)
-	} else if replaced != nil && c.item[newName] == replaced {
-		delete(c.item, newName)
-	}
-	c.mu.Unlock()
-	if replaced != nil {
-		replaced.mu.Lock()
-		replaced._unlink()
-		replaced.mu.Unlock()
-		if kept != "" {
-			if err := os.Remove(kept); err != nil {
-				fs.Errorf(newName, "vfs cache: failed to remove data of the replaced file: %v", err)
-			}
-		}
-	}
-	if err != nil {
-		return err
-	}
-
-	fs.Infof(name, "vfs cache: renamed in cache to %q", newName)
-	return nil
+	defer c.mu.Unlock()
+	return c.item[name] != nil
 }
 
 // DirExists checks to see if the directory exists in the cache or not.
@@ -902,7 +981,7 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 	// Rename the items
 	for _, itemName := range renames {
 		newPath := newDirName + itemName[len(oldDirName):]
-		renameErr := c.rename(itemName, newPath, nil, nil, false)
+		renameErr := c.rename(itemName, newPath, nil, nil, false, func(swap func() error) error { return swap() })
 		if renameErr != nil {
 			err = renameErr
 		}
@@ -938,11 +1017,25 @@ func (c *Cache) remove(name string, item *Item, reason string) (wasWriting bool)
 		c.mu.Unlock()
 		return false
 	}
-	delete(c.item, name)
 	item.mu.Lock()
-	c.mu.Unlock()
 	defer item.mu.Unlock()
-	return item._removeName(reason)
+	c._detach(item, reason)
+	c.mu.Unlock()
+	return item._unlink()
+}
+
+// _detach takes the name and the files from item, both at once, so that a new
+// item of this name never meets them. Handles go on with the data.
+//
+// call with cache mutex and item mutex locked
+func (c *Cache) _detach(item *Item, reason string) {
+	if _, err := item._holdData(); err != nil {
+		fs.Errorf(item.name, "%v", err)
+	}
+	item._removeFile(reason)
+	item._removeMeta(reason)
+	item.unlinked = true
+	delete(c.item, item.name)
 }
 
 // PauseUpload stops the upload of the changes under name, if there are any,
