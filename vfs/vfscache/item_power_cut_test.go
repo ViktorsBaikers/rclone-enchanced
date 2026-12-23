@@ -258,6 +258,10 @@ func TestPowerCutWhileRenaming(t *testing.T) {
 				p.cut()
 				assert.Contains(t, p.dirs, c.toOSPath("d"))
 				assert.Contains(t, p.dirs, c.toOSPathMeta("d"))
+				if target != "remote" {
+					// The old data is gone before there is new metadata.
+					assert.Equal(t, c.toOSPath("d"), p.dirs[0])
+				}
 				if open {
 					_, err = item.WriteAt([]byte("new"), 0)
 					require.NoError(t, err)
@@ -319,6 +323,8 @@ func TestNewFileIsNotSynced(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, p.syncs)
 	require.NoError(t, item.Sync())
+	assert.Contains(t, p.dirs, c.toOSPath("d"))
+	assert.Contains(t, p.dirs, c.toOSPathMeta("d"))
 	p.cut()
 	require.NoError(t, item.Close(nil))
 	p.restart(p.images[len(p.images)-1], nil)
