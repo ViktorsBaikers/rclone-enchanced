@@ -1568,7 +1568,13 @@ func (item *Item) setAside() (kept string, err error) {
 			return "", err
 		}
 	}
-	item._removeFile("replaced by another file")
+	if item._exists() {
+		item._removeFile("replaced by another file")
+		// New metadata must never meet the old data.
+		if err := syncDir(filepath.Dir(osPath)); err != nil {
+			fs.Errorf(item.name, "vfs cache: failed to sync directory: %v", err)
+		}
+	}
 	item._removeMeta("replaced by another file")
 	item.unlinked = true
 	return kept, nil
@@ -2222,7 +2228,7 @@ func (item *Item) Sync() (err error) {
 	}
 	err = item._saveSynced(true)
 	if err == nil && !item.unlinked {
-		err = item._syncDirs(item.name)
+		err = errors.Join(syncDir(filepath.Dir(item.c.toOSPath(item.name))), syncDir(filepath.Dir(item.c.toOSPathMeta(item.name))))
 	}
 	if err != nil {
 		return fmt.Errorf("vfs cache item sync: failed to sync metadata: %w", err)
@@ -2245,9 +2251,6 @@ func (item *Item) _moveDirty(name string) (err error) {
 	if sync && item.fd == nil {
 		err = syncFile(osPath, os.O_RDWR) // it was closed as a new file
 	}
-	if err == nil && sync {
-		err = syncDir(filepath.Dir(newOSPath)) // the data of a replaced file is gone
-	}
 	if err == nil {
 		err = item._saveDirty()
 	}
@@ -2255,7 +2258,7 @@ func (item *Item) _moveDirty(name string) (err error) {
 		err = rename(osPath, newOSPath)
 	}
 	if err == nil && sync {
-		if err = item._syncDirs(item.name, name); err != nil {
+		if err = syncDir(filepath.Dir(newOSPath)); err != nil {
 			err = errors.Join(err, rename(newOSPath, osPath))
 		}
 	}
@@ -2265,18 +2268,6 @@ func (item *Item) _moveDirty(name string) (err error) {
 	}
 	if err := os.Remove(item.c.toOSPathMeta(name)); err != nil && !os.IsNotExist(err) {
 		fs.Errorf(item.name, "vfs cache: failed to remove metadata after rename from %q: %v", name, err)
-	}
-	return nil
-}
-
-// _syncDirs makes the directory entries of names durable.
-func (item *Item) _syncDirs(names ...string) error {
-	for _, name := range names {
-		for _, osPath := range []string{item.c.toOSPath(name), item.c.toOSPathMeta(name)} {
-			if err := syncDir(filepath.Dir(osPath)); err != nil {
-				return fmt.Errorf("vfs cache item: failed to sync directory: %w", err)
-			}
-		}
 	}
 	return nil
 }

@@ -256,10 +256,8 @@ func TestPowerCutWhileRenaming(t *testing.T) {
 				p := watchPowerCuts(t, c)
 				require.NoError(t, c.Rename("tmp/g", "d/f", nil))
 				p.cut()
-				for _, dir := range []string{"d", "tmp"} {
-					assert.Contains(t, p.dirs, c.toOSPath(dir))
-					assert.Contains(t, p.dirs, c.toOSPathMeta(dir))
-				}
+				assert.Contains(t, p.dirs, c.toOSPath("d"))
+				assert.Contains(t, p.dirs, c.toOSPathMeta("d"))
 				if open {
 					_, err = item.WriteAt([]byte("new"), 0)
 					require.NoError(t, err)
