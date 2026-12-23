@@ -49,6 +49,15 @@ func TestIncompleteItemLogsErrorOnce(t *testing.T) {
 	assert.True(t, item.IsDirty())
 }
 
+// It is reported at each start, not only at the upload.
+func TestIncompleteItemLoggedAtStart(t *testing.T) {
+	logs := captureErrors(t)
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	writeDirtyEntry(t, c, "gone.txt", "ABCDE", 10, 5, "gone-fingerprint")
+	require.NoError(t, c.reload(context.Background()))
+	assert.Equal(t, 1, logs.count(incompleteMsg))
+}
+
 // Completing the item clears the logged state, so a later failure is
 // reported at ERROR again.
 func TestIncompleteLoggedResetsAfterSuccess(t *testing.T) {

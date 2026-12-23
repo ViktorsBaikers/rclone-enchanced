@@ -1,0 +1,156 @@
+package vfscache
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/google/uuid"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/shirou/gopsutil/v4/host"
+)
+
+// bootID identifies this run of the machine. If it is unknown, it is another
+// one in each process.
+var bootID = sync.OnceValue(func() string {
+	if id, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil && len(id) > 0 {
+		return strings.TrimSpace(string(id))
+	}
+	if started, err := host.BootTime(); err == nil && started != 0 {
+		return strconv.FormatUint(started, 10)
+	}
+	return uuid.NewString()
+})
+
+// splitFingerprint returns the parts of an fs.Fingerprint. Those which the
+// remote does not have are empty.
+func splitFingerprint(fingerprint string) (size, modTime, hash string) {
+	size, modTime, _ = strings.Cut(fingerprint, ",")
+	modTime, hash, _ = strings.Cut(modTime, ",")
+	return size, modTime, hash
+}
+
+// sameVersion reports whether the fingerprints are of the same content.
+func sameVersion(a, b string) bool {
+	sizeA, modTimeA, hashA := splitFingerprint(a)
+	sizeB, modTimeB, hashB := splitFingerprint(b)
+	if hashA != "" && hashB != "" {
+		return sizeA == sizeB && hashA == hashB
+	}
+	return sizeA == sizeB && modTimeA == modTimeB
+}
+
+// source is the object an item downloads from. The missing parts of a changed
+// item must come from the version it was changed from, or the upload would be a
+// mix of two versions.
+type source struct {
+	fs.Object
+	item *Item
+}
+
+// Open opens the object after a check of its version.
+func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	s.item.mu.Lock()
+	fingerprint := s.item.info.Fingerprint
+	check := s.item.info.Dirty && !s.item.unlinked && !s.item.guardActive && fingerprint != ""
+	s.item.mu.Unlock()
+	if check {
+		o, err := s.item.c.fremote.NewObject(ctx, s.Remote())
+		gone := errors.Is(err, fs.ErrorObjectNotFound)
+		if ider, ok := s.Object.(fs.IDer); gone && ok && ider.ID() != "" {
+			gone, err = false, nil // the ID may find it
+		} else if err == nil {
+			gone = !sameVersion(fingerprint, fs.Fingerprint(ctx, o, s.item.c.opt.FastFingerprint))
+		}
+		if gone {
+			return nil, fserrors.FatalError(errors.New("the remote no longer has the version of the file that was changed here"))
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return s.Object.Open(ctx, options...)
+}
+
+// _sourceSize returns the size of the version which the missing parts come
+// from, where o is the present object.
+//
+// Call with the lock held.
+func (item *Item) _sourceSize(o fs.Object) int64 {
+	if item.info.Dirty && !item.guardActive {
+		original, _, _ := splitFingerprint(item.info.Fingerprint)
+		if size, err := strconv.ParseInt(original, 10, 64); err == nil {
+			return size
+		}
+	}
+	return o.Size()
+}
+
+// _setObject sets the object after its name or modification time changed. The
+// fingerprint changes too, but not to the one of other content.
+//
+// Call with the lock held.
+func (item *Item) _setObject(o fs.Object) {
+	item.o = o
+	if o == nil {
+		return
+	}
+	fingerprint := fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint)
+	if item.info.Dirty && item.info.Fingerprint != "" {
+		size, _, hash := splitFingerprint(item.info.Fingerprint)
+		newSize, _, newHash := splitFingerprint(fingerprint)
+		if size != newSize || hash != "" && newHash != "" && hash != newHash {
+			return
+		}
+	}
+	item.info.Fingerprint = fingerprint
+}
+
+// _distrust makes the first change of an item fetch the unchanged parts again
+// if they are from an earlier run of the machine, as a power cut may have cost
+// them data. The version may go from the remote before that is done, so it
+// remembers which parts it had.
+//
+// Call with the lock held.
+func (item *Item) _distrust() {
+	if item.info.Boot != bootID() && !item.guardActive && item._replacesRemote() && len(item.info.Rs) > 0 {
+		item.info.Distrusted, item.info.Rs = item.info.Rs, nil
+	}
+	item.info.Boot = bootID()
+}
+
+// _trustAgain goes back to the parts from _distrust if the remote does not have
+// their version any more. It reports whether it did.
+//
+// Call with the lock held. It may unlock.
+func (item *Item) _trustAgain(ctx context.Context) bool {
+	if len(item.info.Distrusted) == 0 {
+		return false
+	}
+	name, fingerprint, renames := item.name, item.info.Fingerprint, item.renames
+	var o fs.Object
+	var err error
+	unlockMutexForCall(&item.mu, func() { o, err = item.c.fremote.NewObject(ctx, name) })
+	if item.renames != renames || len(item.info.Distrusted) == 0 {
+		return false
+	}
+	if err == nil && sameVersion(fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint)) || err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+		return false
+	}
+	fs.Errorf(name, "vfs cache: the remote no longer has the version that was changed here, using the cached copy of the unchanged parts, which are from before a restart of the machine")
+	for _, r := range item.info.Distrusted {
+		r.Clip(item.info.Size)
+		if !r.IsEmpty() {
+			item.info.Rs.Insert(r)
+		}
+	}
+	item.info.Distrusted = nil
+	if err := item._save(); err != nil {
+		fs.Errorf(name, "vfs cache: %v", err)
+	}
+	return true
+}

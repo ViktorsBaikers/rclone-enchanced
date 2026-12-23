@@ -104,6 +104,7 @@ func (p *powerCuts) image() {
 				}
 			}
 		}
+		body = bytes.ReplaceAll(body, []byte(bootID()), []byte("earlier")) // the machine restarts after a power cut
 		rel, err := filepath.Rel(old, path)
 		if err != nil {
 			return err

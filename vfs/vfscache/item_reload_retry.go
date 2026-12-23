@@ -155,11 +155,14 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {
 		return nil
 	}
+	if item._trustAgain(ctx) && item._presentFrom(item.o) {
+		return nil
+	}
 	name, fingerprint, obj := item.name, item.info.Fingerprint, item.o
 	unlockMutexForCall(&item.mu, func() {
 		if obj == nil {
 			obj, _ = item.c.fremote.NewObject(ctx, name)
-			if obj == nil || fs.Fingerprint(ctx, obj, item.c.opt.FastFingerprint) != fingerprint {
+			if obj == nil || !sameVersion(fingerprint, fs.Fingerprint(ctx, obj, item.c.opt.FastFingerprint)) {
 				obj = nil
 				return
 			}
@@ -182,13 +185,20 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 	} else {
 		err = fmt.Errorf("vfs cache: failed to complete partially cached file: %w", err)
 	}
+	item._logIncomplete(err)
+	return err
+}
+
+// _logIncomplete reports once in each run that the item can not be sent.
+//
+// Call with the lock held.
+func (item *Item) _logIncomplete(err error) {
 	if !item.incompleteLogged {
 		item.incompleteLogged = true
 		fs.Errorf(item.name, "vfs cache: cannot complete partially cached file, keeping it locally: %v", err)
 	} else {
 		fs.Debugf(item.c.fremote, "vfs cache: partially cached file still has no remote source")
 	}
-	return err
 }
 
 // _presentFrom reports whether every byte that o could supply is cached. As
@@ -198,7 +208,7 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 func (item *Item) _presentFrom(o fs.Object) bool {
 	size := item.info.Size
 	if o != nil {
-		if remoteSize := o.Size(); remoteSize >= 0 && remoteSize < size {
+		if remoteSize := item._sourceSize(o); remoteSize >= 0 && remoteSize < size {
 			size = remoteSize
 		}
 	}

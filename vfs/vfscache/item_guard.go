@@ -845,10 +845,7 @@ func (item *Item) _beginWrite() (bool, error) {
 	item.mu.Lock()
 	item.writeWasDirty = item.info.Dirty
 	if !item.writeWasDirty {
-		if item.unproven && !item.guardActive && item._replacesRemote() {
-			item.info.Rs = nil // fetch the unchanged parts again
-		}
-		item.unproven = false
+		item._distrust()
 		if err := item._syncData(); err != nil {
 			item.admissionChanging = false
 			item.cond.Broadcast()

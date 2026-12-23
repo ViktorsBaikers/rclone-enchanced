@@ -94,7 +94,6 @@ type Item struct {
 	unlinked          bool        // the name was removed or taken by another item
 	stale             bool        // unlinked because the remote object was replaced
 	mayReplace        bool        // dirty and renamed or from an earlier run, so it can replace a remote file unknown here
-	unproven          bool        // clean since an earlier run, so a power cut may have cost it data
 	completing        bool        // opened by the upload to fetch missing ranges
 	paused            bool        // admissionChanging was set by Cache.PauseUpload
 	handles           int         // file handles that hold the item, opened or not
@@ -115,6 +114,8 @@ type Info struct {
 	Rs               ranges.Ranges   // which parts of the file are present
 	Fingerprint      string          // fingerprint of remote object
 	Dirty            bool            // set if the backing file has been modified
+	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
+	Distrusted       ranges.Ranges   `json:",omitempty"` // which parts were present before _distrust
 	UploadGeneration string          `json:",omitempty"`
 	UploadAdmission  json.RawMessage `json:",omitempty"` // validate only through the optional store
 	UploadGuard      json.RawMessage `json:",omitempty"` // versioned guarded write journal
@@ -164,7 +165,7 @@ func (v Items) Less(i, j int) bool {
 
 // clean the item after its cache file has been deleted
 func (info *Info) clean() {
-	*info = Info{}
+	*info = Info{Boot: bootID()}
 	info.ModTime = time.Now()
 	info.ATime = info.ModTime
 }
@@ -198,7 +199,10 @@ func newItem(c *Cache, name string) (item *Item) {
 
 	// Try to load the metadata
 	exists, err := item.load()
-	item.unproven, item.mayReplace = exists && !item.info.Dirty, exists && item.info.Dirty
+	item.mayReplace = exists && item.info.Dirty
+	if !exists || item.info.Dirty {
+		item.info.Boot = bootID() // the data of a changed file was synced before the metadata
+	}
 	if !exists {
 		item._removeFile("metadata doesn't exist")
 	} else if err != nil {
@@ -978,7 +982,7 @@ func (item *Item) open(o fs.Object) (err error) {
 
 	// Create the downloaders
 	if item.o != nil && item.downloaders == nil && item.fd != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item.o)
+		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
 	}
 
 	return err
@@ -1171,7 +1175,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 
 	// Persist success before StoreFn, but keep the item ineligible for removal
 	// until the VFS callback returns.
-	item.info.Dirty = false
+	item.info.Dirty, item.info.Distrusted = false, nil
 	err = item._save()
 	item.info.Dirty = true
 	item.admissionUnsaved = true // a write from now on must save the flag first
@@ -1460,16 +1464,16 @@ func (item *Item) reload(ctx context.Context) error {
 			lookupErr = nil
 		}
 	}
-	// Full local recovery queues a transfer; only its session/body proof may acknowledge success.
-	// open the file with the object (or nil)
-	err = item.Open(obj)
-	if err != nil {
 	item.mu.Lock()
 	renamed := item.name != name
 	item.mu.Unlock()
 	if renamed {
 		return errors.New("reload: file was renamed meanwhile") // so that is not its object
 	}
+	// Full local recovery queues a transfer; only its session/body proof may acknowledge success.
+	// open the file with the object (or nil)
+	err = item.Open(obj)
+	if err != nil {
 		return err
 	}
 	// A newly created dirty file has no remote bytes to refill. Its local
@@ -1482,6 +1486,8 @@ func (item *Item) reload(ctx context.Context) error {
 			if sizeErr == nil {
 				item.info.Rs.Insert(ranges.Range{Pos: 0, Size: size})
 			}
+		} else if !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
+			item._logIncomplete(ErrIncompleteSource) // the upload can be a day away
 		}
 		item.mu.Unlock()
 	}
@@ -1569,6 +1575,12 @@ func (item *Item) WrittenBack() bool {
 	return item.info.Fingerprint != ""
 }
 
+// notExist reports whether err means that there is no such file. There is also
+// none if the filesystem of the cache does not take its name.
+func notExist(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ENAMETOOLONG)
+}
+
 // remove the cached file
 //
 // call with lock held
@@ -1581,12 +1593,6 @@ func (item *Item) _removeFile(reason string) {
 	if err != nil {
 		if !notExist(err) {
 			fs.Errorf(item.name, "vfs cache: failed to remove cache file as %s: %v", reason, err)
-// notExist reports whether err means that there is no such file. There is also
-// none if the filesystem of the cache does not take its name.
-func notExist(err error) bool {
-	return os.IsNotExist(err) || errors.Is(err, syscall.ENAMETOOLONG)
-}
-
 		}
 	} else {
 		fs.Infof(item.name, "vfs cache: removed cache file as %s", reason)
@@ -1625,7 +1631,6 @@ func (item *Item) _remove(reason string) (wasWriting bool) {
 	wasWriting = item.c.writeback.Remove(item.writeBackID)
 	item.mu.Lock()
 	item.info.clean()
-	item.unproven = false
 	item._removeFile(reason)
 	item._removeMeta(reason)
 	return wasWriting
@@ -1948,6 +1953,9 @@ func (item *Item) _ensure(offset, size int64) (err error) {
 		renames := item.renames
 		err = item._ensureOnce(offset, size)
 		if !errors.Is(err, downloaders.ErrClosed) || item.renames == renames {
+			if err != nil && item._trustAgain(item.c.ctx) {
+				continue
+			}
 			return err
 		}
 		for item.admissionChanging {
@@ -1972,7 +1980,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 	// the remote object. This can happen if the the cached range metadata
 	// is out of sync with the cache file after an unclean shutdown.
 	if item.o != nil {
-		if remoteSize := item.o.Size(); remoteSize >= 0 && offset+size > remoteSize {
+		if remoteSize := item._sourceSize(item.o); remoteSize >= 0 && offset+size > remoteSize {
 			beyond := ranges.Range{Pos: remoteSize, Size: offset + size - remoteSize}
 			if !item.info.Rs.Present(beyond) {
 				fs.Errorf(item.name, "vfs cache: cached file (%d) is unexpectedly larger than the remote object (%d). The cached file is likely corrupted after an unclean shutdown; recovering the %d bytes available from the remote", offset+size, remoteSize, remoteSize)
@@ -2030,7 +2038,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		}
 		// Another reader may have made them during the lookup
 		if item.downloaders == nil {
-			item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item.o)
+			item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
 		}
 	}
 	dls := item.downloaders
@@ -2091,7 +2099,7 @@ func (item *Item) _setModTime(modTime time.Time) {
 func (item *Item) setModTime(modTime time.Time) {
 	// defer log.Trace(item.name, "modTime=%v", modTime)("")
 	item.mu.Lock()
-	item._updateFingerprint()
+	item._setObject(item.o)
 	item._setModTime(modTime)
 	item.info.ModTime = modTime
 	err := item._save()
@@ -2383,8 +2391,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		return errUnlinked
 	}
 	if name == newName {
-		item.o = newObj
-		item._updateFingerprint()
+		item._setObject(newObj)
 		item.mu.Unlock()
 		return commit(func() error { return nil })
 	}
@@ -2407,7 +2414,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	}
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen, oldMayReplace := item.admissionErr, item.admissionFrozen, item.mayReplace
-	item.o = newObj
+	item._setObject(newObj)
 	if item.info.Dirty {
 		item._newUploadGeneration()
 		item.mayReplace = item.mayReplace || overwrites
@@ -2418,7 +2425,6 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 			err = item._saveGuardLocked()
 		}
 	}
-	item._updateFingerprint()
 	sync := replaces || item._mustSync()
 	if err == nil && sync && item.info.Dirty {
 		err = item._fsync(true)
