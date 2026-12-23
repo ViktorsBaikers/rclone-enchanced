@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -284,7 +285,7 @@ func (item *Item) load() (exists bool, err error) {
 	osPathMeta := item.c.toOSPathMeta(item.name) // No locking in Cache
 	in, err := file.Open(osPathMeta)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if notExist(err) {
 			return false, err
 		}
 		return true, fmt.Errorf("vfs cache item: failed to read metadata: %w", err)
@@ -1572,8 +1573,14 @@ func (item *Item) _removeFile(reason string) {
 	osPath := item.c.toOSPath(item.name) // No locking in Cache
 	err := os.Remove(osPath)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !notExist(err) {
 			fs.Errorf(item.name, "vfs cache: failed to remove cache file as %s: %v", reason, err)
+// notExist reports whether err means that there is no such file. There is also
+// none if the filesystem of the cache does not take its name.
+func notExist(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ENAMETOOLONG)
+}
+
 		}
 	} else {
 		fs.Infof(item.name, "vfs cache: removed cache file as %s", reason)
@@ -1592,7 +1599,7 @@ func (item *Item) _removeMeta(reason string) {
 	osPathMeta := item.c.toOSPathMeta(item.name) // No locking in Cache
 	err := os.Remove(osPathMeta)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !notExist(err) {
 			fs.Errorf(item.name, "vfs cache: failed to remove metadata from cache as %s: %v", reason, err)
 		}
 	} else {

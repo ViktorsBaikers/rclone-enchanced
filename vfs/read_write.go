@@ -46,15 +46,16 @@ func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	if err != nil {
 		return nil, err
 	}
-	fh = &RWFileHandle{
+	opening := &RWFileHandle{
 		file:  f,
 		d:     d,
 		flags: flags,
 		item:  item,
 	}
+	fh = opening
 	defer func() {
-		if err != nil {
-			d.vfs.cache.ReleaseHandle(fh.item)
+		if err != nil { // fh is nil then
+			opening.abandon(!exists)
 		}
 	}()
 
@@ -74,6 +75,21 @@ func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	}
 
 	return fh, nil
+}
+
+// abandon undoes what an open which failed has done so far, and the creation of
+// the file.
+func (fh *RWFileHandle) abandon(created bool) {
+	cache := fh.d.vfs.cache
+	if created && cache.RemoveCreated(fh.item) {
+		fh.d.dropNode(fh.file)
+	}
+	if fh.opened {
+		if err := fh.item.Close(fh.file.setObject); err != nil {
+			fs.Errorf(fh.logPrefix(), "RWFileHandle: failed to close after a failed open: %v", err)
+		}
+	}
+	cache.ReleaseHandle(fh.item)
 }
 
 // handleItem gets the cache item for a new handle of f. It also returns whether

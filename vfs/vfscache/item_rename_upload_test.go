@@ -10,6 +10,7 @@ import (
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -89,4 +90,33 @@ func TestItemRenameDuringUploadUploadsNewName(t *testing.T) {
 		uploading, queued := c.writeback.Stats()
 		return !item.IsDirty() && uploading == 0 && queued == 0
 	}, 10*time.Second, time.Millisecond)
+}
+
+// RemoveCreated removes the item of a file which could not be created with its
+// files, but never one that somebody uses or changed.
+func TestRemoveCreated(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	item := c.HandleItem("f", nil, true)
+	require.NoError(t, item.Open(nil))
+	assertPathExist(t, c.toOSPath("f"))
+
+	require.Same(t, item, c.HandleItem("f", nil, false))
+	assert.False(t, c.RemoveCreated(item))
+	c.ReleaseHandle(item)
+
+	require.True(t, c.RemoveCreated(item))
+	require.NoError(t, item.Close(nil))
+	c.ReleaseHandle(item)
+	assertPathNotExist(t, c.toOSPath("f"))
+	assertPathNotExist(t, c.toOSPathMeta("f"))
+	assert.False(t, c.Exists("f"))
+
+	item = c.HandleItem("f", nil, true)
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("contents"), 0)
+	require.NoError(t, err)
+	assert.False(t, c.RemoveCreated(item))
+	require.NoError(t, item.Close(nil))
+	c.ReleaseHandle(item)
+	assertPathExist(t, c.toOSPath("f"))
 }

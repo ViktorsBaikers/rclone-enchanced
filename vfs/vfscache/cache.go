@@ -868,6 +868,22 @@ func (c *Cache) FreshItem(item *Item, o fs.Object) *Item {
 	return c.HandleItem(name, owner, false)
 }
 
+// RemoveCreated removes the item of a file which could not be created. It does
+// nothing and returns false if somebody else has a handle or changed the file.
+func (c *Cache) RemoveCreated(item *Item) bool {
+	c.mu.Lock()
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.unlinked || item.handles != 1 || item.info.Dirty || item.o != nil || item.info.Fingerprint != "" {
+		c.mu.Unlock()
+		return false
+	}
+	c._detach(item, "file could not be created")
+	c.mu.Unlock()
+	item._unlink()
+	return true
+}
+
 // ReleaseHandle gives back an item from HandleItem.
 func (c *Cache) ReleaseHandle(item *Item) {
 	item.mu.Lock()
