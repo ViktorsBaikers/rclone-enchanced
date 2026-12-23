@@ -147,6 +147,7 @@ var _ fusefs.NodeCreater = (*Dir)(nil)
 // Create makes a new file
 func (d *Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (node fusefs.Node, handle fusefs.Handle, err error) {
 	defer log.Trace(d, "name=%q", req.Name)("node=%v, handle=%v, err=%v", &node, &handle, &err)
+	resp.EntryValid = time.Duration(d.fsys.opt.AttrTimeout) // the library sets a minute
 	// translate the fuse flags to os flags
 	osFlags := int(req.Flags) | os.O_CREATE
 	file, err := d.Dir.Create(req.Name, osFlags)
@@ -209,9 +210,17 @@ func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs
 	if !ok {
 		return fmt.Errorf("unknown Dir type %T", newDir)
 	}
+	node, statErr := d.Dir.Stat(req.OldName)
 	err = d.Dir.Rename(req.OldName, req.NewName, destDir.Dir)
 	if err != nil {
 		return translateError(err)
+	}
+	if statErr == nil && node.Mode().IsRegular() {
+		// The kernel moved the entry and the node of a file stays the same. An
+		// invalidation waits in the kernel for the lock of the directory: if
+		// rclone is killed then, a request without an answer holds the lock
+		// and the process never ends.
+		return nil
 	}
 
 	// Invalidate the new directory entry so it gets re-read (in
