@@ -267,7 +267,8 @@ func (p *Pacer) Call(fn Paced) (err error) {
 // CallRetryAfter is Call for backends whose errors carry RetryAfterError:
 // each retry starts no earlier than that delay after the response. Only the
 // throttled call waits; for other calls the pacer backs off as it does after
-// any other retried error. If ctx is done during the wait its error is returned.
+// any other retried error. There is no wait after the last try. If ctx is done
+// during the wait its error is returned.
 func (p *Pacer) CallRetryAfter(ctx context.Context, fn Paced) error {
 	p.mu.Lock()
 	retries := p.retries

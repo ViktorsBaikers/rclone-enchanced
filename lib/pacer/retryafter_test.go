@@ -57,3 +57,18 @@ func TestCallRetryAfterLastTry(t *testing.T) {
 		assert.Equal(t, 5*time.Second, time.Since(start)) // no wait after the last try
 	})
 }
+
+// A call whose wait was cancelled gives its connection back.
+func TestCallRetryAfterCancelledWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Minute)
+		p := New(MaxConnectionsOption(1), RetriesOption(3))
+		for range 3 {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			err := p.CallRetryAfter(ctx, func() (bool, error) { return true, RetryAfterError(nil, 30*time.Second) })
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			cancel()
+		}
+		assert.NoError(t, p.CallRetryAfter(context.Background(), func() (bool, error) { return false, nil }))
+	})
+}

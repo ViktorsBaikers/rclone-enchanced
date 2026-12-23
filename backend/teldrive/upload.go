@@ -173,7 +173,7 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), retryAfterCap+30*time.Second)
 	defer cancel()
 	if info.admission.shared() {
 		return nil // another stream can still use the session; the server expires it
@@ -775,16 +775,18 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		Reset()
 		BlockHashes() []byte
 	})
-	err := o.fs.partPacer.CallRetryAfter(ctx, func() (bool, error) {
+	seeker, seekable := reader.(io.Seeker)
+	err := o.fs.partPacer.CallRetryAfter(ctx, func() (again bool, err error) {
 		if attempt > 0 {
-			seeker, ok := reader.(io.Seeker)
-			if !ok {
-				return false, fserrors.RetryError(previousErr)
-			}
 			if _, seekErr := seeker.Seek(0, io.SeekStart); seekErr != nil {
 				return false, seekErr
 			}
 		}
+		defer func() {
+			if again && !seekable { // only the caller can send the bytes again
+				again, err = false, fserrors.RetryError(previousErr)
+			}
+		}()
 		var body io.Reader = io.LimitReader(reader, size)
 		if hasher != nil {
 			hasher.Reset()
