@@ -396,7 +396,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 		f.opt.UploadHost, transport, logicalFingerprint, f.opt.EncryptFiles, f.opt.ChunkSize, f.opt.ChannelID, f.opt.Enc.String()})
 	newAdmission := func() *uploadAdmission {
 		return &uploadAdmission{identity: identity, effectiveTarget: effective, kind: kind, fingerprint: fingerprint,
-			sourceFingerprint: sourceFingerprint, logicalFingerprint: logicalFingerprint}
+			sourceFingerprint: sourceFingerprint, logicalFingerprint: logicalFingerprint, mount: fs.IsMountStream(ctx)}
 	}
 	if isWrappedUpload(ctx, source) {
 		// Every attempt can send other bytes, so it shares no key, session or
@@ -474,7 +474,7 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 	scope.live[selected] = struct{}{}
 	selected.scope = scope
 	_, intent := fs.UploadAdmissionIntentFromContext(ctx)
-	selected.stream, selected.mount = !intent, fs.IsMountStream(ctx)
+	selected.stream = !intent
 	return selected, nil
 }
 
