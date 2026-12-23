@@ -755,11 +755,17 @@ func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, ca
 
 	// Move the item in the cache
 	c.mu.Lock()
+	replaced := c.item[newName]
 	if item, ok := c.item[name]; ok {
 		c.item[newName] = item
 		delete(c.item, name)
 	}
 	c.mu.Unlock()
+	if replaced != nil && replaced != item {
+		replaced.mu.Lock()
+		replaced._unlink()
+		replaced.mu.Unlock()
+	}
 
 	fs.Infof(name, "vfs cache: renamed in cache to %q", newName)
 	return nil

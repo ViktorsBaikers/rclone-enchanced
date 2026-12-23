@@ -87,6 +87,7 @@ type Item struct {
 	guardHeld         string // sticky non-runnable reason
 	mutationUncertain bool   // a local mutation marker outlived its data sync
 	renames           int    // number of renames, which replace the downloaders
+	unlinked          bool   // open, but the name was removed or taken by another item
 }
 
 // Info is persisted to backing store
@@ -177,8 +178,14 @@ func newItem(c *Cache, name string) (item *Item) {
 		item.info.Dirty = true
 		item.admissionErr = err
 	}
+	guard, ok := c.fremote.(fs.GuardedWriteFs)
+	guarded := ok && guard.GuardedWriteEnabled()
 	if statErr != nil && exists {
-		if item.info.Dirty || len(item.info.UploadAdmission) != 0 {
+		missing := os.IsNotExist(statErr) && !guarded
+		if item.info.Dirty && missing {
+			item._dataMissing()
+			err = nil
+		} else if item.info.Dirty || len(item.info.UploadAdmission) != 0 && !missing {
 			item.info.Dirty = true
 			item.admissionErr = fmt.Errorf("vfs cache: retaining unavailable dirty source: %w", statErr)
 		} else if os.IsNotExist(statErr) {
@@ -192,8 +199,6 @@ func newItem(c *Cache, name string) (item *Item) {
 	if statErr == nil {
 		item.info.Size = fi.Size()
 	}
-	guard, ok := c.fremote.(fs.GuardedWriteFs)
-	guarded := ok && guard.GuardedWriteEnabled()
 	if exists && err != nil {
 		if guarded {
 			fs.Errorf(name, "vfs cache: retaining unreadable metadata: %v", err)
@@ -210,6 +215,17 @@ func newItem(c *Cache, name string) (item *Item) {
 		item._loadGuard()
 	}
 	return item
+}
+
+// _dataMissing drops an unguarded dirty item whose data file is gone: there is
+// nothing left to upload, and keeping the item would block its name for ever.
+//
+// Call with the lock held.
+func (item *Item) _dataMissing() {
+	fs.Errorf(item.name, "vfs cache: cached data file is missing, changes which were not uploaded are lost")
+	item.info.clean()
+	item.admissionErr = nil
+	item._removeMeta("cached data file is missing")
 }
 
 // inUse returns true if the item is open or dirty
@@ -254,6 +270,9 @@ func (item *Item) load() (exists bool, err error) {
 //
 // call with the lock held
 func (item *Item) _save() (err error) {
+	if item.unlinked {
+		return nil // the metadata path may belong to another item
+	}
 	defer func() { item.admissionUnsaved = err != nil }()
 	if item.admissionErr != nil {
 		return item.admissionErr
@@ -636,7 +655,7 @@ func (item *Item) open(o fs.Object) (err error) {
 		// file if the remote fingerprint changed (e.g. modtime
 		// changed during a rename/move). In that case we must
 		// close the stale fd and fall through to _createFile.
-		if item._exists() {
+		if !item.unlinked && item._exists() {
 			return nil
 		}
 		fs.Debugf(item.name, "vfs cache: cache file vanished during grace period, recreating")
@@ -664,6 +683,7 @@ func (item *Item) open(o fs.Object) (err error) {
 		}
 	}
 
+	item.unlinked = false
 	err = item._createFile(osPath)
 	if err != nil {
 		if !item.info.Dirty && len(item.info.UploadAdmission) == 0 {
@@ -771,6 +791,10 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	ctx = fs.WithUploadAdmissionStore(ctx, &itemAdmissionStore{item: item, generation: generation})
 	// Transfer the temp file to the remote
 	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
+	if errors.Is(err, fs.ErrorObjectNotFound) && !item.guardActive {
+		item._dataMissing()
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("vfs cache: failed to find cache file: %w", err)
 	}
@@ -1008,7 +1032,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	// FIXME It would be nice to do this asynchronously however it
 	// would require keeping the downloaders alive after the item
 	// has been closed
-	if item.info.Dirty && item.o != nil && !item.mutationUncertain && item.guardHeld == "" {
+	if item.info.Dirty && item.o != nil && !item.unlinked && !item.mutationUncertain && item.guardHeld == "" {
 		err = item._ensure(0, item.info.Size)
 		if err != nil {
 			return fmt.Errorf("vfs cache: failed to download missing parts of cache file: %w", err)
@@ -1048,6 +1072,13 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	} else {
 		checkErr(item.fd.Close())
 		item.fd = nil
+	}
+
+	if item.unlinked {
+		// The data went with the handle, so nothing is saved or uploaded
+		item.info.clean()
+		item.modified = false
+		return err
 	}
 
 	// save the metadata once more since it may be dirty
@@ -1294,8 +1325,10 @@ func (item *Item) _remove(reason string) (wasWriting bool) {
 	wasWriting = item.c.writeback.Remove(item.writeBackID)
 	item.mu.Lock()
 	item.info.clean()
-	item._removeFile(reason)
-	item._removeMeta(reason)
+	if !item.unlinked {
+		item._removeFile(reason)
+		item._removeMeta(reason)
+	}
 	return wasWriting
 }
 
@@ -1303,10 +1336,32 @@ func (item *Item) _remove(reason string) (wasWriting bool) {
 //
 // This returns true if the file was in the transfer queue so may not
 // have completely uploaded yet.
+//
+// Open handles go on with the unlinked data file until they are closed.
 func (item *Item) remove(reason string) (wasWriting bool) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	return item._remove(reason)
+	if item.fd == nil {
+		return item._remove(reason)
+	}
+	item._removeFile(reason)
+	item._removeMeta(reason)
+	return item._unlink()
+}
+
+// _unlink detaches an item from its name, which was removed or taken by
+// another item. It returns true if the file was in the transfer queue.
+//
+// call with lock held
+func (item *Item) _unlink() (wasWriting bool) {
+	item.unlinked = true
+	if item.fd == nil {
+		item.info.clean()
+	}
+	unlockMutexForCall(&item.mu, func() {
+		wasWriting = item.c.writeback.Remove(item.writeBackID)
+	})
+	return wasWriting
 }
 
 // RemoveNotInUse is called to remove cache file that has not been accessed recently
@@ -1757,7 +1812,7 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 	}
 
 	// Check to see if object has shrunk - if so don't read too much.
-	if item.o != nil && !item.info.Dirty && item.o.Size() != item.info.Size {
+	if item.o != nil && !item.info.Dirty && !item.unlinked && item.o.Size() != item.info.Size {
 		fs.Debugf(item.o, "Size has changed from %d to %d", item.info.Size, item.o.Size())
 		err = item._truncate(item.o.Size())
 		if err != nil {

@@ -57,8 +57,8 @@ func newGatedCache(t *testing.T) (*fstest.Run, *Cache, *gatedFs) {
 	return r, c, f
 }
 
-// A reader which waits for a range while the downloaders are closed
-// gets the right bytes or an error, never the hole of the
+// A reader which waits for a range while the downloaders are closed or the
+// item loses its file gets the right bytes or an error, never the hole of the
 // sparse cache file.
 func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
 	const size, off, length = 8 << 20, 4096, 3 << 20
@@ -75,6 +75,9 @@ func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
 		}, true},
 		{"rename_without_object", func(t *testing.T, c *Cache, item *Item) {
 			require.NoError(t, c.Rename("file.bin", "new.bin", nil))
+		}, true},
+		{"remove", func(t *testing.T, c *Cache, item *Item) {
+			c.Remove("file.bin")
 		}, true},
 		{"truncate", func(t *testing.T, c *Cache, item *Item) {
 			require.NoError(t, item.Truncate(off+100))
