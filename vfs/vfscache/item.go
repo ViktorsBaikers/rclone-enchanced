@@ -101,6 +101,7 @@ type Item struct {
 	saves             int          // number of saves of the metadata
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
+	syncErr           error        // the last failure to sync the data, for the next fsync of a program
 	savedInfo         *Info        // what the metadata on the disk is, if it was synced
 	loadedInfo        *Info        // what it was at the start, until the first save
 	rangeSaves        int          // immediate saves of written ranges since the file was opened
@@ -429,7 +430,8 @@ func (item *Item) _fsync(release bool) (err error) {
 			item.synced = max(item.synced, changes)
 			return nil
 		} else if !errors.Is(err, os.ErrClosed) { // which is a close meanwhile
-			return fmt.Errorf("vfs cache item: failed to sync data: %w", err)
+			item.syncErr = fmt.Errorf("vfs cache item: failed to sync data: %w", err)
+			return item.syncErr
 		}
 	}
 	return nil
@@ -1316,7 +1318,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 
 	// Show item is clean and is eligible for cache removal
-	item.info.Dirty = false
+	item.info.Dirty, item.syncErr = false, nil
 	item.admissionUnsaved = false
 	item.incompleteLogged = false
 	// Clean metadata was committed before exposing the result.
@@ -2444,7 +2446,12 @@ func (item *Item) Sync() (err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	dirs := make(map[string]struct{})
-	if err = item._sync(dirs); err != nil {
+	err = item._sync(dirs)
+	if err == nil && item.info.Dirty {
+		err = item.syncErr // of the background, as the system reports it once
+	}
+	item.syncErr = nil
+	if err != nil {
 		return err
 	}
 	for dir := range dirs {
@@ -2461,6 +2468,10 @@ func (item *Item) Sync() (err error) {
 func (item *Item) syncNew(dirs map[string]struct{}) (name string, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
+	if item.admissionChanging {
+		item.c.syncSoon(item) // that can last, and the others do not wait
+		return item.name, nil
+	}
 	if item.info.Dirty {
 		err = item._sync(dirs)
 	}

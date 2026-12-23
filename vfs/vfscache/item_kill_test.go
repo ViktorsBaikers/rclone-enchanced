@@ -3,6 +3,7 @@ package vfscache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -370,4 +371,59 @@ func withRemote(t *testing.T, root, dir string, use func()) {
 	}()
 	copyDir(t, dir, root)
 	use()
+}
+
+// Linux reports a failed sync once. If the background got it, the next fsync of
+// the program still has to fail.
+func TestFsyncReportsBackgroundFailure(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("contents"), 0)
+	require.NoError(t, err)
+	previous := fsync
+	defer func() { fsync = previous }()
+	fsync = func(f *os.File) error { return errors.New("I/O error") }
+	_, err = item.syncNew(map[string]struct{}{})
+	require.Error(t, err)
+	fsync = previous
+	_, err = item.syncNew(map[string]struct{}{}) // finds nothing wrong
+	require.NoError(t, err)
+	require.ErrorContains(t, item.Sync(), "I/O error")
+	require.NoError(t, item.Sync())
+	require.NoError(t, item.Close(nil))
+}
+
+// A file which is held up, as while the remote removes it, does not hold up the
+// background sync of the others.
+func TestSyncerSkipsBusyItem(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	c.syncDelay = 10 * time.Millisecond
+	for i := range 10 {
+		item, _ := c.get(fmt.Sprintf("f%d", i))
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("contents"), 0)
+		require.NoError(t, err)
+	}
+	pause := c.PauseUploads("f4")
+	for i := range 10 {
+		c.syncSoon(c.item[fmt.Sprintf("f%d", i)])
+	}
+	synced := func() (n int) {
+		for i := range 10 {
+			item := c.item[fmt.Sprintf("f%d", i)]
+			item.mu.Lock()
+			if !item._unsynced() {
+				n++
+			}
+			item.mu.Unlock()
+		}
+		return n
+	}
+	assert.Eventually(t, func() bool { return synced() == 9 }, 10*time.Second, 10*time.Millisecond)
+	pause.Resume()
+	assert.Eventually(t, func() bool { return synced() == 10 }, 10*time.Second, 10*time.Millisecond)
+	for i := range 10 {
+		require.NoError(t, c.item[fmt.Sprintf("f%d", i)].Close(nil))
+	}
 }
