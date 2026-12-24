@@ -3,8 +3,8 @@
 package vfscache
 
 import (
+	"fmt"
 	"os"
-	"strconv"
 	"syscall"
 )
 
@@ -16,5 +16,5 @@ func dataID(osPath string) (string, error) {
 	} else if err != nil {
 		return "", err
 	}
-	return strconv.FormatUint(uint64(fi.Sys().(*syscall.Stat_t).Ino), 10), nil
+	return fmt.Sprint(fi.Sys().(*syscall.Stat_t).Ino), nil
 }
