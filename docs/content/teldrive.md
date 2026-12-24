@@ -34,8 +34,11 @@ Before reusing a stored part, rclone reads the current bytes and compares their
 length and checksum with the stored proof. Equal bytes avoid another upload.
 Different bytes never reach completion: rclone aborts the session, so that
 TelDrive deletes its parts, and the next retry sends the whole file in a new
-session. A comparison that fails, for example because of a read error, aborts
-nothing. Missing proof and legacy unaligned
+session. If a completion of the old bytes has already stored the file, the new
+session replaces that file. rclone aborts nothing if the comparison itself
+fails, for example because of a read error, if the same command has sent a
+completion whose outcome is unknown, or for a guarded upload: these return an
+error and keep the session. Missing proof and legacy unaligned
 sessions cannot be safely resumed. Unknown-size uploads must prove actual EOF
 and visit every stored part before completion.
 
@@ -89,10 +92,13 @@ frozen request and selected session are not user-supplied settings or authority.
 After selection, rclone retrieves that exact session in every state. A lost
 create acknowledgement repeats the same frozen request and key. Missing,
 terminal or undecodable outcomes do not select another session or re-resolve
-the parent. Only a session that TelDrive reports as aborted or expired while its
-destination is still available is replaced: the same frozen request gets a new
-key. This does not happen after this command sent a completion whose outcome is
-unknown, and not for guarded uploads. A compatible session found during initial resume is
+the parent, with three exceptions, in which the same frozen request gets a new
+key: TelDrive reports the session as aborted or expired while its destination is
+still available; the session has completed with other bytes than the source has
+now; or it ended before rclone received its ID, so that no part was sent to it.
+An expired session is replaced only after TelDrive has confirmed its abort, so a
+completion that is still running either wins or is refused. Guarded uploads
+never replace a session. A compatible session found during initial resume is
 selected before its exact authorized lookup and before reading parts. A legacy
 session with an unprovable destination is unavailable, including a genuinely
 old root upload; an automatic retry cannot turn it into new root intent.
@@ -119,7 +125,10 @@ Destination-role NewObject, paged ListP and recursive ListR reconcile both
 requested and effective targets before equality can skip work. Source reads
 remain source reads. Enumeration respects the selected source root and filters;
 an excluded or unrelated sibling is not blocked merely for sharing a directory.
-Missing, denied, live, expired, mismatched or undecodable proof fails closed.
+Missing, denied, mismatched or undecodable proof fails closed. So does a session
+that is live, or expired without a final state, if the command has sent it a
+completion whose outcome is unknown, or if a journal holds it. Otherwise the
+next pass of the command continues or replaces the session.
 A copy has no read-only exact-outcome route: discovery refuses an unknown copy
 outcome instead of sending an allocation-capable POST as a lookup. Restored
 size/modtime equality is never current byte proof or source-deletion permission.
@@ -139,7 +148,7 @@ private metadata through a synced same-directory temporary file and rename.
 Retry, reopen, queue expiry, Reset and process restart retain that journal.
 Reset still skips dirty files. Only an actual new write/truncation/create or a
 changed-target user rename can rotate it, after the old writer is canceled.
-A replaced session changes only the request key and the selected upload in it.
+Replacing a session changes only the request key and the selected upload in it.
 Failed persistence or a stale writer cannot acknowledge the generation as clean.
 Successful cache writes persist their present ranges, sparse-zero ranges and logical size
 before returning, including later writes in the same unfrozen generation. A metadata-save

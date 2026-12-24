@@ -172,7 +172,13 @@ func TestAdmissionStoreReplacesEndedSession(t *testing.T) {
 	store := item.admissionStore()
 	state, err := store.LoadUploadAdmission(ctx)
 	require.NoError(t, err)
-	state.RequestKey, state.IntentFingerprint, state.Request, state.UploadID = "key", "intent", []byte("{}"), "first"
+	state.RequestKey, state.IntentFingerprint, state.Request = "lost", "intent", []byte("{}")
+	require.NoError(t, store.StoreUploadAdmission(ctx, state))
+	state.RequestKey, state.Ended = "key", "other"
+	require.Error(t, store.StoreUploadAdmission(ctx, state))
+	state.Ended = "lost" // the server never told the name of its session
+	require.NoError(t, store.StoreUploadAdmission(ctx, state))
+	state.UploadID, state.Ended = "first", ""
 	require.NoError(t, store.StoreUploadAdmission(ctx, state))
 
 	next := state
@@ -180,6 +186,7 @@ func TestAdmissionStoreReplacesEndedSession(t *testing.T) {
 	for name, change := range map[string]func(*fs.UploadAdmissionState){
 		"nothing ended":   func(s *fs.UploadAdmissionState) { s.Ended = "" },
 		"another session": func(s *fs.UploadAdmissionState) { s.Ended = "other" },
+		"only its key":    func(s *fs.UploadAdmissionState) { s.Ended = "key" },
 		"another request": func(s *fs.UploadAdmissionState) { s.Request = []byte("[]") },
 		"another intent":  func(s *fs.UploadAdmissionState) { s.IntentFingerprint = "other" },
 		"no key":          func(s *fs.UploadAdmissionState) { s.RequestKey = "" },

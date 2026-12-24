@@ -230,6 +230,11 @@ func (o *Object) restartUpload(ctx context.Context, admission *uploadAdmission, 
 	if err != nil {
 		return err
 	}
+	return o.replaceSession(ctx, admission, uploadID, why)
+}
+
+// replaceSession makes the next request of admission begin a new session.
+func (o *Object) replaceSession(ctx context.Context, admission *uploadAdmission, uploadID, why string) error {
 	if err := admission.restart(ctx, uploadID); err != nil {
 		return err
 	}
@@ -239,10 +244,11 @@ func (o *Object) restartUpload(ctx context.Context, admission *uploadAdmission, 
 
 // storedPartDiffers returns the error for a stored part that is not that of the
 // source, which has changed since. No attempt can use the session any more, so
-// it ends, and the next attempt begins a new one.
+// it ends, unless it has stored the old content already, and the next attempt
+// begins a new one.
 func (o *Object) storedPartDiffers(ctx context.Context, info *uploadInfo, partNo int) error {
 	err := fmt.Errorf("stored upload part %d does not match source", partNo)
-	if info.admission == nil || info.guarded != nil || info.completed || info.admission.completing() ||
+	if info.admission == nil || info.guarded != nil || info.admission.completing() ||
 		info.expectedSize < 0 && info.admission.shared() { // another stream can still use the session
 		return err
 	}
@@ -251,10 +257,14 @@ func (o *Object) storedPartDiffers(ctx context.Context, info *uploadInfo, partNo
 	if info.differsErr != nil {
 		return info.differsErr
 	}
-	if endErr := o.restartUpload(ctx, info.admission, info.uploadID, fmt.Sprintf("ended because its part %d differs from the source", partNo)); endErr != nil {
+	replace, why := o.restartUpload, "ended because its part %d differs from the source"
+	if info.completed {
+		replace, why = o.replaceSession, "stored other content, its part %d differs from the source"
+	}
+	if endErr := replace(ctx, info.admission, info.uploadID, fmt.Sprintf(why, partNo)); endErr != nil {
 		info.differsErr = fmt.Errorf("%w, and its session did not end: %w", err, endErr)
 	} else {
-		info.differsErr = fserrors.RetryError(fmt.Errorf("%w: its session has ended", err))
+		info.differsErr = fserrors.RetryError(fmt.Errorf("%w: a new session begins", err))
 	}
 	return info.differsErr
 }
@@ -342,7 +352,7 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			fs.Debugf(o.fs, "upload session resumed: session %s, stored parts %d", info.uploadID, len(info.storedParts))
 			return info, nil
 		}
-		if !sessionHasEnded(err) || admission.completing() {
+		if !sessionHasEnded(err) {
 			return nil, err
 		}
 		if err := o.restartUpload(ctx, admission, selected.uploadID, "has ended"); err != nil {
@@ -368,6 +378,13 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 	})
 	if err != nil {
 		fs.Debugf(o.fs, "upload session create failed: %s", logCause(err))
+		if sameKeyHasEnded(err) { // nothing was sent to that session, because its name was never known
+			if err := admission.restart(ctx, selected.key); err != nil {
+				return nil, err
+			}
+			fs.Logf(o.fs, "upload session has ended before it was used: a new session begins")
+			return nil, fserrors.RetryError(err)
+		}
 		if fresh && refusedOutright(err, attempts) {
 			admission.finish(false)
 		}
@@ -978,7 +995,7 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	var file api.FileInfo
 	var resp *http.Response
 	attempts := 0
-	info.admission.addCompletes(1)
+	info.admission.addCompletes(info.uploadID, 1)
 	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		attempts++
 		var callErr error
@@ -989,7 +1006,7 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	})
 	if err != nil {
 		if refusedOutright(err, attempts) {
-			info.admission.addCompletes(-1)
+			info.admission.addCompletes(info.uploadID, -1)
 		}
 		return nil, err
 	}

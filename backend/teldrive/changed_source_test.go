@@ -21,6 +21,7 @@ import (
 	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/lib/pacer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -251,6 +252,7 @@ func TestFailedCheckKeepsSession(t *testing.T) {
 				ci.MultiThreadStreams, ci.MultiThreadCutoff = streams, 1
 				f := s.plain(ctx, "", false)
 				c.interrupted(ctx, s, f)
+				f.pacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond)))
 				src, data := c.object(ctx), c.data
 				switch tc {
 				case "source":
@@ -369,6 +371,142 @@ func TestChangedSourceTwoClients(t *testing.T) {
 			assert.LessOrEqual(t, s.requested("DELETE "), 2)
 			requireWrapped(ctx, t, f, map[string][]byte{"film": data})
 		})
+	}
+}
+
+// A completion of the old content that still ran wins against the end of its
+// session. The file is replaced once by its new content; if that is the same,
+// the completion counts as the result.
+func TestChangedSourceAfterOldCompletion(t *testing.T) {
+	for _, streams := range []int{0, 4} {
+		for _, journal := range []bool{false, true} {
+			for _, same := range []bool{false, true} {
+				t.Run(fmt.Sprintf("streams=%d/journal=%t/same content=%t", streams, journal, same), func(t *testing.T) {
+					ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
+					if journal {
+						ctx = fs.WithUploadAdmissionStore(ctx, &reformattingJournal{b2AdmissionJournal{state: fs.UploadAdmissionState{Generation: uuid.NewString()}}})
+					}
+					f := s.plain(ctx, "", false)
+					c.interrupted(ctx, s, f)
+					fs.GetConfig(ctx).MultiThreadStreams, fs.GetConfig(ctx).MultiThreadCutoff = streams, 1
+					old := c.data
+					complete := func(int) int {
+						session := s.sessions[s.order[0]]
+						if session.State == "open" {
+							session.parts[4] = old[3*tdhash.BlockSize:]
+							session.State, session.FileId = "completed", s.store("", "film", session.ModTime, old).Id
+						}
+						return 0
+					}
+					data := old
+					if same {
+						complete(1)
+					} else {
+						s.onDelete = complete
+						data = c.change(1, "CHANGED")
+						require.Error(t, c.upload(ctx, f))
+					}
+					require.NoError(t, c.upload(ctx, f))
+					requireWrapped(ctx, t, f, map[string][]byte{"film": data})
+					if same {
+						assert.Equal(t, []string{"completed"}, s.states())
+						assert.Len(t, s.stored, 1)
+						assert.Zero(t, s.requested("DELETE "))
+					} else {
+						assert.Equal(t, []string{"completed", "completed"}, s.states())
+						assert.Len(t, s.stored, 2)
+						assert.Equal(t, 1, s.requested("DELETE "))
+					}
+				})
+			}
+		}
+	}
+}
+
+// The session can end just before its completion. The next pass of the command
+// begins a new one, because the server says that the old one has no file.
+func TestRetryPassAfterRefusedCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		lost  bool // the answer to the completion
+		want  bool
+	}{
+		{state: "aborted", want: true},
+		{state: "aborted", lost: true, want: true},
+		{state: "expired", lost: true, want: true},
+		{state: "overdue", want: true},
+		{state: "overdue", lost: true}, // the completion could still be running
+	} {
+		t.Run(fmt.Sprintf("%s/lost=%t", tc.state, tc.lost), func(t *testing.T) {
+			ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
+			f, src := s.plain(ctx, "", false), c.object(ctx).Fs().(fs.Fs)
+			end := func(session int) {
+				if session == 1 {
+					s.mu.Lock()
+					s.sessions[s.order[0]].State = tc.state
+					s.mu.Unlock()
+				}
+			}
+			s.beforeDone = end
+			if tc.lost {
+				s.dropDone = func(session int) bool { return session == 1 }
+			}
+			require.Error(t, retryPass(ctx, f, src))
+			end(1)
+			s.failPart = func(_, part int) bool { return part == 4 }
+			require.Error(t, retryPass(ctx, f, src))
+			s.failPart = nil
+			err := retryPass(ctx, f, src)
+			if !tc.want {
+				require.Error(t, err)
+				assert.Len(t, s.order, 1)
+				assert.Empty(t, s.stored)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, s.order, 2)
+			assert.Len(t, s.stored, 1)
+			requireWrapped(ctx, t, f, map[string][]byte{"source": c.data})
+		})
+	}
+}
+
+// A late refusal of a completion does not count for the session that follows.
+func TestCompletionsOfReplacedSession(t *testing.T) {
+	ctx := context.Background()
+	a := &uploadAdmission{key: "key", uploadID: "first"}
+	a.addCompletes("first", 1)
+	require.NoError(t, a.restart(ctx, "first"))
+	assert.False(t, a.completing())
+	a.uploadID = "second"
+	a.addCompletes("second", 1)
+	a.addCompletes("first", -1)
+	assert.True(t, a.completing())
+	require.NoError(t, a.restart(ctx, "first"))
+	assert.Equal(t, "second", a.uploadID)
+}
+
+// The answer to the creation was lost, and the session ended before rclone sent
+// the same key again.
+func TestCreationOfEndedSession(t *testing.T) {
+	for _, state := range []string{"aborted", "expired", "overdue"} {
+		for _, journal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/journal=%t", state, journal), func(t *testing.T) {
+				ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
+				if journal {
+					ctx = fs.WithUploadAdmissionStore(ctx, &reformattingJournal{b2AdmissionJournal{state: fs.UploadAdmissionState{Generation: uuid.NewString()}}})
+				}
+				f := s.plain(ctx, "", false)
+				s.loseNew = func(string) bool { return true }
+				require.Error(t, c.upload(ctx, f))
+				require.Len(t, s.order, 1)
+				s.loseNew = nil
+				s.sessions[s.order[0]].State = state
+				require.NoError(t, c.upload(ctx, f))
+				assert.Equal(t, []string{state, "completed"}, s.states())
+				requireWrapped(ctx, t, f, map[string][]byte{"film": c.data})
+			})
+		}
 	}
 }
 

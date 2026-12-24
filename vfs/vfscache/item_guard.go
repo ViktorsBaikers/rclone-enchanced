@@ -2,6 +2,7 @@ package vfscache
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,7 +75,7 @@ func (store *itemAdmissionStore) StoreUploadAdmission(ctx context.Context, state
 	if err != nil {
 		return err
 	}
-	restart := !item.guardActive && state.Ended != "" && state.Ended == previous.UploadID &&
+	restart := !item.guardActive && state.Ended != "" && state.Ended == cmp.Or(previous.UploadID, previous.RequestKey) &&
 		state.RequestKey != "" && state.UploadID == ""
 	if state.Generation != previous.Generation ||
 		(previous.RequestKey != "" && (previous.RequestKey != state.RequestKey && !restart ||

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	mathrand "math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,21 +56,31 @@ func readOnce(t *testing.T, dir string) float64 {
 	return 3
 }
 
-func uploadSource(ctx context.Context, t *testing.T, settle bool) (dir string, src fs.Object, data []byte) {
+func uploadSource(ctx context.Context, t *testing.T) (dir string, src fs.Object, data []byte) {
 	data = make([]byte, 3*tdhash.BlockSize+5)
 	_, err := rand.Read(data)
 	require.NoError(t, err)
 	src = wrapSource(ctx, t, data)
-	if settle {
-		time.Sleep(settled)
-	}
 	return src.Fs().Root(), src, data
+}
+
+// settledRuns are subtests whose files exist already, so that all of them get
+// old in one wait.
+type settledRuns []func()
+
+func (runs settledRuns) run() {
+	time.Sleep(settled)
+	for _, run := range runs {
+		run()
+	}
 }
 
 // An upload reads a local file once if the file system shows that nobody
 // changed it. A file that is too young for that is read again before the upload
 // completes, and rclone reads it a third time if it is still too young then.
 func TestUploadReadsSourceOnce(t *testing.T) {
+	var later settledRuns
+	defer func() { later.run() }()
 	for _, tc := range []struct {
 		name  string
 		fresh bool
@@ -84,11 +95,16 @@ func TestUploadReadsSourceOnce(t *testing.T) {
 		{name: "just written, slow", fresh: true, slow: true, setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff = 1 }},
 	} {
 		for _, move := range []bool{false, true} {
-			t.Run(tc.name+map[bool]string{true: "/move", false: "/copy"}[move], func(t *testing.T) {
+			var dir string
+			var src fs.Object
+			var data []byte
+			run := func(t *testing.T) {
 				ctx, s := wrapContext(t), newWrapServer(t)
 				f := s.plain(ctx, "", false)
 				tc.setup(fs.GetConfig(ctx), f)
-				dir, src, data := uploadSource(ctx, t, !tc.fresh)
+				if tc.fresh {
+					dir, src, data = uploadSource(ctx, t)
+				}
 				want := readOnce(t, dir)
 				switch {
 				case tc.slow:
@@ -109,7 +125,14 @@ func TestUploadReadsSourceOnce(t *testing.T) {
 				requireWrapped(ctx, t, f, map[string][]byte{"film": data})
 				_, err = os.Stat(filepath.Join(dir, "source"))
 				assert.Equal(t, move, os.IsNotExist(err), "%v", err)
-			})
+			}
+			name := tc.name + map[bool]string{true: "/move", false: "/copy"}[move]
+			if tc.fresh {
+				t.Run(name, run)
+				continue
+			}
+			dir, src, data = uploadSource(wrapContext(t), t)
+			later = append(later, func() { t.Run(name, run) })
 		}
 	}
 }
@@ -117,7 +140,8 @@ func TestUploadReadsSourceOnce(t *testing.T) {
 // A file that changes during the upload is not published, whatever its name,
 // size and times say, and a move does not delete it.
 func TestUploadRefusesChangedSource(t *testing.T) {
-	var mapped []byte
+	var later settledRuns
+	defer func() { later.run() }()
 	change := func(t *testing.T, name string) {
 		fd, err := os.OpenFile(name, os.O_WRONLY, 0)
 		require.NoError(t, err)
@@ -130,14 +154,14 @@ func TestUploadRefusesChangedSource(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		before func(t *testing.T, name string)
-		during func(t *testing.T, name string)
+		before func(name string) (mapped []byte)
+		during func(t *testing.T, name string, mapped []byte)
 	}{
-		{name: "time restored", during: func(t *testing.T, name string) {
+		{name: "time restored", during: func(t *testing.T, name string, _ []byte) {
 			change(t, name)
 			times(t, name)
 		}},
-		{name: "replaced by a rename", during: func(t *testing.T, name string) {
+		{name: "replaced by a rename", during: func(t *testing.T, name string, _ []byte) {
 			data, err := os.ReadFile(name)
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(name+".new", data, 0o600))
@@ -145,36 +169,34 @@ func TestUploadRefusesChangedSource(t *testing.T) {
 			times(t, name+".new")
 			require.NoError(t, os.Rename(name+".new", name))
 		}},
-		{name: "written through an old mapping", before: func(t *testing.T, name string) {
+		{name: "written through an old mapping", before: func(name string) []byte {
 			fd, err := os.OpenFile(name, os.O_RDWR, 0)
 			require.NoError(t, err)
-			mapped, err = unix.Mmap(int(fd.Fd()), 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			mapped, err := unix.Mmap(int(fd.Fd()), 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 			require.NoError(t, err)
 			require.NoError(t, fd.Close())
 			t.Cleanup(func() { _ = unix.Munmap(mapped) })
 			mapped[4095] = 'a' // the page is dirty now, so the next write does not move the time
-		}, during: func(*testing.T, string) { copy(mapped, "CHANGED") }},
+			return mapped
+		}, during: func(_ *testing.T, _ string, mapped []byte) { copy(mapped, "CHANGED") }},
 	} {
 		for _, settle := range []bool{false, true} {
 			for _, streams := range []int{0, 4} {
 				for _, ignore := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s/settled=%t/streams=%d/ignore checksum=%t", tc.name, settle, streams, ignore), func(t *testing.T) {
+					dir := t.TempDir()
+					name := filepath.Join(dir, "source")
+					require.NoError(t, os.WriteFile(name, bytes.Repeat([]byte("a"), 3*tdhash.BlockSize+5), 0o600))
+					var mapped []byte
+					if tc.before != nil {
+						mapped = tc.before(name)
+					}
+					times(t, name)
+					run := func(t *testing.T) {
 						ctx, s := wrapContext(t), newWrapServer(t)
 						ctx = accounting.WithStatsGroup(ctx, t.Name())
 						ci := fs.GetConfig(ctx)
 						ci.LowLevelRetries, ci.MultiThreadCutoff, ci.MultiThreadStreams, ci.IgnoreChecksum = 1, 1, streams, ignore
 						f := s.plain(ctx, "", false)
-						dir := t.TempDir()
-						name := filepath.Join(dir, "source")
-						data := bytes.Repeat([]byte("a"), 3*tdhash.BlockSize+5)
-						require.NoError(t, os.WriteFile(name, data, 0o600))
-						if tc.before != nil {
-							tc.before(t, name)
-						}
-						times(t, name)
-						if settle {
-							time.Sleep(settled)
-						}
 						local, err := fs.NewFs(ctx, dir)
 						require.NoError(t, err)
 						src, err := local.NewObject(ctx, "source")
@@ -182,7 +204,7 @@ func TestUploadRefusesChangedSource(t *testing.T) {
 						var once sync.Once
 						s.onPart = func(_, part int) {
 							if part == 1 {
-								once.Do(func() { tc.during(t, name) })
+								once.Do(func() { tc.during(t, name, mapped) })
 							}
 						}
 						_, err = operations.Move(ctx, f, nil, "film", src)
@@ -191,7 +213,13 @@ func TestUploadRefusesChangedSource(t *testing.T) {
 						now, err := os.ReadFile(name)
 						require.NoError(t, err, "the changed source is gone")
 						assert.True(t, bytes.HasPrefix(now, []byte("CHANGED")))
-					})
+					}
+					title := fmt.Sprintf("%s/settled=%t/streams=%d/ignore checksum=%t", tc.name, settle, streams, ignore)
+					if settle {
+						later = append(later, func() { t.Run(title, run) })
+					} else {
+						t.Run(title, run)
+					}
 				}
 			}
 		}
@@ -202,57 +230,57 @@ func TestUploadRefusesChangedSource(t *testing.T) {
 // not deleted. A write through an old mapping changes none of its times: with one
 // stream nobody sees it, because rclone keeps the hash that it makes on the way.
 func TestMoveKeepsLateChange(t *testing.T) {
+	var later settledRuns
+	defer func() { later.run() }()
 	for _, tc := range []string{"old mapping", "old mapping, just written", "old mapping, tmpfs", "write", "write, times restored"} {
 		for _, streams := range []int{0, 4} {
 			if streams == 0 && strings.HasPrefix(tc, "old mapping") {
 				continue
 			}
-			t.Run(fmt.Sprintf("%s/streams=%d", tc, streams), func(t *testing.T) {
+			dir := t.TempDir()
+			if strings.HasSuffix(tc, "tmpfs") {
+				var err error
+				dir, err = os.MkdirTemp("/dev/shm", "rclone-test")
+				if err != nil {
+					t.Logf("%s not tested: %v", tc, err)
+					continue
+				}
+				t.Cleanup(func() { assert.NoError(t, os.RemoveAll(dir)) })
+			}
+			name := filepath.Join(dir, "source")
+			require.NoError(t, os.WriteFile(name, bytes.Repeat([]byte("a"), 3*tdhash.BlockSize+5), 0o600))
+			fd, err := os.OpenFile(name, os.O_RDWR, 0)
+			require.NoError(t, err)
+			restore := func() { assert.NoError(t, os.Chtimes(name, time.Unix(1000, 0), time.Unix(1000, 0))) }
+			change := func() {
+				fd, err := os.OpenFile(name, os.O_WRONLY, 0)
+				if !assert.NoError(t, err) {
+					return
+				}
+				_, err = fd.WriteAt([]byte("X"), 3*tdhash.BlockSize)
+				assert.NoError(t, err)
+				assert.NoError(t, fd.Close())
+			}
+			switch {
+			case strings.HasPrefix(tc, "old mapping"):
+				mapped, err := unix.Mmap(int(fd.Fd()), 3*tdhash.BlockSize, 5, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, unix.Munmap(mapped)) })
+				mapped[1] = 'b' // the page is dirty now, so the next write does not move the time
+				change = func() { mapped[0] = 'X' }
+			case strings.HasSuffix(tc, "restored"):
+				write := change
+				change = func() {
+					write()
+					restore()
+				}
+			}
+			require.NoError(t, fd.Close())
+			restore()
+			run := func(t *testing.T) {
 				ctx, s := wrapContext(t), newWrapServer(t)
 				fs.GetConfig(ctx).MultiThreadCutoff, fs.GetConfig(ctx).MultiThreadStreams = 1, streams
 				f := s.plain(ctx, "", false)
-				dir := t.TempDir()
-				if strings.HasSuffix(tc, "tmpfs") {
-					var err error
-					dir, err = os.MkdirTemp("/dev/shm", "rclone-test")
-					if err != nil {
-						t.Skip(err)
-					}
-					t.Cleanup(func() { assert.NoError(t, os.RemoveAll(dir)) })
-				}
-				name := filepath.Join(dir, "source")
-				require.NoError(t, os.WriteFile(name, bytes.Repeat([]byte("a"), 3*tdhash.BlockSize+5), 0o600))
-				fd, err := os.OpenFile(name, os.O_RDWR, 0)
-				require.NoError(t, err)
-				restore := func() { assert.NoError(t, os.Chtimes(name, time.Unix(1000, 0), time.Unix(1000, 0))) }
-				change := func() {
-					fd, err := os.OpenFile(name, os.O_WRONLY, 0)
-					if !assert.NoError(t, err) {
-						return
-					}
-					_, err = fd.WriteAt([]byte("X"), 3*tdhash.BlockSize)
-					assert.NoError(t, err)
-					assert.NoError(t, fd.Close())
-				}
-				switch {
-				case strings.HasPrefix(tc, "old mapping"):
-					mapped, err := unix.Mmap(int(fd.Fd()), 3*tdhash.BlockSize, 5, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-					require.NoError(t, err)
-					defer func() { assert.NoError(t, unix.Munmap(mapped)) }()
-					mapped[1] = 'b' // the page is dirty now, so the next write does not move the time
-					change = func() { mapped[0] = 'X' }
-				case strings.HasSuffix(tc, "restored"):
-					write := change
-					change = func() {
-						write()
-						restore()
-					}
-				}
-				require.NoError(t, fd.Close())
-				restore()
-				if !strings.HasSuffix(tc, "just written") {
-					time.Sleep(settled)
-				}
 				local, err := fs.NewFs(ctx, dir)
 				require.NoError(t, err)
 				src, err := local.NewObject(ctx, "source")
@@ -264,7 +292,13 @@ func TestMoveKeepsLateChange(t *testing.T) {
 				now, err := os.ReadFile(name)
 				require.NoError(t, err, "the change is lost with the source")
 				assert.Equal(t, byte('X'), now[3*tdhash.BlockSize])
-			})
+			}
+			title := fmt.Sprintf("%s/streams=%d", tc, streams)
+			if strings.HasSuffix(tc, "just written") {
+				t.Run(title, run)
+			} else {
+				later = append(later, func() { t.Run(title, run) })
+			}
 		}
 	}
 }
@@ -277,7 +311,7 @@ func TestResumedUploadReadsWholeSource(t *testing.T) {
 			ctx, s := wrapContext(t), newWrapServer(t)
 			ci := fs.GetConfig(ctx)
 			ci.LowLevelRetries, ci.MultiThreadStreams = 1, 0
-			dir, src, data := uploadSource(ctx, t, true)
+			dir, src, data := uploadSource(ctx, t)
 			s.failPart = func(_, part int) bool { return part == 3 }
 			_, err := operations.Copy(ctx, s.plain(ctx, "", false), nil, "film", src)
 			require.Error(t, err)
@@ -287,8 +321,8 @@ func TestResumedUploadReadsWholeSource(t *testing.T) {
 				data = append([]byte("CHANGED"), data[7:]...)
 				require.NoError(t, os.WriteFile(name, data, 0o600))
 				require.NoError(t, os.Chtimes(name, time.Unix(1000, 0), time.Unix(1000, 0)))
-				time.Sleep(settled)
 			}
+			time.Sleep(settled)
 
 			ctx = wrapContext(t) // another process
 			fs.GetConfig(ctx).LowLevelRetries, fs.GetConfig(ctx).MultiThreadStreams = 1, 0
@@ -340,7 +374,7 @@ func writeBackOfFileInUse(t *testing.T, restored bool) {
 	fs.GetConfig(ctx).MultiThreadCutoff = 1
 	f := s.plain(ctx, "", false)
 	opt := vfscommon.Opt
-	opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(1200*time.Millisecond)
+	opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(100*time.Millisecond)
 	v := vfs.New(ctx, f, &opt)
 	defer func() { assert.NoError(t, v.CleanUp()) }()
 	defer v.Shutdown()
@@ -361,7 +395,7 @@ func writeBackOfFileInUse(t *testing.T, restored bool) {
 			_, err = fh.WriteAt([]byte("CHANGED"), 0)
 			assert.NoError(t, err)
 			go func() {
-				time.Sleep(time.Second) // the upload goes on for a while with the writer still there
+				time.Sleep(300 * time.Millisecond) // the upload goes on for a while with the writer still there
 				assert.NoError(t, fh.Close())
 				if restored { // the parts sent before belong to a file with the same size and time
 					assert.NoError(t, v.Chtimes("film", time.Unix(1000, 0), time.Unix(1000, 0)))
@@ -390,4 +424,102 @@ func writeBackOfFileInUse(t *testing.T, restored bool) {
 			assert.Contains(t, []string{want, tdhash.SumString(old)}, file.Hash.Value, "mixed bytes were published")
 		}
 	}
+}
+
+// One file is written again at random moments with the same size and time, by a
+// mount that restarts, on a server that loses requests and answers. Whatever
+// happens, the last content arrives, after the older ones, and replaces them.
+func TestWriteBackOfRewrittenFile(t *testing.T) {
+	for seed := range int64(6) {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) { writeBackOfRewrittenFile(t, seed) })
+	}
+}
+
+func writeBackOfRewrittenFile(t *testing.T, seed int64) {
+	cacheDir := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
+	var mu sync.Mutex
+	random, calm := mathrand.New(mathrand.NewSource(seed)), false
+	below := func(n int) int {
+		mu.Lock()
+		defer mu.Unlock()
+		if calm {
+			return n - 1
+		}
+		return random.Intn(n)
+	}
+	s := newWrapServer(t)
+	s.failPart = func(_, _ int) bool { return below(8) == 0 }
+	s.loseDone = func(int) bool { return below(3) == 0 }
+	s.dropDone = func(int) bool { return below(4) == 0 }
+	s.loseNew = func(string) bool { return below(4) == 0 }
+	s.beforeDone = func(int) { time.Sleep(time.Duration(below(100)) * time.Millisecond) }
+	s.onDelete = func(session int) int {
+		switch below(4) {
+		case 0:
+			return 503
+		case 1: // the session ends, but the answer is lost
+			if session := s.sessions[s.order[session-1]]; session.State == "open" {
+				session.State = "aborted"
+			}
+			return 503
+		}
+		return 0
+	}
+	mount := func() *vfs.VFS {
+		ctx := wrapContext(t)
+		fs.GetConfig(ctx).MultiThreadCutoff, fs.GetConfig(ctx).LowLevelRetries = 1, 2
+		opt := vfscommon.Opt
+		opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(20*time.Millisecond)
+		return vfs.New(ctx, s.plain(ctx, "", false), &opt)
+	}
+	v := mount()
+	defer func() { v.Shutdown() }()
+	stamp := func(version int) []byte { return fmt.Appendf(nil, "%08d", version) }
+	offsets := []int64{0, tdhash.BlockSize, 2 * tdhash.BlockSize}
+	const versions = 4
+	for version := range versions {
+		fh, err := v.OpenFile("film", os.O_RDWR|os.O_CREATE, 0o600)
+		require.NoError(t, err)
+		if version == 0 {
+			require.NoError(t, fh.Truncate(3*tdhash.BlockSize+5))
+		}
+		for _, offset := range offsets {
+			_, err = fh.WriteAt(stamp(version), offset)
+			require.NoError(t, err)
+		}
+		require.NoError(t, fh.Close())
+		require.NoError(t, v.Chtimes("film", time.Unix(1000, 0), time.Unix(1000, 0)))
+		time.Sleep(time.Duration(below(300)) * time.Millisecond)
+		if below(3) == 0 {
+			v.Shutdown()
+			v = mount()
+		}
+	}
+	mu.Lock()
+	calm = true
+	mu.Unlock()
+	assert.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		file := s.at("film")
+		return file != nil && bytes.HasPrefix(s.content[file.Id], stamp(versions-1))
+	}, 20*time.Second, 20*time.Millisecond, "the last content did not arrive")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last []byte
+	active := 0
+	for _, id := range s.stored {
+		data := s.content[id]
+		for _, offset := range offsets {
+			assert.Equal(t, string(data[:8]), string(data[offset:offset+8]), "mixed content was published")
+		}
+		assert.Negative(t, bytes.Compare(last, data[:8]), "%s was stored after %s", data[:8], last)
+		last = data[:8]
+		if s.files[id].Status == "active" {
+			active++
+		}
+	}
+	assert.Equal(t, 1, active)
 }
