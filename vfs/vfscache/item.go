@@ -2460,23 +2460,26 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 		if item.info.Size > size && off+int64(len(b)) > size {
 			continue // the range was looked up for a shorter file
 		}
-		if !item.admissionChanging || item.info.Dirty || item.o == nil || item.o.Size() == item.info.Size {
+		if item.info.Dirty || item.o == nil || item.o.Size() == item.info.Size {
 			break
+		}
+		if !item.admissionChanging {
+			// Check to see if object has shrunk - if so don't read too much.
+			if item.unlinked || item.o.Size() < 0 {
+				break
+			}
+			fs.Debugf(item.o, "Size has changed from %d to %d", item.info.Size, item.o.Size())
+			err = item._truncate(item.o.Size())
+			if err != nil {
+				return 0, err
+			}
+			continue // it can also have grown
 		}
 		// A Truncate which has begun is no change of the object, and the range
 		// was looked up for the new size.
 		item.cond.Wait()
 		if item.fd == nil {
 			return 0, errors.New("vfs cache item ReadAt: file closed while waiting")
-		}
-	}
-
-	// Check to see if object has shrunk - if so don't read too much.
-	if item.o != nil && !item.info.Dirty && !item.unlinked && item.o.Size() != item.info.Size {
-		fs.Debugf(item.o, "Size has changed from %d to %d", item.info.Size, item.o.Size())
-		err = item._truncate(item.o.Size())
-		if err != nil {
-			return 0, err
 		}
 	}
 
