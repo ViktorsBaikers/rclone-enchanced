@@ -454,10 +454,12 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	wb.uploads--
 
 	if err != nil {
+		advice := ""
 		if IsConflict(err) {
 			wbItem.conflicts++
 			if wbItem.conflicts >= maxUploadConflicts {
 				err = &HeldError{Reason: conflictHoldReason}
+				advice = "; the remote has another file with this name; to send this one, rename it, or delete the other one on the remote, and restart rclone; writing it again replaces the other one"
 			}
 		} else {
 			wbItem.conflicts = 0
@@ -468,7 +470,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
 			subject, _ := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: upload held: %v", err)
+			fs.Errorf(subject, "vfs cache: upload held: %v%s", err, advice)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
