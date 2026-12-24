@@ -54,3 +54,19 @@ func TestListRPaginates(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, []string{"", "c2", "c3"}, cursors)
 }
+
+// A page that does not say what is in the folder is an error, not an empty page.
+func TestListingWithoutItems(t *testing.T) {
+	for _, answer := range []string{`{}`, `{"error":{"code":"internal","message":"x"}}`} {
+		o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("cursor") == "" {
+				_, _ = w.Write([]byte(`{"items":[{"id":"a-id","name":"a","kind":"file"}],"nextCursor":"c2"}`))
+				return
+			}
+			_, _ = w.Write([]byte(answer))
+		})
+		callback := func(fs.DirEntries) error { return nil }
+		assert.ErrorContains(t, o.fs.ListP(context.Background(), "", callback), "has no items", answer)
+		assert.ErrorContains(t, o.fs.ListR(context.Background(), "", callback), "has no items", answer)
+	}
+}

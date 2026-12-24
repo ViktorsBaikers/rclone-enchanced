@@ -217,7 +217,7 @@ func TestPageSizeClampsToServerMaximum(t *testing.T) {
 					_, _ = io.WriteString(w, `{"userId":1}`)
 				case "/api/v1/files":
 					gotLimit = r.URL.Query().Get("limit")
-					_, _ = io.WriteString(w, `{"files":[]}`)
+					_, _ = io.WriteString(w, `{"items":[]}`)
 				default:
 					w.WriteHeader(http.StatusNotFound)
 				}

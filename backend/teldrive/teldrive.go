@@ -710,13 +710,19 @@ func (f *Fs) readMetaDataForID(ctx context.Context, directoryID string, options 
 	if options.Status != "" {
 		opts.Parameters.Set("status", options.Status)
 	}
+	const noItems = "no items"
 	var info api.ReadMetadataResponse
 	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		info = api.ReadMetadataResponse{Files: []api.FileInfo{{Id: noItems}}}
 		resp, err := f.srv.CallJSON(ctx, &opts, nil, &info)
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(info.Files) == 1 && info.Files[0].Id == noItems {
+		// Taken for an empty folder, it would make a sync delete the copy.
+		return nil, errors.New("the answer to a listing has no items")
 	}
 	return &info, nil
 }
