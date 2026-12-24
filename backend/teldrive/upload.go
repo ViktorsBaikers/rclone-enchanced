@@ -439,7 +439,7 @@ func (o *Object) folderGone(admission *uploadAdmission, remote, code string, err
 	if status := (*apiError)(nil); admission.store == nil || !errors.As(err, &status) || status.Code != code {
 		return err
 	}
-	return fmt.Errorf("the folder %q of this file was deleted on the server: move the file to another folder of the mount, or write it again: %w",
+	return fmt.Errorf("the folder %q of this file was deleted on the server: restart rclone, then move the file to another folder of the mount, or write it again: %w",
 		path.Dir(path.Join(o.fs.root, remote)), err)
 }
 
