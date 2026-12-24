@@ -3,10 +3,12 @@ package teldrive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -96,7 +98,7 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 	ctx := context.Background()
 	f := &Fs{
 		opt:       Options{HashEnabled: true, ChunkSize: defaultChunkSize, PageSize: 100},
-		pacer:     fs.NewPacer(ctx, pacer.NewDefault()),
+		pacer:     fs.NewPacer(ctx, newNamespaceCalculator()),
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		partPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		srv:       rest.NewClient(&http.Client{Transport: transport}).SetRoot("http://teldrive.invalid").SetErrorHandler(errorHandler),
@@ -302,4 +304,72 @@ func TestRetryAfterWaitReleasesConnection(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Calls that succeed do not wait for each other, and the pauses between the
+// retries of a call that fails are those of the default pacer.
+func TestNamespacePacerOnlyWaitsAfterFailures(t *testing.T) {
+	type run struct {
+		walk  time.Duration   // 100 calls in a row that succeed
+		gaps  []time.Duration // before the second and each later retry of one call
+		after time.Duration   // 100 more calls, the pause has to decay first
+		burst time.Duration   // 32 calls at once that fail once each
+	}
+	measure := func(calculator pacer.Calculator) (r run) {
+		synctest.Test(t, func(t *testing.T) {
+			x := newPacerFixture(t, throttle{})
+			x.o.fs.pacer = fs.NewPacer(x.ctx, calculator)
+			x.o.fs.pacer.SetRetries(10)
+			walk := func() time.Duration {
+				start := time.Now()
+				for range 100 {
+					require.NoError(t, x.list())
+				}
+				return time.Since(start)
+			}
+			r.walk = walk()
+			time.Sleep(time.Second)
+			var last time.Time
+			tries := 0
+			require.Error(t, x.o.fs.pacer.CallRetryAfter(x.ctx, func() (bool, error) {
+				if tries++; tries > 2 {
+					r.gaps = append(r.gaps, time.Since(last))
+				}
+				last = time.Now()
+				return true, errors.New("busy")
+			}))
+			assert.Equal(t, 10, tries)
+			time.Sleep(time.Minute)
+			r.after = walk()
+			time.Sleep(time.Minute)
+			start := time.Now()
+			var calls sync.WaitGroup
+			for range 32 {
+				calls.Go(func() {
+					failed := false
+					assert.NoError(t, x.o.fs.pacer.CallRetryAfter(x.ctx, func() (bool, error) {
+						time.Sleep(time.Millisecond)
+						if !failed {
+							failed = true
+							return true, errors.New("busy")
+						}
+						return false, nil
+					}))
+				})
+			}
+			calls.Wait()
+			r.burst = time.Since(start)
+		})
+		return r
+	}
+	before, now := measure(pacer.NewDefault()), measure(newNamespaceCalculator())
+	t.Logf("before %v", before)
+	t.Logf("now    %v", now)
+	assert.Equal(t, 990*time.Millisecond, before.walk)
+	assert.Zero(t, now.walk)
+	assert.Equal(t, before.gaps, now.gaps)
+	assert.Equal(t, 20*time.Millisecond, now.gaps[0])
+	assert.Equal(t, 2*time.Second, now.gaps[len(now.gaps)-1])
+	assert.Greater(t, now.after, 5*time.Second)
+	assert.GreaterOrEqual(t, now.burst, 100*time.Millisecond)
 }

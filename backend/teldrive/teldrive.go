@@ -529,6 +529,28 @@ func alignChunkSize(cs fs.SizeSuffix) fs.SizeSuffix {
 	return fs.SizeSuffix(alignedSize)
 }
 
+// namespaceCalculator is the default pacer without its pause between calls that
+// succeed: that is a limit of 100 calls a second, which the server does not need.
+type namespaceCalculator struct {
+	*pacer.Default
+	idle time.Duration // pause of the default pacer without failures
+}
+
+func newNamespaceCalculator() *namespaceCalculator {
+	c := pacer.NewDefault()
+	return &namespaceCalculator{Default: c, idle: c.Calculate(pacer.State{})}
+}
+
+// Calculate returns the pause before the next call.
+func (c *namespaceCalculator) Calculate(state pacer.State) time.Duration {
+	state.SleepTime = max(state.SleepTime, c.idle)
+	pause := c.Default.Calculate(state)
+	if state.ConsecutiveRetries == 0 && pause <= c.idle {
+		return 0
+	}
+	return pause
+}
+
 // NewFs makes a new Fs object from the path
 //
 // The path is of the form remote:path
@@ -559,7 +581,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		name:      name,
 		root:      root,
 		opt:       *opt,
-		pacer:     fs.NewPacer(ctx, pacer.NewDefault()),
+		pacer:     fs.NewPacer(ctx, newNamespaceCalculator()),
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		partPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
