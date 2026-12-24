@@ -43,6 +43,9 @@ const (
 	// A downloader nobody has read from for this long makes room for a reader
 	// who waits elsewhere in the file. Players pause for seconds between bursts.
 	makeRoomAfter = 5 * time.Second
+	// The same with at least half of --vfs-read-ahead in hand, enough for a break
+	// of the line.
+	makeRoomFullAfter = time.Second
 )
 
 // ErrClosed is returned to a waiter whose range had not arrived when the
@@ -135,6 +138,7 @@ type downloader struct {
 	offset    int64     // current offset
 	maxOffset int64     // maximum offset we are reading to
 	wanted    time.Time // when somebody last read here
+	read      int64     // end of that read
 	tr        *accounting.Transfer
 	in        *accounting.Account // input we are reading from
 	ahead     aheadLimiter        // source if it reads ahead with several streams
@@ -225,7 +229,7 @@ func (dls *Downloaders) countErrorsFor(dl *downloader, n int64, err error) {
 // Make a new downloader, starting it to download r
 //
 // call with lock held
-func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err error) {
+func (dls *Downloaders) _newDownloader(r ranges.Range, read int64) (dl *downloader, err error) {
 	// defer log.Trace(dls.src, "r=%v", r)("err=%v", &err)
 
 	dl = &downloader{
@@ -238,6 +242,7 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 		maxOffset: r.End(),
 		started:   time.Now(),
 		wanted:    time.Now(),
+		read:      read,
 	}
 
 	err = dl.open(dl.offset)
@@ -403,6 +408,7 @@ func (dls *Downloaders) _ensureDownloader(r ranges.Range) (err error) {
 	// The window includes potentially unread data in the buffer
 	window := int64(fs.GetConfig(dls.ctx).BufferSize)
 
+	read := r.End()
 	// Increase the read range by the read ahead if set
 	r.Size += dls.readAhead(r)
 
@@ -463,7 +469,7 @@ func (dls *Downloaders) _ensureDownloader(r ranges.Range) (err error) {
 		// fs.Debugf(nil, "r=%v start=%d, offset=%d, found=%v", r, start, offset, r.Pos >= start && r.Pos < offset+window)
 		if r.Pos >= start && r.Pos < offset+window {
 			// Found downloader which will soon have our data
-			dl.setRange(r)
+			dl.setRange(r, read)
 			return nil
 		}
 	}
@@ -475,7 +481,7 @@ func (dls *Downloaders) _ensureDownloader(r ranges.Range) (err error) {
 		return nil
 	}
 	// Downloader not found so start a new one
-	_, err = dls._newDownloader(r)
+	_, err = dls._newDownloader(r, read)
 	if err != nil {
 		dls._countErrors(0, err)
 		return fmt.Errorf("failed to start downloader: %w", err)
@@ -905,10 +911,10 @@ func (dl *downloader) download() (n int64, err error) {
 }
 
 // setRange makes sure the downloader is downloading the range passed in
-func (dl *downloader) setRange(r ranges.Range) {
+func (dl *downloader) setRange(r ranges.Range, read int64) {
 	// defer log.Trace(dl.dls.src, "r=%v", r)("")
 	dl.mu.Lock()
-	dl.wanted = time.Now()
+	dl.wanted, dl.read = time.Now(), read
 	maxOffset := r.End()
 	if maxOffset > dl.maxOffset {
 		dl.maxOffset = maxOffset
@@ -930,7 +936,11 @@ func (dl *downloader) setRange(r ranges.Range) {
 func (dl *downloader) makeRoom() {
 	dl.mu.Lock()
 	defer dl.mu.Unlock()
-	if time.Since(dl.wanted) < makeRoomAfter {
+	after := makeRoomAfter
+	if half := int64(dl.dls.opt.ReadAhead) / 2; half > 0 && dl.offset-dl.read >= half {
+		after = makeRoomFullAfter
+	}
+	if time.Since(dl.wanted) < after {
 		return
 	}
 	end := dl.offset

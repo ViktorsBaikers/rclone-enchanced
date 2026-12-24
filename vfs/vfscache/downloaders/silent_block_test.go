@@ -90,7 +90,7 @@ func TestFailedReadIsNoWaitForTheDisk(t *testing.T) {
 			return nil, ctx.Err()
 		})
 		dls.mu.Lock()
-		dl, err := dls._newDownloader(ranges.Range{Pos: 0, Size: 1})
+		dl, err := dls._newDownloader(ranges.Range{Pos: 0, Size: 1}, 1)
 		require.NoError(t, err)
 		assert.Zero(t, dl.feeds.arrived(0, true), "a new downloader")
 		dls.mu.Unlock()

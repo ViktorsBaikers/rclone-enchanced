@@ -197,7 +197,8 @@ what has been read without a gap, so a program which only looks into a file does
 not download all of it. This holds for any number of streams, also 0 and 1. A
 pause directly after a jump therefore collects less than one after some seconds
 of reading. While another reader waits for data elsewhere in the same file, a
-place which has not been read from for 5 seconds gets no more read ahead.
+place which has not been read from for 5 seconds gets no more read ahead, or for
+1 second if it has at least half of `--vfs-read-ahead` in hand.
 
 When using this mode it is recommended that `--buffer-size` is not set
 too large and `--vfs-read-ahead` is set large if required.
