@@ -383,6 +383,7 @@ func (d *Dir) renameTree(dirPath string) {
 		d.path = dirPath
 		d.parent.items[name(d.path)] = d
 		d.entry = fs.NewDirCopy(d.vfs.ctx, d.entry).SetRemote(dirPath)
+		d.read = time.Time{} // the objects of its files have the old name
 	}
 
 	// Do the same to any child directories

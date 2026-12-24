@@ -771,6 +771,28 @@ func TestChangeAfterDirRename(t *testing.T) {
 	}
 }
 
+// The files beside a queued one go on working after a rename of their folder.
+func TestCleanFilesAfterDirRename(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	for _, name := range []string{"read", "moved", "removed"} {
+		putRemote(t, r, "d/s/"+name, "contents")
+	}
+	mustWrite(t, v, "d/s/queued", os.O_CREATE|os.O_WRONLY, "queued")
+	for _, name := range []string{"read", "moved", "removed"} {
+		_, err := v.Stat("d/s/" + name)
+		require.NoError(t, err)
+	}
+	require.NoError(t, v.Rename("d", "e"))
+	require.NoError(t, v.Rename("e/s/moved", "e/s/other"))
+	require.NoError(t, v.Remove("e/s/removed"))
+	assert.Equal(t, "contents", mustRead(t, v, "e/s/read"))
+	assert.Equal(t, "contents", mustRead(t, v, "e/s/other"))
+	assert.Equal(t, "queued", mustRead(t, v, "e/s/queued"))
+	uploadNow(t, v)
+	assert.Equal(t, "queued", getRemote(t, r, "e/s/queued"))
+	assert.Equal(t, "contents", getRemote(t, r, "e/s/other"))
+}
+
 // An upload can reach the remote although it fails or is cancelled. When the
 // file is then removed or renamed, that goes for the copy on the remote too.
 func TestChangeAfterUploadWithLostAnswer(t *testing.T) {
