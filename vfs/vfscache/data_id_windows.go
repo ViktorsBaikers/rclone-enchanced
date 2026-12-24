@@ -1,14 +1,15 @@
 package vfscache
 
 import (
+	"fmt"
 	"os"
-	"strconv"
 	"syscall"
 
 	"github.com/rclone/rclone/lib/file"
 )
 
-// dataID identifies the file at osPath whatever name it gets.
+// dataID identifies the file at osPath whatever name it gets. A copy of the file
+// has another number, but the same size and time.
 func dataID(osPath string) (id string, err error) {
 	f, err := file.Open(osPath)
 	if os.IsNotExist(err) {
@@ -21,5 +22,7 @@ func dataID(osPath string) (id string, err error) {
 	if err = syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
 		return "", err
 	}
-	return strconv.FormatUint(uint64(info.FileIndexHigh)<<32|uint64(info.FileIndexLow), 10), nil
+	number := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
+	return fmt.Sprint(number, size, info.LastWriteTime.Nanoseconds()), nil
 }

@@ -164,8 +164,7 @@ func restartVFS(t *testing.T, v *VFS, change ...func(opt *vfscommon.Options)) *V
 	return again
 }
 
-// linkFiles makes dir what a kill leaves of the cache directory. A record of a
-// rename knows its file by more than the name, so a copy is not enough.
+// linkFiles makes dir what a kill leaves of the cache directory.
 func linkFiles(dir string) error {
 	from := config.GetCacheDir()
 	return filepath.WalkDir(from, func(osPath string, d os.DirEntry, err error) error {

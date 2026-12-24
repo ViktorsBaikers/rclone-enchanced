@@ -416,8 +416,10 @@ func (c *Cache) finishMove(ctx context.Context, record string) error {
 	if err = errors.Join(fromErr, toErr); err != nil {
 		return errors.Join(err, os.Remove(record))
 	}
+	copied := c.wasCopied(info)
+	isNew, isOld := sameData(toID, info.MoveData, copied), sameData(toID, info.MoveOver, copied)
 	switch same := c.sameFile(info, to); {
-	case same && fromID == info.MoveData && c.sameFile(info, from):
+	case same && sameData(fromID, info.MoveData, copied) && c.sameFile(info, from):
 		if _, err = c.createItemDir(to); err != nil {
 			return errors.Join(err, os.Remove(record))
 		}
@@ -425,10 +427,15 @@ func (c *Cache) finishMove(ctx context.Context, record string) error {
 			return errors.Join(err, os.Remove(record))
 		}
 		fromID = noData
-	case same && toID == info.MoveData: // the data has moved already
+	case same && isNew && !isOld: // the data has moved already
 		if _, err = c.createItemDir(to); err != nil {
 			return errors.Join(err, os.Remove(record))
 		}
+	case same && isNew == isOld && toID != noData && (copied || sameData(toID, info.MoveData, true)) && (fromID == noData || !c.sameFile(info, from)):
+		// It can be the only copy of unsent changes, but also the replaced file.
+		kept, err := c.keepData(to)
+		fs.Errorf(to, "vfs cache: rclone ended while %q was renamed to this, and the cached data can be of either file. Kept it as %q", from, filepath.Base(kept))
+		return errors.Join(err, os.Remove(record))
 	default:
 		return c.ignoreRecord(record, info)
 	}

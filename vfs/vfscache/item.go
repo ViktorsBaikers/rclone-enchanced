@@ -133,6 +133,8 @@ type Info struct {
 	MoveDir          bool            `json:",omitempty"` // the record is of a directory
 	MoveCheck        bool            `json:",omitempty"` // the record is from before the file moved on the remote
 	MoveData         string          `json:",omitempty"` // dataID of the file at MoveFrom
+	MoveOver         string          `json:",omitempty"` // dataID of the file at MoveTo, if it has not moved there yet
+	MoveCache        string          `json:",omitempty"` // number of the cache directory, which a copy of the cache changes
 	// what the metadata was when the record was written, by name
 	MoveSaved map[string]savedState `json:",omitempty"`
 }
@@ -349,6 +351,7 @@ func (info *Info) read(osPathMeta string) (exists bool, err error) {
 	decoder := json.NewDecoder(in)
 	err = decoder.Decode(info)
 	info.MoveFrom, info.MoveTo, info.MoveData, info.MoveSaved = "", "", "", nil
+	info.MoveOver, info.MoveCache = "", ""
 	if err != nil {
 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
 	}
@@ -2838,7 +2841,7 @@ func (item *Item) _finishMove(name, record string, sync bool, saves int) {
 	if item.saves != saves { // a write that was running saved more ranges
 		info := item.info
 		if err = item.c.fillRecord(&info, name, item.name); err == nil {
-			info.MoveData, err = dataID(item.c.toOSPath(item.name)) // it has moved
+			info.MoveData, info.MoveOver = info.MoveOver, "" // it has moved
 		}
 		var tmp string
 		if err == nil {
