@@ -23,7 +23,9 @@ func TestRenameCacheFailureKeepsOldName(t *testing.T) {
 	opt.WriteBack = fs.Duration(time.Hour)
 	r, v := newTestVFSOpt(t, &opt)
 	writeString(t, v, "old", "data")
-	require.NoError(t, os.MkdirAll(filepath.Join(v.cache.Stats()["path"].(string), "new", "blocks"), 0o700))
+	blocks := filepath.Join(v.cache.Stats()["path"].(string), "new", "blocks")
+	require.NoError(t, os.MkdirAll(blocks, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(blocks, "file"), nil, 0o600))
 	require.Error(t, v.Rename("old", "new"))
 
 	node, err := v.Stat("old")

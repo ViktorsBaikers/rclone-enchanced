@@ -564,6 +564,30 @@ func (c *Cache) toOSPathMeta(name string) string {
 	return filepath.Join(c.metaRoot, toOSPath(name))
 }
 
+// _makeRoom removes what a deleted folder left in the cache where the file name
+// goes, or a deleted file where a folder above it goes. Unsent changes stay.
+//
+// call with cache mutex locked
+func (c *Cache) _makeRoom(name string) {
+	removeClean := func(name string) {
+		if item := c.item[name]; item != nil {
+			c.removeNotInUse(item, 0, false)
+		}
+	}
+	if fi, err := os.Lstat(c.toOSPath(name)); err != nil {
+		for dir := vfscommon.FindParent(name); dir != ""; dir = vfscommon.FindParent(dir) {
+			removeClean(dir)
+		}
+	} else if fi.IsDir() {
+		for below := range c.item {
+			if strings.HasPrefix(below, name+"/") {
+				removeClean(below)
+			}
+		}
+		c.purgeEmptyDirs(name, false)
+	}
+}
+
 // _get gets name from the cache or creates a new one
 //
 // It returns the item and found as to whether this item was found in
@@ -585,6 +609,7 @@ func (c *Cache) _get(name string) (item *Item, found bool) {
 		return item, false
 	}
 	if !found {
+		c._makeRoom(name)
 		item = newItem(c, name)
 		c.item[name] = item
 	}
@@ -1256,6 +1281,9 @@ func (c *Cache) DirRenameFile(name string, newName string, pause *Pause, commit 
 // rename renames the item in the cache. overwrites says that newName can be a
 // file on the remote.
 func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, pause *Pause, commit renameCommit) (err error) {
+	c.mu.Lock()
+	c._makeRoom(newName)
+	c.mu.Unlock()
 	for {
 		c.mu.Lock()
 		item := c.item[name]

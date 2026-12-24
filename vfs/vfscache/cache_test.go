@@ -867,3 +867,46 @@ func TestCacheCleanedIsLoggedForNews(t *testing.T) {
 	assert.Equal(t, 4, cleaned(), "an hour later")
 	assert.Equal(t, 4, cleaned(), "nothing new")
 }
+
+// A file and a folder change places under one name, on the remote or here.
+func TestCacheFileAndFolderChangePlaces(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.HandleCaching = 0
+	opt.WriteBack = fs.Duration(time.Hour)
+	_, c := newTestCacheOpt(t, opt)
+	write := func(name, contents string) error {
+		item, err := c.OpenHandle(c.HandleItem(name, nil, true), func() fs.Object { return nil })
+		if err != nil {
+			return err
+		}
+		_, err = item.WriteAt([]byte(contents), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		c.ReleaseHandle(item)
+		return nil
+	}
+	clean := func(name string) {
+		item := c.Item(name)
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		item.info.Dirty = false
+	}
+
+	require.NoError(t, write("a/b/file", "in a folder"))
+	assert.Error(t, write("a", "unsent changes stay"))
+	assertPathExist(t, c.toOSPath("a/b/file"))
+	assert.True(t, c.Remove("a") || !c.has("a"))
+	clean("a/b/file")
+	require.NoError(t, write("a", "now a file"))
+	assert.False(t, c.has("a/b/file"))
+
+	clean("a")
+	require.NoError(t, write("a/b/file", "a folder again"))
+	assert.False(t, c.has("a"))
+
+	require.NoError(t, write("old", "renamed"))
+	clean("a/b/file")
+	require.NoError(t, c.Rename("old", "a", nil))
+	assert.Equal(t, int64(7), assertPathExist(t, c.toOSPath("a")).Size())
+}
