@@ -3,7 +3,6 @@ package teldrive
 import (
 	"bytes"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
@@ -28,6 +26,7 @@ func TestReadLostContent(t *testing.T) {
 	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeFull} {
 		for _, part := range []bool{false, true} {
 			t.Run(mode.String()+"/"+map[bool]string{false: "all", true: "part"}[part], func(t *testing.T) {
+				lines := captureLogs(t)
 				ctx, s := wrapContext(t), newWrapServer(t)
 				s.put("film", 1000, film)
 				s.lost = func(block int64) bool { return !part || block == 1 }
@@ -37,16 +36,6 @@ func TestReadLostContent(t *testing.T) {
 				v := vfs.New(ctx, s.plain(ctx, "", false), &opt)
 				defer func() { assert.NoError(t, v.CleanUp()) }()
 				defer v.Shutdown()
-				var mu sync.Mutex
-				var lines []string
-				log.Handler.SetOutput(func(level slog.Level, text string) {
-					if level >= slog.LevelError {
-						mu.Lock()
-						defer mu.Unlock()
-						lines = append(lines, text)
-					}
-				})
-				defer log.Handler.ResetOutput()
 				requests := func() (n int) {
 					s.mu.Lock()
 					defer s.mu.Unlock()
@@ -83,9 +72,7 @@ func TestReadLostContent(t *testing.T) {
 						}
 					}
 					require.NoError(t, fh.Close())
-					mu.Lock()
-					assert.Len(t, lines, opening+1, "%s", lines)
-					mu.Unlock()
+					assert.Len(t, lines(), opening+1, "%s", lines())
 					if opening == 0 {
 						first = requests() // the readers that began at the same time may each have asked
 						assert.LessOrEqual(t, first, 9)

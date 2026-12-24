@@ -926,6 +926,8 @@ func captureLogs(t *testing.T) func() []string {
 	fs.SetLogger(logs)
 	t.Cleanup(func() { fs.SetLogger(previous) })
 	return func() (messages []string) {
+		logs.mu.Lock()
+		defer logs.mu.Unlock()
 		for _, r := range logs.records {
 			if r.Level >= slog.LevelError {
 				messages = append(messages, r.Message)

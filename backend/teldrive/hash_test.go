@@ -261,6 +261,7 @@ func TestObjectCloneCopiesEveryField(t *testing.T) {
 	src := &Object{
 		fs: &Fs{}, remote: "r", id: "i", size: 1, parentId: "p", name: "n", modTime: hashFixtureTime,
 		mimeType: "m", hash: "h", hashKnown: true, generation: 2, guardedResult: &api.GuardedFileEntry{}, guardedEpoch: 3,
+		lost: map[int64]lostBlock{1: {id: "i", err: fs.ErrorContentLost, until: hashFixtureTime}},
 	}
 	from, to := reflect.ValueOf(src).Elem(), reflect.ValueOf(src.clone()).Elem()
 	for i := range from.NumField() {

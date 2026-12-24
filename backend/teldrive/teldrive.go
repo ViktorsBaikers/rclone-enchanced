@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -311,7 +312,7 @@ func (o *Object) clone() *Object {
 // held together.
 func (o *Object) assign(src *Object) {
 	src.mu.Lock()
-	value, known := src.hash, src.hashKnown
+	value, known, lost := src.hash, src.hashKnown, maps.Clone(src.lost)
 	src.mu.Unlock()
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -328,7 +329,7 @@ func (o *Object) assign(src *Object) {
 	o.generation = src.generation
 	o.guardedResult = src.guardedResult
 	o.guardedEpoch = src.guardedEpoch
-	o.hash, o.hashKnown = value, known
+	o.hash, o.hashKnown, o.lost = value, known, lost
 }
 
 type apiError struct {
