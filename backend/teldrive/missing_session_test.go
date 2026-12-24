@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +15,9 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -141,6 +142,7 @@ func TestMissingSessionOtherAnswers(t *testing.T) {
 // again. The answer to its first upload is lost, and then change runs with the
 // lock of s.
 func writeBackMount(t *testing.T, s *wrapServer, change func()) (v *vfs.VFS, restart func() *vfs.VFS) {
+	b3CaptureLogs(t) // no other logger while a mount runs
 	cacheDir := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(t.TempDir()))
 	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
@@ -173,6 +175,17 @@ func (s *wrapServer) eventually(name string, data []byte) {
 	}, 20*time.Second, 20*time.Millisecond)
 }
 
+// eventuallyQueued waits until the only file that v has to send is as wanted.
+func eventuallyQueued(t *testing.T, v *vfs.VFS, wanted func(writeback.QueueInfo) bool) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		out, err := rc.Calls.Get("vfs/queue").Fn(t.Context(), rc.Params{"fs": fs.ConfigString(v.Fs())})
+		require.NoError(t, err)
+		queue := out["queue"].([]writeback.QueueInfo)
+		return len(queue) == 1 && wanted(queue[0])
+	}, 20*time.Second, 20*time.Millisecond)
+}
+
 // The write-back of a mount sends the file in the end, although its journal
 // names a session that is missing.
 func TestWriteBackAfterMissingSession(t *testing.T) {
@@ -199,11 +212,10 @@ func TestWriteBackHeldRename(t *testing.T) {
 			t.Run(fmt.Sprintf("folder=%v/restart=%v", folder, early), func(t *testing.T) {
 				s := newWrapServer(t)
 				s.put("dir", 0, nil)
-				logged := captureLogs(t)
-				count := func() int { return strings.Count(strings.Join(logged(), "\n"), "upload held") }
+				held := func(q writeback.QueueInfo) bool { return q.Held != "" }
 				v, restart := writeBackMount(t, s, func() { s.store(s.at("dir").Id, "film", time.Unix(1000, 0), other) })
 				require.NoError(t, v.WriteFile("dir/film", own, 0o600))
-				require.Eventually(t, func() bool { return count() == 1 }, 20*time.Second, 20*time.Millisecond)
+				eventuallyQueued(t, v, held)
 				id := s.stored[1]
 				if early {
 					v = restart()
@@ -218,8 +230,7 @@ func TestWriteBackHeldRename(t *testing.T) {
 				} else {
 					require.NoError(t, v.Rename("dir", "dir2"))
 					v = restart()
-					before := count()
-					require.Eventually(t, func() bool { return count() > before }, 20*time.Second, 20*time.Millisecond)
+					eventuallyQueued(t, v, held)
 					got, err := v.ReadFile("dir2/film")
 					require.NoError(t, err)
 					assert.Equal(t, own, got)
@@ -237,33 +248,30 @@ func TestWriteBackHeldRename(t *testing.T) {
 // not sent, also if the folder is made again, until it is moved or written.
 func TestWriteBackFolderGone(t *testing.T) {
 	own := []byte("own data")
-	for name, act := range map[string]func(v *vfs.VFS) (remote string, data []byte, err error){
+	for dir, act := range map[string]func(v *vfs.VFS) (remote string, data []byte, err error){
 		"move": func(v *vfs.VFS) (string, []byte, error) {
-			return "film", own, v.Rename("dir/film", "film")
+			return "film", own, v.Rename("move/film", "film")
 		},
 		"write": func(v *vfs.VFS) (string, []byte, error) {
-			return "dir/film", []byte("again"), v.WriteFile("dir/film", []byte("again"), 0o600)
+			return "write/film", []byte("again"), v.WriteFile("write/film", []byte("again"), 0o600)
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(dir, func(t *testing.T) {
 			s := newWrapServer(t)
-			s.put("dir", 0, nil)
-			logged := captureLogs(t)
-			v, restart := writeBackMount(t, s, func() { s.trash(s.at("dir").Id) })
-			require.NoError(t, v.WriteFile("dir/film", own, 0o600))
-			failed := func() bool {
-				return strings.Contains(strings.Join(logged(), "\n"), `the folder "dir" of this file was deleted on the server`)
-			}
-			require.Eventually(t, failed, 20*time.Second, 20*time.Millisecond)
-			s.put("dir", 0, nil)
-			logged = captureLogs(t)
+			s.put(dir, 0, nil)
+			v, restart := writeBackMount(t, s, func() { s.trash(s.at(dir).Id) })
+			require.NoError(t, v.WriteFile(dir+"/film", own, 0o600))
+			refused := func(q writeback.QueueInfo) bool { return q.Tries > 1 && !q.Uploading }
+			eventuallyQueued(t, v, refused)
+			require.Contains(t, b3LogSink.String(), fmt.Sprintf(`the folder \"%s\" of this file was deleted on the server`, dir))
+			s.put(dir, 0, nil)
 			v = restart()
-			require.Eventually(t, failed, 20*time.Second, 20*time.Millisecond)
-			got, err := v.ReadFile("dir/film")
+			eventuallyQueued(t, v, refused)
+			got, err := v.ReadFile(dir + "/film")
 			require.NoError(t, err)
 			assert.Equal(t, own, got)
 			s.mu.Lock()
-			assert.Nil(t, s.at("dir/film"))
+			assert.Nil(t, s.at(dir+"/film"))
 			s.mu.Unlock()
 			remote, data, err := act(v)
 			require.NoError(t, err)
