@@ -1034,6 +1034,9 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 	if item.unlinked {
 		return item._openUnlinked(o)
 	}
+	if errors.Is(item.admissionErr, errMoveUnknown) {
+		return item.admissionErr
+	}
 
 	item.info.ATime = time.Now()
 

@@ -518,52 +518,81 @@ func TestReplacedFileGoesWithIt(t *testing.T) {
 	}
 }
 
-// If rclone ends between the two halves of a rename and the next start can not
-// find out whether the file moved on the remote, it keeps the changes of the
-// replaced file, but does not send them.
+// If the next start after a kill in a rename can not find out whether the file
+// moved on the remote, it asks again later. Until then the changes of the file
+// that was to be replaced are neither sent nor put aside, and nobody can use the
+// two files. Then they stay if nothing had moved.
 func TestUnknownEndOfRename(t *testing.T) {
-	ctx := context.Background()
-	r, f, v := newHookVFS(t)
-	putRemote(t, r, "x", "contents of x")
-	putRemote(t, r, "doc", "old doc")
-	mustWrite(t, v, "doc", os.O_WRONLY|os.O_TRUNC, "unsent changes")
-	killed := t.TempDir()
-	f.hook = func(ctx context.Context, op, remote string) error {
-		if op == "moved" {
-			return linkFiles(killed)
-		}
-		return nil
-	}
-	require.NoError(t, v.Rename("x", "doc"))
-	f.hook = nil
+	for _, moved := range []bool{true, false} {
+		t.Run(fmt.Sprint("moved ", moved), func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			putRemote(t, r, "x", "contents of x")
+			putRemote(t, r, "doc", "old doc")
+			mustWrite(t, v, "doc", os.O_WRONLY|os.O_TRUNC, "unsent changes")
+			mustWrite(t, v, "another", os.O_CREATE|os.O_WRONLY, "another")
+			killed := t.TempDir()
+			f.hook = func(ctx context.Context, op, remote string) error {
+				if moved && op == "moved" {
+					return linkFiles(killed)
+				} else if !moved && op == "remove" {
+					return errors.Join(errors.New("rclone ended"), linkFiles(killed))
+				}
+				return nil
+			}
+			err := v.Rename("x", "doc")
+			assert.Equal(t, moved, err == nil)
 
-	previous := config.GetCacheDir()
-	require.NoError(t, config.SetCacheDir(killed))
-	defer func() { require.NoError(t, config.SetCacheDir(previous)) }()
-	f.hook = func(ctx context.Context, op, remote string) error {
-		if op == "lookup" {
-			return errors.New("no answer")
-		}
-		return nil
+			previous := config.GetCacheDir()
+			require.NoError(t, config.SetCacheDir(killed))
+			defer func() { require.NoError(t, config.SetCacheDir(previous)) }()
+			var answers atomic.Bool
+			f.hook = func(ctx context.Context, op, remote string) error {
+				if op == "lookup" && !answers.Load() {
+					return errors.New("no answer")
+				}
+				return nil
+			}
+			v = restartVFS(t, v)
+			defer v.Shutdown()
+			queue := v.cache.Queue()["queue"].([]writeback.QueueInfo)
+			require.Len(t, queue, 1)
+			assert.Equal(t, "another", queue[0].Name)
+			for _, name := range []string{"x", "doc"} {
+				_, err = v.ReadFile(name)
+				require.Error(t, err)
+				_, err = v.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o666)
+				require.Error(t, err)
+				require.Error(t, v.Rename("another", name))
+				require.Error(t, v.Remove(name))
+			}
+
+			v = restartVFS(t, v) // which does not know it either
+			answers.Store(true)
+			want := map[bool]string{true: "contents of x", false: "unsent changes"}[moved]
+			require.Eventually(t, func() bool {
+				body, err := v.ReadFile("doc")
+				return err == nil && string(body) == want
+			}, 10*time.Second, 10*time.Millisecond)
+			uploadNow(t, v)
+			assert.Equal(t, want, getRemote(t, r, "doc"))
+			if moved {
+				_, err = v.Stat("x")
+				require.ErrorIs(t, err, ENOENT)
+			} else {
+				assert.Equal(t, "contents of x", mustRead(t, v, "x"))
+			}
+			require.NoError(t, filepath.WalkDir(killed, func(path string, d os.DirEntry, err error) error {
+				if strings.Contains(path, filepath.Base(r.Fremote.Root())) {
+					assert.NotContains(t, path, "vfs-unreadable-meta")
+					assert.NotContains(t, filepath.Base(path), "move-")
+				}
+				return err
+			}))
+			mustWrite(t, v, "x", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, "new x")
+			require.NoError(t, v.Rename("x", "doc"))
+			assert.Equal(t, "new x", mustRead(t, v, "doc"))
+		})
 	}
-	v = restartVFS(t, v)
-	f.hook = nil
-	assert.Empty(t, v.cache.Queue()["queue"])
-	assert.Equal(t, "contents of x", mustRead(t, v, "doc"))
-	var kept []string
-	require.NoError(t, filepath.WalkDir(v.cache.RootOSPath(), func(path string, d os.DirEntry, err error) error {
-		if err == nil && strings.Contains(path, "vfs-unreadable-meta") {
-			body, err := os.ReadFile(path)
-			require.NoError(t, err)
-			kept = append(kept, string(body))
-		}
-		return err
-	}))
-	assert.Equal(t, []string{"unsent changes"}, kept)
-	o, err := r.Fremote.NewObject(ctx, "doc")
-	require.NoError(t, err)
-	assert.EqualValues(t, len("contents of x"), o.Size())
-	v.Shutdown()
 }
 
 // The remote deletes the file that is replaced before the other gets its name.
@@ -770,9 +799,6 @@ func TestDirRecordOfOlderFiles(t *testing.T) {
 	} {
 		assert.Equal(t, contents, getRemote(t, r, name), name)
 	}
-	found, err := filepath.Glob(filepath.Join(killed, "vfsMeta", "#vfsMetaTmp", "*", "*", "move*"))
-	require.NoError(t, err)
-	assert.Empty(t, found)
 }
 
 // If the remote does not answer at the start, a file whose missing parts have to

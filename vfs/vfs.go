@@ -400,6 +400,7 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
 		cache.SetLocalAdd(vfs.AddLocalVirtual)
 		cache.SetLocalRemove(vfs.RemoveLocalVirtual)
 		cache.SetUploaded(vfs.setUploaded)
+		cache.SetForget(func(name string) { vfs.root.ForgetPath(name, fs.EntryObject) })
 		cache.ReconcileGuarded(vfs.ctx)
 		// Offline quarantine takes the exclusive form of this same lock, so a
 		// running client refuses separation instead of losing held bytes.

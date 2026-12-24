@@ -89,6 +89,9 @@ type Cache struct {
 	moving map[string]bool // names of running moves, true for an old one that is free already, protected by mu
 	moved  *sync.Cond      // signals the end of a move, uses mu
 
+	unsettled map[string][]string // names of moves with errMoveUnknown by record, protected by mu
+	forgetFn  func(name string)   // if set, makes the directory tree list a file again, protected by mu
+
 	preservedMu sync.Mutex          // protects preserved; never held while taking another lock
 	preserved   map[string]struct{} // OS paths of kept-aside unreadable-metadata data files
 
@@ -117,6 +120,14 @@ func (c *Cache) SetUploaded(fn UploadedFn) {
 	for name, o := range uploaded {
 		fn(name, o)
 	}
+}
+
+// SetForget sets the function which makes the directory tree list a file again
+// that moved on the remote.
+func (c *Cache) SetForget(fn func(name string)) {
+	c.mu.Lock()
+	c.forgetFn = fn
+	c.mu.Unlock()
 }
 
 // noteUploaded gives an uploaded object to the directory tree. The file handle
@@ -193,6 +204,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		run:        uuid.NewString(),
 		item:       make(map[string]*Item),
 		moving:     make(map[string]bool),
+		unsettled:  make(map[string][]string),
 		errItems:   make(map[string]error),
 		preserved:  make(map[string]struct{}),
 		hashType:   hashType,
@@ -234,6 +246,9 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c.hasCleaner.Store(true)
 	go c.cleaner(ctx)
 	c.syncWG.Go(func() { c.syncer(ctx) })
+	if len(c.unsettled) > 0 {
+		c.syncWG.Go(func() { c.settleMoves(ctx) })
+	}
 
 	return c, nil
 }
@@ -356,7 +371,10 @@ func (c *Cache) finishSaves() error {
 		}
 		osPath := filepath.Join(c.metaTmp, entry.Name())
 		if strings.HasPrefix(entry.Name(), movePrefix) || strings.HasPrefix(entry.Name(), dirMovePrefix) {
-			if err := c.finishMove(osPath); err != nil {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), moveCheckTimeout)
+			err := c.finishMove(ctx, osPath)
+			cancel()
+			if err != nil {
 				fs.Errorf(c.fremote, "vfs cache: failed to finish an interrupted rename: %v", err)
 			}
 		} else if err := os.Remove(osPath); err != nil && !os.IsNotExist(err) {
@@ -366,7 +384,7 @@ func (c *Cache) finishSaves() error {
 	return nil
 }
 
-func (c *Cache) finishMove(record string) error {
+func (c *Cache) finishMove(ctx context.Context, record string) error {
 	body, err := os.ReadFile(record)
 	if err != nil {
 		return err
@@ -380,14 +398,19 @@ func (c *Cache) finishMove(record string) error {
 	if info.MoveDir {
 		return c.finishDirMove(record, info)
 	} else if info.MoveCheck {
-		goOn, err := c.checkRemoteMove(record, info)
-		if err != nil {
+		goOn, err := c.checkRemoteMove(ctx, record, info)
+		if errors.Is(err, errMoveUnknown) {
+			c.mu.Lock()
+			c.unsettled[record] = []string{from, to}
+			c.mu.Unlock()
+			return fmt.Errorf("%q to %q: %w", from, to, err)
+		} else if err != nil {
 			_, keepErr := c.keepData(to) // or it could be sent over the file that moved
 			return errors.Join(err, keepErr, os.Remove(record))
 		} else if !goOn {
 			return nil
 		}
-		return c.finishMove(record)
+		return c.finishMove(ctx, record)
 	}
 	fromID, fromErr := dataID(c.toOSPath(from))
 	toID, toErr := dataID(c.toOSPath(to))
@@ -547,6 +570,12 @@ func (c *Cache) _get(name string) (item *Item, found bool) {
 	}
 	item = c.item[name]
 	found = item != nil
+	if c._isUnsettled(name) {
+		item = &Item{c: c, name: name}
+		item.cond = sync.Cond{L: &item.mu}
+		item._unreadableMeta(errMoveUnknown)
+		return item, false
+	}
 	if !found {
 		item = newItem(c, name)
 		c.item[name] = item
@@ -659,6 +688,9 @@ func (c *Cache) GuardHeldItem(name string) string {
 
 func (c *Cache) heldItem(name string, reason func(*Item) string) string {
 	name = clean(name)
+	if c.isUnsettled(name) {
+		return errMoveUnknown.Error()
+	}
 	c.mu.Lock()
 	item := c.item[name]
 	c.mu.Unlock()
@@ -688,7 +720,16 @@ func (c *Cache) heldInTree(dir string, reason func(*Item) string) bool {
 			items = append(items, item)
 		}
 	}
+	unsettled := false
+	for _, names := range c.unsettled {
+		for _, name := range names {
+			unsettled = unsettled || name == dir || strings.HasPrefix(name, prefix)
+		}
+	}
 	c.mu.Unlock()
+	if unsettled {
+		return true
+	}
 	for _, item := range items {
 		if reason(item) != "" {
 			return true
@@ -1434,6 +1475,9 @@ func (c *Cache) reload(ctx context.Context) error {
 			if dir == c.root && keptUnreadableName.MatchString(fi.Name()) {
 				c.addPreserved(osPath)
 				return nil
+			}
+			if c.isUnsettled(name) {
+				return nil // until settleMoves
 			}
 			// A temp-named metadata file without a data file is an interrupted save of an older fork build.
 			if dir == c.metaRoot && metaTempName.MatchString(fi.Name()) {

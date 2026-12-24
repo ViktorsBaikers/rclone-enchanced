@@ -522,6 +522,78 @@ func TestRecordOfOlderFiles(t *testing.T) {
 	}
 }
 
+// silentFs does not answer lookups while it is silent.
+type silentFs struct {
+	fs.Fs
+	silent atomic.Bool
+}
+
+func (f *silentFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	if f.silent.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return f.Fs.NewObject(ctx, remote)
+}
+
+// A record of a move does not hold up the start for long. The files follow when
+// the remote answers, also those of two moves onto one name.
+func TestStartWithRecordAndSilentRemote(t *testing.T) {
+	ctx := context.Background()
+	previous := moveCheckTimeout
+	moveCheckTimeout = 50 * time.Millisecond
+	defer func() { moveCheckTimeout = previous }()
+	f := &silentFs{}
+	r, c := newWrappedCache(t, func(inner fs.Fs) fs.Fs { f.Fs = inner; return f }, 24*time.Hour)
+	for _, name := range []string{"X", "Y", "doc"} {
+		r.WriteObject(ctx, name, "old "+name, time.Now().Add(-time.Hour))
+		o, err := c.fremote.NewObject(ctx, name)
+		require.NoError(t, err)
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(o))
+		_, err = item.WriteAt([]byte("NEW"), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	for _, name := range []string{"X", "Y"} {
+		o, err := c.fremote.NewObject(ctx, name)
+		require.NoError(t, err)
+		pause := c.PauseUploads(name, "doc")
+		defer pause.Resume()
+		require.NoError(t, pause.RecordMove(name, "doc", o, true))
+		if name == "Y" {
+			_, err = c.fremote.Features().Move(ctx, o, "doc")
+			require.NoError(t, err)
+			break
+		}
+		for _, item := range pause.items { // the second one would wait
+			item.mu.Lock()
+			item._resume(pause)
+			item.mu.Unlock()
+		}
+	}
+	f.silent.Store(true)
+	start := time.Now()
+	withImage(t, c, killImage(t), func(c *Cache) {
+		assert.Less(t, time.Since(start), 5*time.Second)
+		for _, name := range []string{"X", "Y", "doc"} {
+			require.ErrorIs(t, c.Item(name).Open(nil), errMoveUnknown)
+			assert.True(t, c.HeldInTree(name))
+			assert.NotEmpty(t, c.GuardHeldItem(name))
+		}
+		_, queued := c.writeback.Stats()
+		assert.Zero(t, queued)
+		f.silent.Store(false)
+		require.Eventually(t, func() bool {
+			_, queued = c.writeback.Stats()
+			return queued == 2
+		}, 20*time.Second, 10*time.Millisecond)
+		assert.Equal(t, "NEW X", string(readItem(t, c, "X")))
+		assert.Equal(t, "NEW Y", string(readItem(t, c, "doc")))
+		assert.Empty(t, readItem(t, c, "Y"))
+	})
+}
+
 // globRecords returns the records of moves below the cache directory dir.
 func globRecords(dir string) (records []string, err error) {
 	err = filepath.WalkDir(filepath.Join(dir, "vfsMeta", metaTmpDir), func(osPath string, d os.DirEntry, err error) error {

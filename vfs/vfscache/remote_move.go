@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
@@ -140,14 +143,14 @@ func (c *Cache) recordSaved(from, to, record string) (string, error) {
 }
 
 // moveSaved renames a saved item. After an interruption it can be called again.
-func (c *Cache) moveSaved(from, to string) error {
+func (c *Cache) moveSaved(ctx context.Context, from, to string) error {
 	var info Info
 	if _, err := info.read(c.toOSPathMeta(from)); err == nil && len(info.UploadAdmission) != 0 {
 		record, err := c.recordSaved(from, to, "") // without it, as it is for the old name
 		if err != nil {
 			return err
 		} else if record != "" {
-			return c.finishMove(record)
+			return c.finishMove(ctx, record)
 		}
 	}
 	if _, err := c.createItemDir(to); err != nil {
@@ -178,7 +181,7 @@ func (c *Cache) finishDirMove(record string, info Info) error {
 				err = nil
 			}
 			for _, name := range names {
-				err = errors.Join(err, c.moveSaved(path.Join(info.MoveFrom, name), path.Join(info.MoveTo, name)))
+				err = errors.Join(err, c.moveSaved(ctx, path.Join(info.MoveFrom, name), path.Join(info.MoveTo, name)))
 			}
 		}
 	}
@@ -188,15 +191,89 @@ func (c *Cache) finishDirMove(record string, info Info) error {
 	return os.Remove(record)
 }
 
+// errMoveUnknown says that the remote did not tell whether a file moved. Until it
+// does, the record stays and nobody can use the two files: changes of the replaced
+// one could go over the other.
+var errMoveUnknown = errors.New("rclone ended while the file was renamed and the remote does not tell whether that happened")
+
+// moveCheckTimeout limits how long a record can hold up the start.
+var moveCheckTimeout = 10 * time.Second
+
+func moveUnknown(err error) error {
+	return fmt.Errorf("%w: %w", errMoveUnknown, err)
+}
+
+// isUnsettled reports whether name is one of a record for which finishMove
+// returned errMoveUnknown.
+func (c *Cache) isUnsettled(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c._isUnsettled(name)
+}
+
+// call with mu held
+func (c *Cache) _isUnsettled(name string) bool {
+	for _, names := range c.unsettled {
+		if slices.Contains(names, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// settleMoves tries to finish the moves with errMoveUnknown until all are done.
+func (c *Cache) settleMoves(ctx context.Context) {
+	for wait := time.Second; ; wait = min(2*wait, time.Minute) {
+		c.mu.Lock()
+		unsettled := maps.Clone(c.unsettled)
+		c.mu.Unlock()
+		if len(unsettled) == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		for record, names := range unsettled {
+			err := c.finishMove(ctx, record)
+			if errors.Is(err, errMoveUnknown) {
+				fs.Debugf(c.fremote, "vfs cache: %v", err)
+				continue
+			} else if err != nil {
+				fs.Errorf(c.fremote, "vfs cache: failed to finish an interrupted rename: %v", err)
+			}
+			c.mu.Lock()
+			delete(c.unsettled, record)
+			forget := c.forgetFn
+			c.mu.Unlock()
+			for _, name := range names {
+				if forget != nil {
+					forget(name)
+				}
+				if ctx.Err() != nil || c.isUnsettled(name) {
+					continue // the next start or the end of the other move loads it
+				}
+				item, _ := c.get(name)
+				if err := item.reload(ctx); err != nil {
+					fs.Errorf(name, "vfs cache: failed to reload item: %v", err)
+				}
+			}
+		}
+	}
+}
+
 // checkRemoteMove looks whether the move of a record from RecordMove happened on
 // the remote. If so it finishes it in the cache, or makes the record one that
 // finishMove goes on with. Otherwise it removes the record.
-func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error) {
+func (c *Cache) checkRemoteMove(ctx context.Context, record string, info Info) (goOn bool, err error) {
 	from, to := info.MoveFrom, info.MoveTo
 	if !c.sameFile(info, to) {
 		return false, c.ignoreRecord(record, info)
 	}
-	switch moved, err := c.hasMoved(info); {
+	switch moved, err := c.hasMoved(ctx, info); {
+	case errors.Is(err, errMoveUnknown):
+		return false, err
 	case err != nil:
 		var old Info
 		_, _ = old.read(c.toOSPathMeta(to))
@@ -208,7 +285,7 @@ func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error)
 		if keepErr != nil {
 			return false, keepErr
 		}
-		fs.Errorf(to, "vfs cache: rclone ended while %q was renamed to this and it is unknown whether that happened: %v. Kept the changes that were not uploaded as %q", from, err, filepath.Base(kept))
+		fs.Errorf(to, "vfs cache: rclone ended while %q was renamed to this and it can not be finished: %v. Kept the changes that were not uploaded as %q", from, err, filepath.Base(kept))
 	case moved:
 		if fromID, err := dataID(c.toOSPath(from)); err != nil {
 			return false, err
@@ -233,37 +310,39 @@ func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error)
 
 // hasMoved reports whether the file of a record from RecordMove has its new name
 // on the remote. It moves the file if nothing has that name any more.
-func (c *Cache) hasMoved(info Info) (bool, error) {
-	ctx := context.WithoutCancel(c.ctx)
+func (c *Cache) hasMoved(ctx context.Context, info Info) (bool, error) {
 	src, err := c.fremote.NewObject(ctx, info.MoveFrom)
 	if err == nil {
 		// The file with the new name is deleted before the move. Go on if that
 		// happened, or the name would be gone.
 		dst, err := c.fremote.NewObject(ctx, info.MoveTo)
+		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+			return false, moveUnknown(err)
+		}
 		if !sameVersion(info.Fingerprint, fs.Fingerprint(ctx, src, c.opt.FastFingerprint)) {
 			if err == nil && !info.Dirty && sameVersion(info.Fingerprint, fs.Fingerprint(ctx, dst, c.opt.FastFingerprint)) {
 				return false, errors.New("the remote has another file under the old name")
 			}
 			return false, nil
-		} else if !errors.Is(err, fs.ErrorObjectNotFound) {
+		} else if err == nil {
 			return false, nil
 		}
 		if _, err = operations.Move(ctx, c.fremote, nil, info.MoveTo, src); err == nil {
 			return true, nil
 		}
 		if _, lookupErr := c.fremote.NewObject(ctx, info.MoveFrom); lookupErr != nil {
-			return false, err // it may have moved
+			return false, moveUnknown(err)
 		}
 		fs.Errorf(info.MoveFrom, "vfs cache: rclone ended while this was renamed to %q, and that failed again: %v", info.MoveTo, err)
 		return false, nil
 	} else if !errors.Is(err, fs.ErrorObjectNotFound) {
-		return false, err
+		return false, moveUnknown(err)
 	}
 	o, err := c.fremote.NewObject(ctx, info.MoveTo)
 	if errors.Is(err, fs.ErrorObjectNotFound) {
 		return false, nil
 	} else if err != nil {
-		return false, err
+		return false, moveUnknown(err)
 	}
 	if version := fs.Fingerprint(ctx, o, c.opt.FastFingerprint); !sameVersion(info.Fingerprint, version) {
 		var saved Info
