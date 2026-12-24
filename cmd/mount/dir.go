@@ -215,8 +215,8 @@ func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs
 	if err != nil {
 		return translateError(err)
 	}
-	if statErr == nil && node.Mode().IsRegular() {
-		// The kernel moved the entry and the node of a file stays the same. An
+	if statErr == nil && !node.IsDir() {
+		// The kernel moved the entry and the node of a file or link stays the same. An
 		// invalidation waits in the kernel for the lock of the directory: if
 		// rclone is killed then, a request without an answer holds the lock
 		// and the process never ends.

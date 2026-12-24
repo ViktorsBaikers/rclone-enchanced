@@ -16,12 +16,14 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // An invalidation can keep a killed rclone alive for ever, so only the rename
-// of a directory, whose children need it, sends one.
+// of a directory, whose children need it, sends one, and that of a file or a
+// link does not.
 func TestRenameInvalidates(t *testing.T) {
 	ctx := context.Background()
 	ci := fs.GetConfig(ctx)
@@ -33,7 +35,9 @@ func TestRenameInvalidates(t *testing.T) {
 	}()
 	f, err := fs.NewFs(ctx, t.TempDir())
 	require.NoError(t, err)
-	v := vfs.New(ctx, f, nil)
+	opt := vfscommon.Opt
+	opt.Links = true
+	v := vfs.New(ctx, f, &opt)
 	defer v.Shutdown()
 	fsys := NewFS(v, &mountlib.Options{AttrTimeout: fs.Duration(time.Second)})
 	fsys.server = fusefs.New(nil, nil)
@@ -57,6 +61,9 @@ func TestRenameInvalidates(t *testing.T) {
 	})
 	defer log.Handler.ResetOutput()
 	require.NoError(t, d.Rename(ctx, &fuse.RenameRequest{OldName: "file", NewName: "file2"}, d))
+	_, err = d.Symlink(ctx, &fuse.SymlinkRequest{NewName: "link", Target: "file2"})
+	require.NoError(t, err)
+	require.NoError(t, d.Rename(ctx, &fuse.RenameRequest{OldName: "link", NewName: "link2"}, d))
 	time.Sleep(50 * time.Millisecond) // it is sent in the background
 	require.NoError(t, d.Rename(ctx, &fuse.RenameRequest{OldName: "dir", NewName: "dir2"}, d))
 	assert.Contains(t, <-sent, `"dir2"`)
