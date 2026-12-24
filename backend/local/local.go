@@ -438,6 +438,8 @@ type Object struct {
 	modTime time.Time
 	hashes  map[hash.Type]string // Hashes
 	info    os.FileInfo          // identity and metadata of the last observed file
+	read    os.FileInfo          // state of the file behind every read so far, nil if unproven
+	mixed   bool                 // reads saw different states, or one that proves nothing
 	// these are read only and don't need the mutex held
 	translatedLink bool // Is this object a translated link
 }
@@ -1525,6 +1527,57 @@ func (file *localOpenFile) Close() (err error) {
 	return err
 }
 
+// noteRead records which state of the file the reads of fd will see. It runs
+// before the first of them.
+func (o *Object) noteRead(fd *os.File) {
+	info, err := fd.Stat()
+	o.fs.objectMetaMu.RLock()
+	first := o.read == nil && !o.mixed
+	o.fs.objectMetaMu.RUnlock()
+	proves := err == nil && first && showsEveryChange(fd, info)
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	if o.read == nil && !o.mixed && proves {
+		o.read = info
+	} else if err != nil || !o.sameFileInfo(o.read, info) {
+		o.read, o.mixed = nil, true
+	}
+}
+
+// AdoptHash caches a hash that the caller made from the bytes it read through
+// o, and reports whether it did. It refuses unless all of them came from the
+// file that is at the path now, and that file has not changed since the first.
+func (o *Object) AdoptHash(ty hash.Type, value string, size int64) bool {
+	if o.fs.opt.NoCheckUpdated {
+		return false
+	}
+	fd, err := o.openRead()
+	if err != nil {
+		return false
+	}
+	now, err := fd.Stat()
+	if err = errors.Join(err, fd.Close(), o.lstat()); err != nil {
+		return false
+	}
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	if o.read == nil || o.read.Size() != size || !o.sameFileInfo(o.read, now) || !o.sameFileInfo(o.read, o.info) {
+		return false
+	}
+	if o.hashes == nil {
+		o.hashes = map[hash.Type]string{}
+	}
+	o.hashes[ty] = value
+	return true
+}
+
+// ForgetReads makes AdoptHash depend only on the reads of o that start after it.
+func (o *Object) ForgetReads() {
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	o.read, o.mixed = nil, false
+}
+
 // Returns a ReadCloser() object that contains the contents of a symbolic link
 func (o *Object) openTranslatedLink(offset, limit int64) (lrc io.ReadCloser, err error) {
 	// Read the link and return the destination  it as the contents of the object
@@ -1609,6 +1662,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if err != nil {
 		return
 	}
+	o.noteRead(fd)
 	wrappedFd := readers.NewLimitedReadCloser(fd, limit)
 	if offset != 0 {
 		// seek the object
@@ -2119,7 +2173,8 @@ func (f *Fs) OpenWriterAt(ctx context.Context, remote string, size int64) (write
 
 func (o *Object) sameFileInfo(a, b os.FileInfo) bool {
 	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() &&
-		a.ModTime().Equal(b.ModTime()) && readTime(o.fs.opt.TimeType, a).Equal(readTime(o.fs.opt.TimeType, b))
+		a.ModTime().Equal(b.ModTime()) && readTime(o.fs.opt.TimeType, a).Equal(readTime(o.fs.opt.TimeType, b)) &&
+		readTime(cTime, a).Equal(readTime(cTime, b))
 }
 
 // setMetadata sets the file info from the os.FileInfo passed in

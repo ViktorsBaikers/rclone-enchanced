@@ -153,3 +153,51 @@ func TestB2VFSJournalContention(t *testing.T) {
 }
 
 var b2CASModTime = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// Only the backend that ended a session can replace it in the journal, for the
+// same request, and never in the journal of a guarded write.
+func TestAdmissionStoreReplacesEndedSession(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"userId":1}`))
+	}))
+	defer server.Close()
+	ctx, c := b2OwnedCache(t, t.TempDir(), server.URL)
+	item, _ := c.get("file.txt")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("data"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	c.writeback.Remove(item.writeBackID)
+	store := item.admissionStore()
+	state, err := store.LoadUploadAdmission(ctx)
+	require.NoError(t, err)
+	state.RequestKey, state.IntentFingerprint, state.Request, state.UploadID = "key", "intent", []byte("{}"), "first"
+	require.NoError(t, store.StoreUploadAdmission(ctx, state))
+
+	next := state
+	next.RequestKey, next.UploadID, next.Ended = "next", "", "first"
+	for name, change := range map[string]func(*fs.UploadAdmissionState){
+		"nothing ended":   func(s *fs.UploadAdmissionState) { s.Ended = "" },
+		"another session": func(s *fs.UploadAdmissionState) { s.Ended = "other" },
+		"another request": func(s *fs.UploadAdmissionState) { s.Request = []byte("[]") },
+		"another intent":  func(s *fs.UploadAdmissionState) { s.IntentFingerprint = "other" },
+		"no key":          func(s *fs.UploadAdmissionState) { s.RequestKey = "" },
+		"session known":   func(s *fs.UploadAdmissionState) { s.UploadID = "second" },
+		"old generation":  func(s *fs.UploadAdmissionState) { s.Generation = "other" },
+	} {
+		refused := next
+		change(&refused)
+		require.Error(t, store.StoreUploadAdmission(ctx, refused), name)
+	}
+	item.guardActive = true
+	require.Error(t, store.StoreUploadAdmission(ctx, next), "guarded")
+	item.guardActive = false
+	require.NoError(t, store.StoreUploadAdmission(ctx, next))
+	saved, err := store.LoadUploadAdmission(ctx)
+	require.NoError(t, err)
+	next.Ended = ""
+	require.Equal(t, next, saved)
+	saved.UploadID = "second"
+	require.NoError(t, store.StoreUploadAdmission(ctx, saved))
+}

@@ -67,7 +67,13 @@ type wrapServer struct {
 	loseNew      func(name string) bool       // session created, but the client gets only 503
 	dropDone     func(session int) bool       // completion not applied, and the client gets only 504
 	dones        int                          // completions
+	onDone       func()                       // runs before the answer to a completion
 	onGet        func(session int)            // runs before a session is read, without the lock
+	onPart       func(session, part int)      // runs after a part was received, without the lock
+	onDelete     func(session int) int        // runs before a session ends; status sent instead, 0 for none
+	afterDelete  func()                       // runs before the answer to a session that ended, without the lock
+	failGet      string                       // 503 for a read of "session" or its "parts"
+	preferred    bool                         // sessions get the part size that the client asks for
 	requests     []string                     // method and path of each request
 }
 
@@ -259,7 +265,7 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		if guarded {
 			var request api.GuardedUploadCreateRequest
 			assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&request))
-			body = api.UploadCreateRequest{Name: request.Name, Size: request.Size, MimeType: request.MimeType, ModTime: request.ModTime, ConflictPolicy: "fail"}
+			body = api.UploadCreateRequest{Name: request.Name, Size: request.Size, MimeType: request.MimeType, ModTime: request.ModTime, ConflictPolicy: "fail", PreferredPartSize: request.PreferredPartSize}
 			if request.Destination.ParentID != nil {
 				body.ParentId = *request.Destination.ParentID
 			}
@@ -289,6 +295,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",
 			PartSize: tdhash.BlockSize, RequiresCompletionManifest: true, ExpiresAt: time.Now().Add(time.Hour),
 		}}
+		if s.preferred {
+			session.PartSize = body.PreferredPartSize
+		}
 		s.sessions[session.ID] = session
 		s.order = append(s.order, session.ID)
 		if s.loseNew != nil && s.loseNew(body.Name) {
@@ -316,12 +325,24 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return
 		}
+		if s.failGet == "session" {
+			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
+		if session.State == "overdue" {
+			apiErrorReply(w, http.StatusGone, "upload_expired")
+			return
+		}
 		if session.State == "changed" {
 			apiErrorReply(w, http.StatusConflict, "upload_destination_changed")
 			return
 		}
 		_ = json.NewEncoder(w).Encode(session.UploadSession)
 	case r.Method == http.MethodGet:
+		if s.failGet == "parts" {
+			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
 		s.resumed++
 		page := api.UploadPartPage{Items: []api.UploadPart{}}
 		for part, data := range session.parts {
@@ -333,6 +354,11 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		assert.NoError(s.t, err)
 		data, err := io.ReadAll(r.Body)
 		assert.NoError(s.t, err)
+		if s.onPart != nil {
+			s.mu.Unlock()
+			s.onPart(number, part)
+			s.mu.Lock()
+		}
 		if s.failPart != nil && s.failPart(number, part) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return
@@ -382,6 +408,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 				}
 			}
 		}
+		if s.onDone != nil {
+			s.onDone()
+		}
 		if s.loseDone != nil && s.loseDone(number) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return
@@ -390,7 +419,27 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		w.Header().Set("Location", "/files/"+session.FileId)
 		_ = json.NewEncoder(w).Encode(s.files[session.FileId])
 	case r.Method == http.MethodDelete:
-		session.State = "aborted"
+		if s.onDelete != nil {
+			if status := s.onDelete(number); status != 0 {
+				apiErrorReply(w, status, "unavailable")
+				return
+			}
+		}
+		switch session.State {
+		case "completed":
+			apiErrorReply(w, http.StatusConflict, "upload_invalid_state")
+			return
+		case "overdue":
+			apiErrorReply(w, http.StatusGone, "upload_expired")
+			return
+		case "open":
+			session.State = "aborted"
+		}
+		if s.afterDelete != nil {
+			s.mu.Unlock()
+			s.afterDelete()
+			s.mu.Lock()
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

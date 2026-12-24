@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/backend/teldrive/api"
+	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/filter"
@@ -26,6 +28,9 @@ import (
 var (
 	errAdmissionConflict   = errors.New("TelDrive upload admission conflicts with the original request")
 	errAdmissionUnresolved = errors.New("TelDrive original admission is unavailable or requires current source proof")
+	// errSessionEnded is an errAdmissionUnresolved where the session was aborted
+	// or has expired, so it has not stored a file and never will.
+	errSessionEnded = fmt.Errorf("%w: its upload session has ended", errAdmissionUnresolved)
 	// errCommittedConflict is an errAdmissionConflict where the server holds a
 	// committed result that differs from this upload; retrying cannot change it.
 	errCommittedConflict error = committedConflictError{}
@@ -92,6 +97,7 @@ type uploadAdmission struct {
 }
 
 type admissionSnapshot struct {
+	partSize     int64 // of a new request
 	version      uint64
 	key          string
 	request      *api.UploadCreateRequest
@@ -416,7 +422,8 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 		if request != nil && (request.Name != f.opt.Enc.FromStandardName(path.Base(effective)) ||
 			request.Size != sourceFingerprint.Size || !request.ModTime.Equal(sourceFingerprint.ModTime) ||
 			request.MimeType != sourceFingerprint.MIME || request.Encryption != f.opt.EncryptFiles ||
-			request.ConflictPolicy != "replace" || request.PreferredPartSize != int64(f.opt.ChunkSize)) {
+			request.ConflictPolicy != "replace" || request.PreferredPartSize <= 0 || request.PreferredPartSize > int64(f.opt.ChunkSize) ||
+			request.PreferredPartSize%tdhash.BlockSize != 0) {
 			return nil, errAdmissionConflict
 		}
 		digest := admissionDigest([]any{identity.remote, identity.source, identity.sourcePath, identity.requestedTarget, fingerprint})
@@ -798,6 +805,46 @@ func (a *uploadAdmission) SelectUploadID(ctx context.Context, uploadID string) e
 	return nil
 }
 
+// restart makes the next attempt send the same request as a new one, because the
+// session uploadID has ended without a file.
+func (a *uploadAdmission) restart(ctx context.Context, uploadID string) error {
+	a.mu.Lock()
+	if a.uploadID != uploadID {
+		a.mu.Unlock()
+		return nil // another attempt did it
+	}
+	state, version := a.durable, a.version
+	state.RequestKey, state.UploadID, state.Ended = uuid.NewString(), "", uploadID
+	a.mu.Unlock()
+	if a.store != nil {
+		err := a.store.StoreUploadAdmission(ctx, state)
+		if err == nil {
+			state, err = a.store.LoadUploadAdmission(ctx) // the next change must have the bytes of the store
+		}
+		if err != nil {
+			return err
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.version != version {
+		return errAdmissionConflict
+	}
+	state.Ended = ""
+	a.key, a.uploadID, a.durable = state.RequestKey, "", state
+	a.partSize, a.encryption, a.createSent = 0, false, false
+	a.version++
+	return nil
+}
+
+// sessionHasEnded reports that err is about a session that was aborted or has
+// expired.
+func sessionHasEnded(err error) bool {
+	var status *apiError
+	return errors.Is(err, errSessionEnded) ||
+		errors.As(err, &status) && status.StatusCode == http.StatusGone && status.Code == "upload_expired"
+}
+
 func (a *uploadAdmission) observeSession(ctx context.Context, session api.UploadSession) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
@@ -1131,7 +1178,8 @@ func (f *Fs) UnfinishedUpload(ctx context.Context, source fs.Object, destination
 
 // reconcileAdmissionEntry returns false, nil if the destination is certainly
 // unchanged by entry: no copy was sent, no completion has an unknown outcome,
-// and the session, if known, is still open. The next attempt then continues entry.
+// and the session, if known, is still open or has ended without a file. The next
+// attempt then continues entry.
 func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission) (bool, error) {
 	snapshot := entry.snapshot()
 	if snapshot.finished {
@@ -1167,7 +1215,8 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 		return true, errAdmissionConflict
 	}
 	// A journal does not say whether an earlier process sent a completion.
-	if entry.store == nil && !entry.completing() && session.State == "open" && session.ExpiresAt.After(time.Now()) {
+	if entry.store == nil && !entry.completing() && (session.State == "open" && session.ExpiresAt.After(time.Now()) ||
+		session.State == "aborted" || session.State == "expired") {
 		return false, nil
 	}
 	// A read-only discovery has not read current source bytes through EOF or

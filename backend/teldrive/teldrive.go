@@ -108,9 +108,17 @@ This is required for all operations.
 		}, {
 			Help: `Upload chunk size.
 
-Files larger than this will be uploaded in multiple chunks. The chunk size
-is automatically aligned to the nearest 16 MiB multiple (the BLAKE3 tree
-hash block size) for optimal hashing performance.
+This is the largest chunk. Files larger than this will be uploaded in
+multiple chunks. The chunk size is automatically aligned to the nearest
+16 MiB multiple (the BLAKE3 tree hash block size) for optimal hashing
+performance.
+
+If more of the streams of --teldrive-upload-concurrency get work with
+smaller chunks, of at least 128 MiB, and the upload ends at least 10 %
+earlier, it uses those: with 16 streams 2 GiB go in 16 chunks of 128 MiB
+instead of 4 of 512 MiB. Several uploads at the same time share the streams.
+Files below --multi-thread-cutoff and those of unknown size are sent in
+chunks of the full size.
 
 Larger chunk sizes reduce the number of API calls. Uploads of unknown size
 use more memory with them: one chunk is buffered per concurrent upload stream.
@@ -141,8 +149,9 @@ Values above 2000 (the server maximum) are reduced to 2000.
 			Help: `Number of chunks to upload in parallel per file.
 
 Higher concurrency can speed up large file uploads at the cost of
-potential rate-limiting. For an upload of unknown size each concurrent
-stream also buffers one chunk in memory.
+potential rate-limiting: there is no gain above the number of bots. It also
+decides the size of the chunks, see --teldrive-chunk-size. For an upload of
+unknown size each concurrent stream also buffers one chunk in memory.
 `,
 			Advanced: true,
 		}, {
@@ -268,6 +277,7 @@ type Fs struct {
 	// reads or part uploads. --max-connections applies to each pacer.
 	openPacer *fs.Pacer // Split for each content open: only connections and the rate of repeats are shared
 	partPacer *fs.Pacer // Rate limiter for upload part bodies and their origin probe
+	partSlots *partSlots
 }
 
 // Object represents an teldrive object
@@ -529,6 +539,28 @@ func alignChunkSize(cs fs.SizeSuffix) fs.SizeSuffix {
 	return fs.SizeSuffix(alignedSize)
 }
 
+// namespaceCalculator is the default pacer without its pause between calls that
+// succeed: that is a limit of 100 calls a second, which the server does not need.
+type namespaceCalculator struct {
+	*pacer.Default
+	idle time.Duration // pause of the default pacer without failures
+}
+
+func newNamespaceCalculator() *namespaceCalculator {
+	c := pacer.NewDefault()
+	return &namespaceCalculator{Default: c, idle: c.Calculate(pacer.State{})}
+}
+
+// Calculate returns the pause before the next call.
+func (c *namespaceCalculator) Calculate(state pacer.State) time.Duration {
+	state.SleepTime = max(state.SleepTime, c.idle)
+	pause := c.Default.Calculate(state)
+	if state.ConsecutiveRetries == 0 && pause <= c.idle {
+		return 0
+	}
+	return pause
+}
+
 // NewFs makes a new Fs object from the path
 //
 // The path is of the form remote:path
@@ -559,11 +591,12 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		name:      name,
 		root:      root,
 		opt:       *opt,
-		pacer:     fs.NewPacer(ctx, pacer.NewDefault()),
+		pacer:     fs.NewPacer(ctx, newNamespaceCalculator()),
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		partPacer: fs.NewPacer(ctx, pacer.NewDefault()),
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
 		moves:     new(sync.Map),
+		partSlots: new(partSlots),
 	}
 
 	f.root = strings.Trim(root, "/")
@@ -1551,7 +1584,7 @@ func (f *Fs) OpenChunkWriter(
 	src fs.ObjectInfo,
 	options ...fs.OpenOption) (info fs.ChunkWriterInfo, writer fs.ChunkWriter, err error) {
 	o := &Object{fs: f, remote: remote}
-	uploadInfo, err := o.prepareUpload(ctx, remote, src)
+	uploadInfo, err := o.prepareStreams(ctx, remote, src, f.opt.UploadConcurrency)
 	if err != nil {
 		return info, nil, fmt.Errorf("prepare upload: %w", err)
 	}

@@ -31,8 +31,11 @@ MIME type, modification time, encryption mode, conflict policy, and any expected
 hash select a candidate session; they do not prove source-byte equality.
 
 Before reusing a stored part, rclone reads the current bytes and compares their
-length and checksum with the stored proof. Equal bytes avoid another upload;
-different bytes fail before completion. Missing proof and legacy unaligned
+length and checksum with the stored proof. Equal bytes avoid another upload.
+Different bytes never reach completion: rclone aborts the session, so that
+TelDrive deletes its parts, and the next retry sends the whole file in a new
+session. A comparison that fails, for example because of a read error, aborts
+nothing. Missing proof and legacy unaligned
 sessions cannot be safely resumed. Unknown-size uploads must prove actual EOF
 and visit every stored part before completion.
 
@@ -85,8 +88,11 @@ frozen request and selected session are not user-supplied settings or authority.
 
 After selection, rclone retrieves that exact session in every state. A lost
 create acknowledgement repeats the same frozen request and key. Missing,
-expired, terminal or undecodable outcomes do not select another session or
-re-resolve the parent. A compatible session found during initial resume is
+terminal or undecodable outcomes do not select another session or re-resolve
+the parent. Only a session that TelDrive reports as aborted or expired while its
+destination is still available is replaced: the same frozen request gets a new
+key. This does not happen after this command sent a completion whose outcome is
+unknown, and not for guarded uploads. A compatible session found during initial resume is
 selected before its exact authorized lookup and before reading parts. A legacy
 session with an unprovable destination is unavailable, including a genuinely
 old root upload; an automatic retry cannot turn it into new root intent.
@@ -133,6 +139,7 @@ private metadata through a synced same-directory temporary file and rename.
 Retry, reopen, queue expiry, Reset and process restart retain that journal.
 Reset still skips dirty files. Only an actual new write/truncation/create or a
 changed-target user rename can rotate it, after the old writer is canceled.
+A replaced session changes only the request key and the selected upload in it.
 Failed persistence or a stale writer cannot acknowledge the generation as clean.
 Successful cache writes persist their present ranges, sparse-zero ranges and logical size
 before returning, including later writes in the same unfrozen generation. A metadata-save
@@ -304,9 +311,17 @@ Properties:
 
 Upload chunk size.
 
-Files larger than this will be uploaded in multiple chunks. The chunk size
-is automatically aligned to the nearest 16 MiB multiple (the BLAKE3 tree
-hash block size) for optimal hashing performance.
+This is the largest chunk. Files larger than this will be uploaded in
+multiple chunks. The chunk size is automatically aligned to the nearest
+16 MiB multiple (the BLAKE3 tree hash block size) for optimal hashing
+performance.
+
+If more of the streams of --teldrive-upload-concurrency get work with
+smaller chunks, of at least 128 MiB, and the upload ends at least 10 %
+earlier, it uses those: with 16 streams 2 GiB go in 16 chunks of 128 MiB
+instead of 4 of 512 MiB. Several uploads at the same time share the streams.
+Files below --multi-thread-cutoff and those of unknown size are sent in
+chunks of the full size.
 
 Larger chunk sizes reduce the number of API calls. Uploads of unknown size
 use more memory with them: one chunk is buffered per concurrent upload stream.
@@ -413,8 +428,9 @@ Here are the Advanced options specific to teldrive (Tel Drive).
 Number of chunks to upload in parallel per file.
 
 Higher concurrency can speed up large file uploads at the cost of
-potential rate-limiting. For an upload of unknown size each concurrent
-stream also buffers one chunk in memory.
+potential rate-limiting: there is no gain above the number of bots. It also
+decides the size of the chunks, see --teldrive-chunk-size. For an upload of
+unknown size each concurrent stream also buffers one chunk in memory.
 
 
 Properties:
