@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,5 +237,111 @@ func TestCleanerEndsWithCache(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 		require.True(t, changed.Exists(), "the unsent change was removed")
 		next.Remove("f")
+	}
+}
+
+// lateFs answers a lookup when gate is closed, also after a cancel.
+type lateFs struct {
+	fs.Fs
+	asked chan struct{}
+	gate  chan struct{}
+}
+
+func (f lateFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	close(f.asked)
+	<-f.gate
+	return f.Fs.NewObject(context.WithoutCancel(ctx), remote)
+}
+
+// An upload that fetches missing parts saves the metadata at its end. After
+// Wait that would replace the metadata of the next cache.
+func TestFetchEndsWithCache(t *testing.T) {
+	r, old := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	r.WriteObject(context.Background(), "f", "from remote", time.Now().Add(-time.Hour))
+	o, err := r.Fremote.NewObject(context.Background(), "f")
+	require.NoError(t, err)
+	late := lateFs{r.Fremote, make(chan struct{}), make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, err := New(ctx, late, old.opt, addVirtual)
+	require.NoError(t, err)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(o))
+	_, err = item.WriteAt([]byte("FROM"), 0)
+	require.NoError(t, err)
+	item.completing = true // the close neither fetches nor queues
+	require.NoError(t, item.Close(nil))
+	item.completing, item.o = false, nil // as after a restart
+	item.savedInfo = nil                 // as after a part was fetched
+	stored := make(chan error, 1)
+	go func() { stored <- item.store(ctx, nil) }()
+	<-late.asked
+
+	cancel()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		c.Wait()
+	}()
+	release := sync.OnceFunc(func() { close(late.gate) })
+	select {
+	case <-ended:
+	case <-time.After(50 * time.Millisecond):
+		release()
+		<-ended
+	}
+
+	next, err := New(context.Background(), r.Fremote, old.opt, addVirtual)
+	require.NoError(t, err)
+	changed, _ := next.get("f")
+	require.NoError(t, changed.Open(o))
+	_, err = changed.WriteAt([]byte("REMOTE"), 5)
+	require.NoError(t, err)
+	require.NoError(t, changed.Close(nil))
+	meta, err := os.ReadFile(next.toOSPathMeta("f"))
+	require.NoError(t, err)
+	release()
+	require.ErrorIs(t, <-stored, context.Canceled)
+	after, err := os.ReadFile(next.toOSPathMeta("f"))
+	require.NoError(t, err)
+	assert.Equal(t, string(meta), string(after), "the old upload replaced the metadata")
+	next.Remove("f")
+}
+
+// With a full disk an upload that Wait waits for asks the cleaner for room, also
+// when that has ended.
+func TestKickAfterCleaner(t *testing.T) {
+	_, old := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	opt := *old.opt
+	opt.CachePollInterval = fs.Duration(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, err := New(ctx, old.fremote, &opt, addVirtual)
+	require.NoError(t, err)
+	c.KickCleaner()
+	require.Eventually(t, func() bool { // the cleaner waits for the next kick
+		c.kickerMu.Lock()
+		defer c.kickerMu.Unlock()
+		return !c.cleanerKicked
+	}, 10*time.Second, time.Millisecond)
+	c.kickerMu.Lock()
+	c.mu.Lock()
+	c.cleanerKicked, c.outOfSpace = true, true // a kick which the cleaner does not see any more
+	c.mu.Unlock()
+	c.kickerMu.Unlock()
+	for _, when := range []string{"before the end", "after the end"} {
+		kicked := make(chan struct{})
+		go func() {
+			defer close(kicked)
+			c.KickCleaner()
+		}()
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+		c.Wait()
+		select {
+		case <-kicked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a kick %s waits for ever", when)
+		}
 	}
 }

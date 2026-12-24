@@ -447,10 +447,15 @@ func (m *MountPoint) Wait() error {
 }
 
 // Unmount the specified mountpoint
+//
+// If it fails, the mount stays and still needs its VFS. Wait shuts that down at
+// the end in any case.
 func (m *MountPoint) Unmount() (err error) {
-	defer m.shutdownVFS()
 	if m.UnmountFn != nil {
-		return m.UnmountFn()
+		if err = m.UnmountFn(); err != nil {
+			return err
+		}
 	}
+	m.shutdownVFS()
 	return nil
 }

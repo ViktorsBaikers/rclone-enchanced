@@ -159,7 +159,7 @@ func mountRc(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	// Windows when "*" is resolved to an actual drive letter)
 	actualMountPoint := mnt.MountPoint
 	go func() {
-		if err = mnt.Wait(); err != nil {
+		if err := mnt.Wait(); err != nil {
 			fs.Logf(nil, "unmount FAILED: %v", err)
 			return
 		}
