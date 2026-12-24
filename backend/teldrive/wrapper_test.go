@@ -744,7 +744,11 @@ func TestWrapperVFSWriteAndRename(t *testing.T) {
 			defer v.Shutdown()
 			require.Eventually(t, func() bool {
 				o, err := s.wrap(ctx, tc, guarded).NewObject(ctx, b)
-				return err == nil && o.Size() == int64(len(second))
+				if err != nil || o.Size() != int64(len(second)) {
+					return false
+				}
+				in, err := o.Open(ctx) // chunker moves the new chunks into place before it writes their metadata
+				return err == nil && assert.NoError(t, in.Close())
 			}, 20*time.Second, 20*time.Millisecond)
 			requireWrapped(ctx, t, s.wrap(ctx, tc, guarded), map[string][]byte{b: second})
 		})
