@@ -504,3 +504,63 @@ func TestOpenWhileUploadEnds(t *testing.T) {
 		c.ReleaseHandle(opened)
 	}
 }
+
+// A kill in the middle of a truncation leaves a file that is cut, but does not
+// say where. What is then added to it is not mixed with the remote version, even
+// if the next kill comes before the ranges of the last write are on the disk.
+func TestKillWhileTruncatingAndAppending(t *testing.T) {
+	const name, size, cut = "f", 40000, 100
+	remote := bytes.Repeat([]byte("R"), size)
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	ctx := context.Background()
+	r.WriteObject(ctx, name, string(remote), time.Now().Add(-time.Hour))
+	obj, err := c.fremote.NewObject(ctx, name)
+	require.NoError(t, err)
+	item, _ := c.get(name)
+	require.NoError(t, item.Open(obj))
+	var images []string
+	previous := fsync
+	fsync = func(f *os.File) error {
+		images = append(images, killImage(t))
+		return previous(f)
+	}
+	defer func() { fsync = previous }()
+	require.NoError(t, item.Truncate(cut))
+	fsync = previous
+	images = append(images, killImage(t))
+	require.NoError(t, item.Close(nil))
+
+	short := 0
+	for _, image := range images {
+		var model []byte
+		var second string
+		withImage(t, c, image, func(c *Cache) {
+			model = readItem(t, c, name)
+			item, _ := c.get(name)
+			require.NoError(t, item.Open(obj))
+			for _, b := range []string{"a", "b"} {
+				if b == "b" {
+					second = killImage(t)
+				}
+				_, err := item.WriteAt(bytes.Repeat([]byte(b), 1000), int64(len(model)))
+				require.NoError(t, err)
+				model = append(model, bytes.Repeat([]byte(b), 1000)...)
+			}
+			// the last write is in the data, but not in the metadata
+			data, err := os.ReadFile(c.toOSPath(name))
+			require.NoError(t, err)
+			rel, err := filepath.Rel(config.GetCacheDir(), c.toOSPath(name))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(second, rel), data, 0o600))
+			require.NoError(t, item.Close(nil))
+		})
+		if len(model) < size {
+			short++
+		}
+		withImage(t, c, second, func(c *Cache) {
+			body := readItem(t, c, name)
+			assert.True(t, bytes.Equal(model, body), "%d bytes, %d of them from the remote version, want %d", len(body), bytes.Count(body, []byte("R")), len(model))
+		})
+	}
+	assert.Greater(t, short, 1)
+}

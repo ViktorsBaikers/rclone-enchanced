@@ -250,9 +250,15 @@ func newItem(c *Cache, name string) (item *Item) {
 		}
 		item.info.Size = fi.Size()
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: fi.Size()})
-		if end, ok := item._sourceEnd(); ok && err == nil && end < item.info.Size {
-			// Not all of it need be in the metadata, but it was all written here.
-			item._written(end, item.info.Size-end)
+		if end, ok := item._sourceEnd(); ok && err == nil {
+			if end < item.info.Size {
+				// Not all of it need be in the metadata, but it was all written here.
+				item._written(end, item.info.Size-end)
+			} else if end > item.info.Size {
+				// A kill came between the cut and saving where it was.
+				size := item.info.Size
+				item.info.SourceEnd = &size
+			}
 		}
 	}
 	if exists && err != nil {
