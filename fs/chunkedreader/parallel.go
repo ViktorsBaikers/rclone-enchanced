@@ -444,6 +444,9 @@ func (cr *parallel) Seek(offset int64, whence int) (int64, error) {
 	fs.Debugf(cr.o, "parallel chunked reader: seek the current stream to %d", streamOffset)
 	// Wait for the read to the correct part of the data
 	if err := stream.waitForData(streamOffset); err != nil {
+		// The stream still stands at the old place, a read must not go on there.
+		_ = cr._popStreams()
+		cr.endStream = cr.offset
 		return cr.offset, fmt.Errorf("parallel chunked reader: seek data unavailable: %w", err)
 	}
 	_, err := stream.rw.Seek(streamOffset, io.SeekStart)

@@ -91,6 +91,17 @@ func TestParallelHandsOutWhatArrived(t *testing.T) {
 			_, err := cr.Read(make([]byte, 1))
 			assert.ErrorIs(t, err, o.err)
 		}},
+		{"a seek to bytes that never arrive", 0, fserrors.NoLowLevelRetryError(errors.New("connection reset")), func(t *testing.T, cr ChunkedReader, o *partialObject) {
+			const at = first + 100000
+			_, err := cr.Seek(at, io.SeekStart)
+			require.ErrorIs(t, err, o.err)
+			_, err = cr.Seek(at, io.SeekStart)
+			require.NoError(t, err)
+			got := make([]byte, 1000)
+			_, err = io.ReadFull(cr, got)
+			require.NoError(t, err)
+			assert.True(t, bytes.Equal(content[at:at+1000], got), "bytes of another place")
+		}},
 		{"the last range is short", 3 * chunk, nil, func(t *testing.T, cr ChunkedReader, _ *partialObject) {
 			_, err := cr.Read(make([]byte, 1))
 			assert.Equal(t, io.EOF, err)
