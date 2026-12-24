@@ -177,6 +177,7 @@ func New(ctx context.Context, item Item, opt *vfscommon.Options, remote string, 
 					dls.logError("failed to kick waiters", err)
 				}
 			case <-ctx.Done():
+				_ = dls.kickWaiters() // in a pause before a retry nobody else ends them
 				return
 			}
 		}
