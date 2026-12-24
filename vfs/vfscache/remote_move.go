@@ -25,8 +25,11 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool)
 		return nil
 	}
 	info := Info{
-		MoveFrom: clean(name), MoveTo: clean(newName), MoveCheck: true,
-		Fingerprint: fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint),
+		MoveCheck: true, Fingerprint: fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint),
+		Dirty: c.DirtyItem(name) != nil,
+	}
+	if err := c.fillRecord(&info, clean(name), clean(newName)); err != nil {
+		return err
 	}
 	record, err := (&Item{c: c})._record(info, true, "")
 	pause.record = record
@@ -53,7 +56,14 @@ func (pause *Pause) RecordDirMove(name, newName string) (err error) {
 	if len(pause.items) == 0 || c.guarded() {
 		return nil
 	}
-	info := Info{MoveFrom: clean(name), MoveTo: clean(newName), MoveCheck: true, MoveDir: true}
+	info := Info{MoveCheck: true, MoveDir: true}
+	names := make([]string, len(pause.items))
+	for i, item := range pause.items {
+		names[i] = item.GetName()
+	}
+	if err = c.fillRecord(&info, clean(name), clean(newName), names...); err != nil {
+		return err
+	}
 	pause.dirRecord, err = (&Item{c: c})._record(info, true, "")
 	return err
 }
@@ -75,6 +85,43 @@ func (c *Cache) removeRecord(record string) {
 	}
 }
 
+// fillRecord makes info one of a move and notes which files it is of. Something
+// that does not know the record may use the cache before the next start: an older
+// rclone, or a mount of a directory of the remote. names are the files in a
+// directory.
+func (c *Cache) fillRecord(info *Info, from, to string, names ...string) (err error) {
+	if info.MoveData, err = dataID(c.toOSPath(from)); err != nil {
+		return fmt.Errorf("vfs cache: failed to record a move: %w", err)
+	}
+	info.MoveFrom, info.MoveTo, info.MoveSaved = from, to, make(map[string]savedState)
+	for _, name := range append(names, from, to) {
+		var saved Info
+		if exists, _ := saved.read(c.toOSPathMeta(name)); exists {
+			info.MoveSaved[name] = savedState{saved.ModTime, saved.Dirty}
+		}
+	}
+	return nil
+}
+
+// sameFile reports whether nothing changed the file since the record in info was
+// written. What the rclone that wrote it saved after that is no change.
+func (c *Cache) sameFile(info Info, name string) bool {
+	var saved Info
+	if exists, err := saved.read(c.toOSPathMeta(name)); !exists || err != nil {
+		return true
+	}
+	before, known := info.MoveSaved[name]
+	return known && before.ModTime.Equal(saved.ModTime) && before.Dirty == saved.Dirty || saved.Run == info.Run
+}
+
+func (c *Cache) ignoreRecord(record string, info Info) error {
+	fs.Logf(info.MoveTo, "vfs cache: not finishing an interrupted rename from %q, as the files were changed since", info.MoveFrom)
+	return os.Remove(record)
+}
+
+// noData is the dataID of no file.
+const noData = "none"
+
 // recordSaved writes the record of a move of a saved item, over the one at
 // record if that is set. It returns "" if there is no such item.
 func (c *Cache) recordSaved(from, to, record string) (string, error) {
@@ -85,7 +132,9 @@ func (c *Cache) recordSaved(from, to, record string) (string, error) {
 	if exists, err := info.read(c.toOSPathMeta(from)); !exists || err != nil {
 		return "", nil
 	}
-	info.MoveFrom, info.MoveTo = from, to
+	if err := c.fillRecord(&info, from, to); err != nil {
+		return "", err
+	}
 	info.UploadGeneration, info.UploadAdmission = "", nil // those are for the old name
 	return (&Item{c: c})._record(info, true, record)
 }
@@ -119,7 +168,8 @@ func (c *Cache) finishDirMove(record string, info Info) error {
 		if _, err = c.fremote.List(ctx, info.MoveTo); err == nil {
 			var names []string
 			err = c.walk(c.toOSPathMeta(info.MoveFrom), func(osPath string, fi os.FileInfo, name string) error {
-				if !fi.IsDir() {
+				from, to := path.Join(info.MoveFrom, name), path.Join(info.MoveTo, name)
+				if !fi.IsDir() && c.sameFile(info, from) && c.sameFile(info, to) {
 					names = append(names, name)
 				}
 				return nil
@@ -143,6 +193,9 @@ func (c *Cache) finishDirMove(record string, info Info) error {
 // finishMove goes on with. Otherwise it removes the record.
 func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error) {
 	from, to := info.MoveFrom, info.MoveTo
+	if !c.sameFile(info, to) {
+		return false, c.ignoreRecord(record, info)
+	}
 	switch moved, err := c.hasMoved(info); {
 	case err != nil:
 		var old Info
@@ -157,6 +210,14 @@ func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error)
 		}
 		fs.Errorf(to, "vfs cache: rclone ended while %q was renamed to this and it is unknown whether that happened: %v. Kept the changes that were not uploaded as %q", from, err, filepath.Base(kept))
 	case moved:
+		if fromID, err := dataID(c.toOSPath(from)); err != nil {
+			return false, err
+		} else if fromID != info.MoveData && info.MoveData != noData || !c.sameFile(info, from) {
+			if info.Dirty { // what moved is an old version of something that is gone
+				return false, c.ignoreRecord(record, info)
+			}
+			return false, fmt.Errorf("%q was changed after it was renamed on the remote", from)
+		}
 		if saved, err := c.recordSaved(from, to, record); saved != "" || err != nil {
 			return err == nil, err
 		}
@@ -178,8 +239,13 @@ func (c *Cache) hasMoved(info Info) (bool, error) {
 	if err == nil {
 		// The file with the new name is deleted before the move. Go on if that
 		// happened, or the name would be gone.
-		_, err = c.fremote.NewObject(ctx, info.MoveTo)
-		if !errors.Is(err, fs.ErrorObjectNotFound) || !sameVersion(info.Fingerprint, fs.Fingerprint(ctx, src, c.opt.FastFingerprint)) {
+		dst, err := c.fremote.NewObject(ctx, info.MoveTo)
+		if !sameVersion(info.Fingerprint, fs.Fingerprint(ctx, src, c.opt.FastFingerprint)) {
+			if err == nil && !info.Dirty && sameVersion(info.Fingerprint, fs.Fingerprint(ctx, dst, c.opt.FastFingerprint)) {
+				return false, errors.New("the remote has another file under the old name")
+			}
+			return false, nil
+		} else if !errors.Is(err, fs.ErrorObjectNotFound) {
 			return false, nil
 		}
 		if _, err = operations.Move(ctx, c.fremote, nil, info.MoveTo, src); err == nil {
@@ -200,6 +266,10 @@ func (c *Cache) hasMoved(info Info) (bool, error) {
 		return false, err
 	}
 	if version := fs.Fingerprint(ctx, o, c.opt.FastFingerprint); !sameVersion(info.Fingerprint, version) {
+		var saved Info
+		if exists, _ := saved.read(c.toOSPathMeta(info.MoveTo)); exists && saved.Fingerprint != "" && sameVersion(saved.Fingerprint, version) {
+			return false, nil // it is still the file that was to be replaced
+		}
 		return false, fmt.Errorf("the remote has version %q of it and not %q", version, info.Fingerprint)
 	}
 	return true, nil

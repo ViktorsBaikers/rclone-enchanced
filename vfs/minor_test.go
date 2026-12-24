@@ -1,8 +1,10 @@
 package vfs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -51,7 +53,13 @@ func TestStartWithUnfinishableMove(t *testing.T) {
 			v = restartVFS(t, v) // has everything saved
 			body, err := os.ReadFile(filepath.Join(meta, "x"))
 			require.NoError(t, err)
-			body = []byte(strings.Replace(string(body), "{", `{"MoveFrom":"x","MoveTo":"d/y",`, 1))
+			fi, err := os.Stat(filepath.Join(data, "x"))
+			require.NoError(t, err)
+			id := reflect.Indirect(reflect.ValueOf(fi.Sys())).FieldByName("Ino")
+			if !id.IsValid() {
+				t.Skip("needs inode numbers")
+			}
+			body = []byte(strings.Replace(string(body), "{", fmt.Sprintf(`{"MoveFrom":"x","MoveTo":"d/y","MoveData":"%d",`, id.Uint()), 1))
 			root := config.GetCacheDir()
 			rel, err := filepath.Rel(filepath.Join(root, "vfsMeta"), meta)
 			require.NoError(t, err)

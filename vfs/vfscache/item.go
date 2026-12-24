@@ -121,6 +121,7 @@ type Info struct {
 	Dirty            bool            // set if the backing file has been modified
 	SourceEnd        *int64          `json:",omitempty"` // from here on a changed file has nothing of its remote version, nil if it was never cut
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
+	Run              string          `json:",omitempty"` // run of the cache which saved this, not set in an Item
 	Distrusted       ranges.Ranges   `json:",omitempty"` // which parts were present before _distrust
 	UploadGeneration string          `json:",omitempty"`
 	UploadAdmission  json.RawMessage `json:",omitempty"` // validate only through the optional store
@@ -131,6 +132,16 @@ type Info struct {
 	MoveTo           string          `json:",omitempty"`
 	MoveDir          bool            `json:",omitempty"` // the record is of a directory
 	MoveCheck        bool            `json:",omitempty"` // the record is from before the file moved on the remote
+	MoveData         string          `json:",omitempty"` // dataID of the file at MoveFrom
+	// what the metadata was when the record was written, by name
+	MoveSaved map[string]savedState `json:",omitempty"`
+}
+
+// savedState is what changes in the metadata with the contents of a file, or
+// when they are uploaded.
+type savedState struct {
+	ModTime time.Time
+	Dirty   bool
 }
 
 // Items are a slice of *Item ordered by ATime
@@ -316,7 +327,9 @@ func (item *Item) getDiskSize() int64 {
 func (item *Item) load() (exists bool, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	return item.info.read(item.c.toOSPathMeta(item.name)) // No locking in Cache
+	exists, err = item.info.read(item.c.toOSPathMeta(item.name)) // No locking in Cache
+	item.info.Run = ""
+	return exists, err
 }
 
 func (info *Info) read(osPathMeta string) (exists bool, err error) {
@@ -330,7 +343,7 @@ func (info *Info) read(osPathMeta string) (exists bool, err error) {
 	defer fs.CheckClose(in, &err)
 	decoder := json.NewDecoder(in)
 	err = decoder.Decode(info)
-	info.MoveFrom, info.MoveTo = "", ""
+	info.MoveFrom, info.MoveTo, info.MoveData, info.MoveSaved = "", "", "", nil
 	if err != nil {
 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
 	}
@@ -494,6 +507,7 @@ func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
 
 // call with the lock held
 func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
+	info.Run = item.c.run
 	if err = createDir(item.c.metaTmp); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
 	}
@@ -2667,7 +2681,9 @@ func (item *Item) _recordMove(name, newName string, sync bool, pause *Pause) (re
 		return "", err
 	}
 	info := item.info
-	info.MoveFrom, info.MoveTo = name, newName
+	if err = item.c.fillRecord(&info, name, newName); err != nil {
+		return "", err
+	}
 	if pause != nil {
 		record = pause.record // take its place
 	}
@@ -2785,8 +2801,15 @@ func (item *Item) _finishMove(name, record string, sync bool, saves int) {
 	}
 	var err error
 	if item.saves != saves { // a write that was running saved more ranges
+		info := item.info
+		if err = item.c.fillRecord(&info, name, item.name); err == nil {
+			info.MoveData, err = dataID(item.c.toOSPath(item.name)) // it has moved
+		}
 		var tmp string
-		if tmp, err = item._writeInfo(item.info, sync); err == nil {
+		if err == nil {
+			tmp, err = item._writeInfo(info, sync)
+		}
+		if err == nil {
 			err = os.Rename(tmp, record)
 		}
 	}

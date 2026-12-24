@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
 	fscache "github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
@@ -54,6 +55,7 @@ type Cache struct {
 	root       string                                // root of the cache directory
 	metaRoot   string                                // root of the cache metadata directory
 	metaTmp    string                                // fork-owned temporary directory for atomic metadata saves
+	run        string                                // identifies this Cache in the metadata it saves
 	dedicated  string                                // parent holding vfs/ and vfsMeta/ for this cache
 	hashType   hash.Type                             // hash to use locally and remotely
 	hashOption *fs.HashesOption                      // corresponding OpenOption
@@ -188,6 +190,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		metaRoot:   metaOSPath,
 		metaTmp:    metaTmpOSPath,
 		dedicated:  parentOSPath,
+		run:        uuid.NewString(),
 		item:       make(map[string]*Item),
 		moving:     make(map[string]bool),
 		errItems:   make(map[string]error),
@@ -369,37 +372,55 @@ func (c *Cache) finishMove(record string) error {
 		return err
 	}
 	var info Info
-	if err = json.Unmarshal(body, &info); err != nil || info.MoveTo == "" {
-		fs.Errorf(c.fremote, "vfs cache: ignoring a damaged record of a rename: %v", err)
+	if err = json.Unmarshal(body, &info); err != nil || info.MoveTo == "" || info.MoveData == "" {
+		fs.Errorf(c.fremote, "vfs cache: ignoring a damaged or old record of a rename: %v", err)
 		return os.Remove(record)
 	}
+	from, to := info.MoveFrom, info.MoveTo
 	if info.MoveDir {
 		return c.finishDirMove(record, info)
 	} else if info.MoveCheck {
 		goOn, err := c.checkRemoteMove(record, info)
 		if err != nil {
-			_, keepErr := c.keepData(info.MoveTo) // or it could be sent over the file that moved
+			_, keepErr := c.keepData(to) // or it could be sent over the file that moved
 			return errors.Join(err, keepErr, os.Remove(record))
 		} else if !goOn {
 			return nil
 		}
+		return c.finishMove(record)
+	}
+	fromID, fromErr := dataID(c.toOSPath(from))
+	toID, toErr := dataID(c.toOSPath(to))
+	if err = errors.Join(fromErr, toErr); err != nil {
+		return errors.Join(err, os.Remove(record))
+	}
+	switch same := c.sameFile(info, to); {
+	case same && fromID == info.MoveData && c.sameFile(info, from):
+		if _, err = c.createItemDir(to); err != nil {
+			return errors.Join(err, os.Remove(record))
+		}
+		if err = rename(c.toOSPath(from), c.toOSPath(to)); err != nil {
+			return errors.Join(err, os.Remove(record))
+		}
+		fromID = noData
+	case same && toID == info.MoveData: // the data has moved already
+		if _, err = c.createItemDir(to); err != nil {
+			return errors.Join(err, os.Remove(record))
+		}
+	default:
+		return c.ignoreRecord(record, info)
 	}
 	// Whatever fails, the record goes. A later start would move another file.
-	if _, err = c.createItemDir(info.MoveTo); err != nil {
-		return errors.Join(err, os.Remove(record))
+	if fromID == noData {
+		if err = os.Remove(c.toOSPathMeta(from)); err != nil && !os.IsNotExist(err) {
+			fs.Errorf(from, "vfs cache: failed to remove metadata of a renamed file: %v", err)
+		}
 	}
-	// This does nothing if the data has moved already.
-	if err = rename(c.toOSPath(info.MoveFrom), c.toOSPath(info.MoveTo)); err != nil {
-		return errors.Join(err, os.Remove(record))
+	if err = os.Rename(record, c.toOSPathMeta(to)); err != nil {
+		kept, keepErr := c.keepData(to)
+		return errors.Join(fmt.Errorf("failed to replace metadata, kept the data of %q as %q: %w", to, filepath.Base(kept), err), keepErr, os.Remove(record))
 	}
-	if err = os.Remove(c.toOSPathMeta(info.MoveFrom)); err != nil && !os.IsNotExist(err) {
-		fs.Errorf(info.MoveFrom, "vfs cache: failed to remove metadata of a renamed file: %v", err)
-	}
-	if err = os.Rename(record, c.toOSPathMeta(info.MoveTo)); err != nil {
-		kept, keepErr := c.keepData(info.MoveTo)
-		return errors.Join(fmt.Errorf("failed to replace metadata, kept the data of %q as %q: %w", info.MoveTo, filepath.Base(kept), err), keepErr, os.Remove(record))
-	}
-	fs.Infof(info.MoveTo, "vfs cache: finished an interrupted rename from %q", info.MoveFrom)
+	fs.Infof(to, "vfs cache: finished an interrupted rename from %q", from)
 	return nil
 }
 

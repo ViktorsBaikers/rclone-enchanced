@@ -161,6 +161,25 @@ func restartVFS(t *testing.T, v *VFS, change ...func(opt *vfscommon.Options)) *V
 	return again
 }
 
+// linkFiles makes dir what a kill leaves of the cache directory. A record of a
+// rename knows its file by more than the name, so a copy is not enough.
+func linkFiles(dir string) error {
+	from := config.GetCacheDir()
+	return filepath.WalkDir(from, func(osPath string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(from, osPath)
+		if err != nil || rel == "." {
+			return err
+		}
+		if d.IsDir() {
+			return os.Mkdir(filepath.Join(dir, rel), 0o700)
+		}
+		return os.Link(osPath, filepath.Join(dir, rel))
+	})
+}
+
 func mustWrite(t *testing.T, v *VFS, name string, flags int, contents string) {
 	t.Helper()
 	fh, err := v.OpenFile(name, flags, 0o666)
@@ -511,7 +530,7 @@ func TestUnknownEndOfRename(t *testing.T) {
 	killed := t.TempDir()
 	f.hook = func(ctx context.Context, op, remote string) error {
 		if op == "moved" {
-			return os.CopyFS(killed, os.DirFS(config.GetCacheDir()))
+			return linkFiles(killed)
 		}
 		return nil
 	}
@@ -566,7 +585,7 @@ func TestKillAfterDeletingTarget(t *testing.T) {
 			if op == "move" {
 				_, err := r.Fremote.NewObject(ctx, "doc")
 				require.ErrorIs(t, err, fs.ErrorObjectNotFound)
-				return errors.Join(errors.New("rclone ended"), os.CopyFS(killed, os.DirFS(config.GetCacheDir())))
+				return errors.Join(errors.New("rclone ended"), linkFiles(killed))
 			}
 			return nil
 		}
@@ -604,7 +623,7 @@ func TestKillBeforeMoveWhichFails(t *testing.T) {
 	killed := t.TempDir()
 	f.hook = func(ctx context.Context, op, remote string) error {
 		if op == "move" {
-			return errors.Join(errors.New("rclone ended"), os.CopyFS(killed, os.DirFS(config.GetCacheDir())))
+			return errors.Join(errors.New("rclone ended"), linkFiles(killed))
 		}
 		return nil
 	}
@@ -645,14 +664,14 @@ func TestKillDuringDirRename(t *testing.T) {
 				killed := t.TempDir()
 				f.hook = func(ctx context.Context, op, remote string) error {
 					if op == at || at == "half" && op == "dirmoved" {
-						return os.CopyFS(killed, os.DirFS(config.GetCacheDir()))
+						return linkFiles(killed)
 					}
 					return nil
 				}
 				if at == "dirmove" {
 					f.hook = func(ctx context.Context, op, remote string) error {
 						if op == at {
-							return errors.Join(errors.New("not moved"), os.CopyFS(killed, os.DirFS(config.GetCacheDir())))
+							return errors.Join(errors.New("not moved"), linkFiles(killed))
 						}
 						return nil
 					}
@@ -710,6 +729,50 @@ func TestKillDuringDirRename(t *testing.T) {
 			})
 		}
 	}
+}
+
+// After a kill in the rename of a directory something which does not know the
+// record writes files in it. They stay when the others follow the directory.
+func TestDirRecordOfOlderFiles(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "a/old", "old")
+	for _, name := range []string{"a/f", "a/g", "a/old"} {
+		mustWrite(t, v, name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, "changed "+name)
+	}
+	killed := t.TempDir()
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "dirmoved" {
+			return linkFiles(killed)
+		}
+		return nil
+	}
+	require.NoError(t, v.Rename("a", "b"))
+	f.hook = nil
+
+	previous := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(killed))
+	defer func() { require.NoError(t, config.SetCacheDir(previous)) }()
+	records, hidden := filepath.Join(killed, "vfsMeta", "#vfsMetaTmp"), filepath.Join(killed, "hidden")
+	require.NoError(t, os.Rename(records, hidden))
+	v = restartVFS(t, v)
+	mustWrite(t, v, "a/f", os.O_WRONLY|os.O_TRUNC, "later f")
+	mustWrite(t, v, "a/new", os.O_CREATE|os.O_WRONLY, "later new")
+	mustWrite(t, v, "b/old", os.O_WRONLY|os.O_TRUNC, "later old")
+	v.Shutdown()
+	require.NoError(t, r.Fremote.Rmdir(context.Background(), "a")) // some remotes have no empty directories
+	require.NoError(t, os.RemoveAll(records))
+	require.NoError(t, os.Rename(hidden, records))
+	v = restartVFS(t, v)
+	defer v.Shutdown()
+	uploadNow(t, v)
+	for name, contents := range map[string]string{
+		"a/f": "later f", "a/new": "later new", "b/old": "later old", "b/g": "changed a/g", "a/old": "changed a/old",
+	} {
+		assert.Equal(t, contents, getRemote(t, r, name), name)
+	}
+	found, err := filepath.Glob(filepath.Join(killed, "vfsMeta", "#vfsMetaTmp", "*", "*", "move*"))
+	require.NoError(t, err)
+	assert.Empty(t, found)
 }
 
 // If the remote does not answer at the start, a file whose missing parts have to

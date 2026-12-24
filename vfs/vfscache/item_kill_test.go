@@ -3,12 +3,14 @@ package vfscache
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,7 +28,35 @@ import (
 func killImage(t *testing.T) string {
 	image := t.TempDir()
 	copyDir(t, config.GetCacheDir(), image)
+	moveRecordsTo(t, image)
 	return image
+}
+
+// moveRecordsTo makes the records of moves in image, a copy of the cache
+// directory, ones of the files in it. A copy is another file than the original.
+func moveRecordsTo(t *testing.T, image string) {
+	records, err := globRecords(image)
+	require.NoError(t, err)
+	if len(records) == 0 {
+		return
+	}
+	dir := filepath.Join(config.GetCacheDir(), "vfs")
+	require.NoError(t, filepath.WalkDir(dir, func(osPath string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		id, err := dataID(osPath)
+		require.NoError(t, err)
+		copied, err := dataID(filepath.Join(image, "vfs", strings.TrimPrefix(osPath, dir)))
+		require.NoError(t, err)
+		for _, record := range records {
+			body, err := os.ReadFile(record)
+			require.NoError(t, err)
+			body = bytes.ReplaceAll(body, []byte(`"MoveData": "`+id+`"`), []byte(`"MoveData": "`+copied+`"`))
+			require.NoError(t, os.WriteFile(record, body, 0o600))
+		}
+		return nil
+	}))
 }
 
 // copyDir copies the files of a directory with their times.
@@ -362,6 +392,171 @@ func TestKillWhileMovingOver(t *testing.T) {
 			}
 		}
 	}
+}
+
+// After a kill in the middle of mv X doc something else uses the cache which does
+// not know the record of the move: an older rclone or a mount of a folder of the
+// remote. What it changed stays, whatever the record says.
+func TestRecordOfOlderFiles(t *testing.T) {
+	const x, doc, late = "changes of X..", "changes of doc", "written later."
+	names := []string{"d/X", "doc"}
+	for _, act := range []string{"write X", "write uncached X", "upload", "remove X", "rename X", "write doc", "nothing"} {
+		for _, older := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, older: %v", act, older), func(t *testing.T) {
+				ctx := context.Background()
+				r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+				change := func(c *Cache, name, contents string) {
+					o, err := c.fremote.NewObject(ctx, name)
+					if err != nil {
+						o = nil
+					}
+					item, _ := c.get(name)
+					require.NoError(t, item.Open(o))
+					require.NoError(t, item.Truncate(0))
+					_, err = item.WriteAt([]byte(contents), 0)
+					require.NoError(t, err)
+					require.NoError(t, item.Close(nil))
+				}
+				for i, name := range names {
+					r.WriteObject(ctx, name, "on the remote", time.Now().Add(-time.Hour))
+					if name != "d/X" || act != "write uncached X" {
+						change(c, name, []string{x, doc}[i])
+					}
+				}
+				type state struct{ cache, remote string }
+				var states []state
+				take := func() {
+					s := state{killImage(t), t.TempDir()}
+					copyDir(t, r.Fremote.Root(), s.remote)
+					states = append(states, s)
+				}
+				obj, err := c.fremote.NewObject(ctx, "d/X")
+				require.NoError(t, err)
+				pause := c.PauseUploads(names...)
+				require.NoError(t, pause.RecordMove("d/X", "doc", obj, true))
+				take()
+				newObj, err := c.fremote.Features().Move(ctx, obj, "doc")
+				require.NoError(t, err)
+				take()
+				require.NoError(t, c.RenameCaptured("d/X", "doc", newObj, nil, pause, func(swap func() error) error {
+					take()
+					defer take()
+					return swap()
+				}))
+				pause.Resume()
+
+				for i, s := range states {
+					withRemote(t, r.Fremote.Root(), s.remote, func() {
+						records, err := globRecords(s.cache)
+						require.NoError(t, err)
+						if act == "write uncached X" && i == len(states)-1 {
+							require.Empty(t, records)
+							return
+						}
+						require.Len(t, records, 1)
+						hidden := filepath.Join(s.cache, "hidden")
+						require.NoError(t, os.Rename(records[0], hidden))
+						uploaded := ""
+						withImage(t, c, s.cache, func(c *Cache) {
+							switch act {
+							case "write X", "write uncached X":
+								change(c, "d/X", late)
+							case "remove X", "rename X":
+								if o, err := c.fremote.NewObject(ctx, "d/X"); err == nil {
+									require.NoError(t, o.Remove(ctx))
+								}
+								if act == "remove X" {
+									c.Remove("d/X")
+								} else if c.has("d/X") {
+									require.NoError(t, c.Rename("d/X", "other", nil))
+								}
+							case "write doc":
+								change(c, "doc", late)
+							case "upload":
+								for name, item := range c.item {
+									if item.IsDirty() {
+										require.NoError(t, item.store(ctx, nil), name)
+									}
+								}
+								uploaded = readRemote(t, r, "d/X") + "," + readRemote(t, r, "doc")
+							}
+						})
+						if older && act != "nothing" {
+							dropNewFields(t, s.cache)
+						}
+						require.NoError(t, os.Rename(hidden, records[0]))
+						withImage(t, c, s.cache, func(c *Cache) {
+							for name, item := range c.item {
+								if item.IsDirty() {
+									require.NoError(t, item.store(ctx, nil), name)
+								}
+							}
+						})
+						gotX, gotDoc := readRemote(t, r, "d/X"), readRemote(t, r, "doc")
+						if act == "write uncached X" && gotDoc == "on the remote" { // what was in X
+							assert.Equal(t, []string{doc}, keptData(t, s.cache), "state %d", i)
+							gotDoc = doc
+						}
+						switch act {
+						case "write X", "write uncached X":
+							assert.Equal(t, late, gotX, "state %d", i)
+							assert.Contains(t, []string{x, doc}, gotDoc, "state %d", i)
+						case "upload":
+							assert.Equal(t, uploaded, gotX+","+gotDoc, "state %d", i)
+						case "write doc":
+							assert.Equal(t, late, gotDoc, "state %d", i)
+						case "nothing":
+							assert.Contains(t, []string{x + "," + doc, "," + x}, gotX+","+gotDoc, "state %d", i)
+						default:
+							assert.Empty(t, keptData(t, s.cache))
+							assert.Empty(t, gotX, "state %d", i)
+							assert.Contains(t, []string{x, doc}, gotDoc, "state %d", i)
+						}
+						records, err = globRecords(s.cache)
+						require.NoError(t, err)
+						assert.Empty(t, records)
+					})
+				}
+			})
+		}
+	}
+}
+
+// globRecords returns the records of moves below the cache directory dir.
+func globRecords(dir string) (records []string, err error) {
+	err = filepath.WalkDir(filepath.Join(dir, "vfsMeta", metaTmpDir), func(osPath string, d os.DirEntry, err error) error {
+		if os.IsNotExist(err) {
+			return nil
+		} else if err == nil && strings.HasPrefix(d.Name(), "move") {
+			records = append(records, osPath)
+		}
+		return err
+	})
+	return records, err
+}
+
+// dropNewFields makes the metadata below the cache directory dir what an older
+// rclone writes.
+func dropNewFields(t *testing.T, dir string) {
+	require.NoError(t, filepath.WalkDir(filepath.Join(dir, "vfsMeta"), func(osPath string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		var info map[string]any
+		body, err := os.ReadFile(osPath)
+		if err != nil || json.Unmarshal(body, &info) != nil {
+			return err
+		}
+		for key := range info {
+			if !slices.Contains([]string{"ModTime", "ATime", "Size", "Rs", "Fingerprint", "Dirty"}, key) {
+				delete(info, key)
+			}
+		}
+		if body, err = json.Marshal(info); err != nil {
+			return err
+		}
+		return os.WriteFile(osPath, body, 0o600)
+	}))
 }
 
 // withRemote runs use with the contents of dir in place of those of root.

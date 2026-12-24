@@ -115,6 +115,7 @@ func (p *powerCuts) image() {
 		return os.WriteFile(filepath.Join(image, rel), body, 0o600)
 	})
 	require.NoError(p.t, err)
+	moveRecordsTo(p.t, image)
 	p.images = append(p.images, image)
 }
 
