@@ -206,7 +206,8 @@ A downloader which is not read from for `--vfs-cache-downloader-idle-time`
 (default 5s) stops, and starts again on the next read. Increase this
 if an application reads slowly, for example when streaming audio. A
 downloader gives up after `--vfs-cache-downloader-max-errors` (default 10)
-errors.
+errors. A read ends with an error if no byte arrives for a minute. There is no
+minimum speed, so a source which sends a byte now and then can hold it for long.
 
 **IMPORTANT** not all file systems support sparse files. In particular
 FAT/exFAT do not. Rclone will perform very badly if the cache

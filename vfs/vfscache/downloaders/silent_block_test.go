@@ -74,13 +74,28 @@ func TestSlowWriteOfTheLastBlockIsNoStall(t *testing.T) {
 func TestFailedReadIsNoWaitForTheDisk(t *testing.T) {
 	fds := &feeds{bad: true}
 	assert.Zero(t, fds.arrived(0, true), "before the first read")
-	var err error
-	w := watched{ReadCloser: io.NopCloser(readerFunc(func([]byte) (int, error) { return 0, err })), fds: fds}
-	_, _ = w.Read(nil)
-	assert.NotZero(t, fds.arrived(0, true), "bytes to write")
-	err = errors.New("boom")
-	_, _ = w.Read(nil)
-	assert.Zero(t, fds.arrived(0, true), "after a failed read")
+	boom := errors.New("boom")
+	for _, read := range []struct {
+		n   int
+		err error
+	}{{1, nil}, {0, boom}, {1, boom}, {0, io.EOF}, {1, io.EOF}} {
+		w := watched{ReadCloser: io.NopCloser(readerFunc(func([]byte) (int, error) { return read.n, read.err })), fds: fds}
+		_, _ = w.Read(make([]byte, 1))
+		assert.Equal(t, read.n == 0, fds.arrived(0, true).IsZero(), "after %d bytes and %v", read.n, read.err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		_, dls := newScripted(t, 8*mib, 4, func(ctx context.Context, _ int64, _ io.Reader) (io.ReadCloser, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		dls.mu.Lock()
+		dl, err := dls._newDownloader(ranges.Range{Pos: 0, Size: 1})
+		require.NoError(t, err)
+		assert.Zero(t, dl.feeds.arrived(0, true), "a new downloader")
+		dls.mu.Unlock()
+		require.NoError(t, dls.Close(nil))
+	})
 }
 
 // Wherever connections die, each read ends.

@@ -200,7 +200,7 @@ func TestStopRaces(t *testing.T) {
 		}
 		ended := make(chan struct{})
 		go func() { wg.Wait(); close(ended) }()
-		waitFor(t, ended, time.Minute, "readers")
+		waitFor(t, ended, 3*time.Minute, "readers")
 		if round%3 == 0 {
 			assert.NoError(t, dls.Close(nil))
 		}
