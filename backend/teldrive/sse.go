@@ -99,6 +99,7 @@ const (
 	sseHeaderDeadline = 10 * time.Second
 	sseReadyDeadline  = 60 * time.Second
 	sseRetryCap       = 30 * time.Second
+	sseReplayAttempts = 5 // of one replay, before a fresh start
 )
 
 type sseTimer interface {
@@ -171,6 +172,7 @@ type sseAttemptResult struct {
 	outcome    sseOutcome
 	status     int
 	retryAfter time.Duration
+	timedOut   bool
 }
 
 func sseRetryDelay(failures int, attempt sseAttemptResult) time.Duration {
@@ -187,10 +189,11 @@ func sseRetryDelay(failures int, attempt sseAttemptResult) time.Duration {
 func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error) {
 	var cursor sseCursor
 	var outage sseOutage
-	failures := 0
+	failures, replays := 0, 0
+	proven := false
 	proof := func() {
 		outage.end(ctx, true)
-		failures = 0
+		failures, proven = 0, true
 	}
 	defer outage.end(ctx, false)
 	wait := waitSSE
@@ -199,10 +202,27 @@ func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error
 	}
 	for ctx.Err() == nil {
 		outage.begin(ctx, f)
-		hadCursor := cursor.token != ""
-		attempt := f.readOrderedSSE(ctx, notify, &cursor, proof)
+		// The server may never finish the replay from this cursor, but it is
+		// good until a fresh start has worked.
+		start := cursor
+		if replays == sseReplayAttempts {
+			fs.LogPrintfCtx(ctx, fs.LogLevelDebug, nil, "TelDrive SSE replay failed %d times: fresh start", replays)
+			start = sseCursor{}
+		}
+		next := start
+		proven = false
+		attempt := f.readOrderedSSE(ctx, notify, &next, proof)
 		if ctx.Err() != nil {
 			return
+		}
+		if next.token != "" {
+			cursor = next
+		}
+		hadCursor := start.token != ""
+		if hadCursor && !proven && next == start && (attempt.status >= 500 || attempt.timedOut) {
+			replays++
+		} else {
+			replays = 0
 		}
 		switch attempt.outcome {
 		case sseAuth:
@@ -267,7 +287,7 @@ func (c sseCursor) accepts(next sseCursor, equal bool) bool {
 		(next.position > c.position || equal && next.position == c.position)
 }
 
-func (f *Fs) readOrderedSSE(ctx context.Context, notify func(orderedChange) error, cursor *sseCursor, proof func()) sseAttemptResult {
+func (f *Fs) readOrderedSSE(ctx context.Context, notify func(orderedChange) error, cursor *sseCursor, proof func()) (result sseAttemptResult) {
 	ctx, cancel := context.WithCancel(ctx)
 	headerTimer := f.afterSSE(sseHeaderDeadline, cancel)
 	resp, err := f.sseSrv.Call(ctx, &rest.Opts{
@@ -279,12 +299,13 @@ func (f *Fs) readOrderedSSE(ctx context.Context, notify func(orderedChange) erro
 		NoRedirect:   true,
 	})
 	defer func() {
+		result.timedOut = ctx.Err() != nil
 		cancel()
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 	}()
-	result := sseAttemptResult{outcome: sseTransport}
+	result.outcome = sseTransport
 	if !headerTimer.Stop() || ctx.Err() != nil || err != nil || resp == nil || resp.Body == nil {
 		return result
 	}
