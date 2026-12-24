@@ -434,13 +434,17 @@ func TestPauseEndsTheReadAhead(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d streams", name, streams), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					var end atomic.Int64 // of what was asked for or, with one stream, arrived
-					_, dls := newScripted(t, 128*mib, streams, func(_ context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+					_, dls := newScripted(t, 128*mib, streams, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
 						for old := end.Load(); streams > 1 && old < start+4*mib && !end.CompareAndSwap(old, start+4*mib); {
 							old = end.Load()
 						}
 						return io.NopCloser(readerFunc(func(p []byte) (int, error) { // 1 MiB/s
+							select {
+							case <-time.After(time.Second / 16):
+							case <-ctx.Done(): // the close waits for us with a lock, which stops the time here
+								return 0, ctx.Err()
+							}
 							n, err := in.Read(p[:min(len(p), 64*1024)])
-							time.Sleep(time.Second / 16)
 							if streams <= 1 {
 								end.Add(int64(n))
 							}
