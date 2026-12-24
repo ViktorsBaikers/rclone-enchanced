@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -53,6 +54,29 @@ func TestRedirectKeepsKeyAtHome(t *testing.T) {
 	assert.Contains(t, foreign, "/api/v1/uploads/upload/parts/1")
 	assert.NotContains(t, foreign, "/api/v1/events")
 	assert.Empty(t, keys, "requests with the key at the other host")
+}
+
+// A host that wants the key after a redirect refuses it: the error says which
+// address to use.
+func TestRedirectRefusedNamesHost(t *testing.T) {
+	refuse := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		apiErrorReply(w, http.StatusUnauthorized, "unauthorized")
+	})
+	other := httptest.NewServer(refuse)
+	defer other.Close()
+	home := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer home.Close()
+	ctx := wrapContext(t)
+	for host, redirected := range map[string]bool{home.URL: true, other.URL: false} {
+		_, err := NewFs(ctx, "redirect", "", configmap.Simple{"api_key": "fixture-key", "api_host": host})
+		var status *apiError
+		require.ErrorAs(t, err, &status)
+		assert.Equal(t, http.StatusUnauthorized, status.StatusCode)
+		assert.Equal(t, redirected, strings.HasPrefix(err.Error(),
+			"api_host redirects to "+other.URL+", which does not get the API key; use that address as api_host: "), err)
+	}
 }
 
 // An answer from https can not move a request to http, not even on one host.

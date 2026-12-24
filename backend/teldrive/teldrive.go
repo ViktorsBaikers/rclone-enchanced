@@ -648,6 +648,10 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	})
 
 	if err != nil {
+		if home, parseErr := url.Parse(opt.ApiHost); parseErr == nil && sessionResp != nil && sessionResp.Request != nil && !rest.SameHost(home, sessionResp.Request.URL) {
+			to := sessionResp.Request.URL
+			return nil, fmt.Errorf("api_host redirects to %s://%s, which does not get the API key; use that address as api_host: %w", to.Scheme, to.Host, err)
+		}
 		return nil, err
 	}
 	if session.UserId == 0 {
