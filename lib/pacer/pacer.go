@@ -104,6 +104,21 @@ func New(options ...Option) *Pacer {
 	return p
 }
 
+// Split returns a Pacer which starts with a pacing state of its own, so its
+// retries do not slow down other calls, but shares the connections of p.
+func (p *Pacer) Split() *Pacer {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := &Pacer{
+		pacerOptions: p.pacerOptions,
+		pacer:        make(chan struct{}, 1),
+		connTokens:   p.connTokens,
+	}
+	q.state.SleepTime = q.calculator.Calculate(q.state)
+	q.pacer <- struct{}{}
+	return q
+}
+
 // SetMaxConnections sets the maximum number of concurrent connections.
 // Setting the value to 0 will allow unlimited number of connections.
 // Should not be changed once you have started calling the pacer.
@@ -156,6 +171,27 @@ func (p *Pacer) ModifyCalculator(f func(Calculator)) {
 //
 // This waits for the pacer token
 func (p *Pacer) beginCall(limitConnections bool) {
+	_ = p.beginCallContext(context.Background(), limitConnections)
+}
+
+// take waits for a token, or returns the error of ctx if that ends first.
+func take(ctx context.Context, tokens <-chan struct{}) error {
+	select {
+	case <-tokens:
+		return nil
+	default:
+	}
+	select {
+	case <-tokens:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// beginCallContext is beginCall which ends with ctx. If it returns an error
+// it must not be paired with endCall.
+func (p *Pacer) beginCallContext(ctx context.Context, limitConnections bool) error {
 	// pacer starts with a token in and whenever we take one out
 	// XXX ms later we put another in.  We could do this with a
 	// Ticker more accurately, but then we'd have to work out how
@@ -166,7 +202,9 @@ func (p *Pacer) beginCall(limitConnections bool) {
 	p.mu.Unlock()
 
 	if sleepTime > 0 {
-		<-p.pacer
+		if err := take(ctx, p.pacer); err != nil {
+			return err
+		}
 
 		// Re-read the sleep time as it may be stale
 		// after waiting for the pacer token
@@ -182,8 +220,9 @@ func (p *Pacer) beginCall(limitConnections bool) {
 	}
 
 	if limitConnections {
-		<-p.connTokens
+		return take(ctx, p.connTokens)
 	}
+	return nil
 }
 
 // endCall implements the pacing algorithm
@@ -209,7 +248,7 @@ func (p *Pacer) endCall(retry bool, err error, limitConnections bool) {
 //
 // This detects the pacer being called reentrantly.
 //
-// This looks for Pacer.call in the call stack and returns true if it
+// This looks for Pacer.callContext in the call stack and returns true if it
 // is found.
 //
 // Ideally we would do this by passing a context about but there are
@@ -221,15 +260,24 @@ func (p *Pacer) endCall(retry bool, err error, limitConnections bool) {
 //
 // If wait is set it is called before a retry with the delay of a
 // RetryAfterError, holding neither the pacer nor a connection token, and
-// the calculator doesn't see that error. An error from wait ends the call.
-func (p *Pacer) call(fn Paced, retries int, wait func(time.Duration) error) (err error) {
+// the calculator doesn't see that error. An error from wait ends the call, and
+// so does the end of ctx while the call waits for its turn.
+func (p *Pacer) callContext(ctx context.Context, fn Paced, retries int, wait func(time.Duration) error) (err error) {
 	var retry bool
 	limitConnections := false
-	if p.maxConnections > 0 && !caller.Present("(*Pacer).call") {
+	if p.maxConnections > 0 && !caller.Present("(*Pacer).callContext") {
 		limitConnections = true
 	}
+	ended := func(ctxErr error) error {
+		if err == nil {
+			return ctxErr
+		}
+		return fmt.Errorf("%w, last error: %w", ctxErr, err)
+	}
 	for i := 1; i <= retries; i++ {
-		p.beginCall(limitConnections)
+		if ctxErr := p.beginCallContext(ctx, limitConnections); ctxErr != nil {
+			return ended(ctxErr)
+		}
 		retry, err = p.invoker(i, retries, fn)
 		paceErr := err
 		retryAfter, isRetryAfter := time.Duration(0), false
@@ -244,11 +292,15 @@ func (p *Pacer) call(fn Paced, retries int, wait func(time.Duration) error) (err
 		}
 		if isRetryAfter && i < retries {
 			if waitErr := wait(retryAfter); waitErr != nil {
-				return waitErr
+				return ended(waitErr)
 			}
 		}
 	}
 	return err
+}
+
+func (p *Pacer) call(fn Paced, retries int, wait func(time.Duration) error) (err error) {
+	return p.callContext(context.Background(), fn, retries, wait)
 }
 
 // Call paces the remote operations to not exceed the limits and retry
@@ -268,12 +320,13 @@ func (p *Pacer) Call(fn Paced) (err error) {
 // each retry starts no earlier than that delay after the response. Only the
 // throttled call waits; for other calls the pacer backs off as it does after
 // any other retried error. There is no wait after the last try. If ctx is done
-// during the wait its error is returned.
+// during a wait, also for its turn or a connection, its error is returned
+// together with the last error of fn.
 func (p *Pacer) CallRetryAfter(ctx context.Context, fn Paced) error {
 	p.mu.Lock()
 	retries := p.retries
 	p.mu.Unlock()
-	return p.call(fn, retries, func(delay time.Duration) error {
+	return p.callContext(ctx, fn, retries, func(delay time.Duration) error {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {

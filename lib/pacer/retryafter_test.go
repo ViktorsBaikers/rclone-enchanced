@@ -72,3 +72,77 @@ func TestCallRetryAfterCancelledWait(t *testing.T) {
 		assert.NoError(t, p.CallRetryAfter(context.Background(), func() (bool, error) { return false, nil }))
 	})
 }
+
+// A call which waits for its turn, or for a connection, ends with its context.
+func TestCallRetryAfterCancelledInQueue(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		options []Option
+	}{
+		{"turn", []Option{CalculatorOption(NewDefault(MinSleep(time.Minute)))}},
+		{"connection", []Option{MaxConnectionsOption(1)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				defer time.Sleep(10 * time.Minute)
+				p := New(test.options...)
+				release := make(chan struct{})
+				defer close(release)
+				go func() {
+					_ = p.CallRetryAfter(context.Background(), func() (bool, error) { <-release; return false, nil })
+				}()
+				synctest.Wait()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				start := time.Now()
+				err := p.CallRetryAfter(ctx, func() (bool, error) { t.Error("called"); return false, nil })
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, time.Second, time.Since(start))
+			})
+		})
+	}
+}
+
+// The error of a cancelled call names the reason for which it was waiting.
+func TestCallRetryAfterCancelledKeepsReason(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Minute)
+		busy := errors.New("busy")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		err := New().CallRetryAfter(ctx, func() (bool, error) { return true, RetryAfterError(busy, 30*time.Second) })
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.ErrorIs(t, err, busy)
+	})
+}
+
+// Split pacers back off on their own and share the connections.
+func TestSplit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(10 * time.Minute)
+		p := New(MaxConnectionsOption(1), RetriesOption(5))
+		tries := 0
+		go func() {
+			_ = p.Split().CallRetryAfter(context.Background(), func() (bool, error) { tries++; return true, errors.New("bad") })
+		}()
+		time.Sleep(100 * time.Millisecond) // the bad call waits 80 ms, then 160 ms
+		start := time.Now()
+		release := make(chan struct{})
+		go func() {
+			_ = p.Split().CallRetryAfter(context.Background(), func() (bool, error) { <-release; return false, nil })
+		}()
+		synctest.Wait()
+		assert.Zero(t, time.Since(start))
+		calls := 0
+		go func() {
+			_ = p.Split().CallRetryAfter(context.Background(), func() (bool, error) { calls++; return false, nil })
+		}()
+		synctest.Wait()
+		assert.Zero(t, calls, "more calls than connections")
+		close(release)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, 5, tries)
+	})
+}
