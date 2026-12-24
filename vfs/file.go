@@ -410,23 +410,31 @@ func (f *File) replacedObject(ctx context.Context, cachePath string) (fs.Object,
 // directory entry has no object. Without one the cache would take it for a file
 // that was deleted on the remote.
 func (f *File) findObject() error {
-	f.mu.RLock()
-	o, gone, cache, name := f.o, f.gone, f.d.vfs.cache, f._cachePath()
-	f.mu.RUnlock()
-	if o != nil || gone {
+	for {
+		// With the lock held the path does not change, so no other file has the item
+		f.mu.RLock()
+		cache, name := f.d.vfs.cache, f._cachePath()
+		find := false
+		if f.o == nil && !f.gone {
+			item := cache.Item(name)
+			find = item.WrittenBack() && !item.IsDirty() && item.Exists()
+		}
+		f.mu.RUnlock()
+		if !find {
+			return nil
+		}
+		o, err := f.d.vfs.f.NewObject(f.ctx, name)
+		if f.CachePath() != name || f.getObject() != nil {
+			continue // it was renamed or uploaded meanwhile
+		}
+		if errors.Is(err, fs.ErrorObjectNotFound) {
+			return ENOENT
+		} else if err != nil {
+			return fmt.Errorf("failed to look up the uploaded file: %w", err)
+		}
+		f.setObject(o)
 		return nil
 	}
-	if item := cache.Item(name); !item.WrittenBack() || item.IsDirty() || !item.Exists() {
-		return nil
-	}
-	o, err := f.d.vfs.f.NewObject(f.ctx, name)
-	if errors.Is(err, fs.ErrorObjectNotFound) {
-		return ENOENT
-	} else if err != nil {
-		return fmt.Errorf("failed to look up the uploaded file: %w", err)
-	}
-	f.setObject(o)
-	return nil
 }
 
 // commitRename runs swap, which renames f in the cache, with mu held and makes f
