@@ -420,6 +420,17 @@ func TestPauseEndsTheReadAhead(t *testing.T) {
 				time.Sleep(time.Minute)
 				assert.GreaterOrEqual(t, ahead(), int64(window))
 			},
+			"opened for each piece": func(t *testing.T, dls *Downloaders, ahead func() int64) {
+				const pieces = 10 * mib
+				for pos := int64(read); pos < read+pieces; pos += mib {
+					dls.Pause(time.Now())
+					time.Sleep(time.Millisecond)
+					require.NoError(t, dls.Download(ranges.Range{Pos: pos, Size: mib}))
+				}
+				dls.Pause(time.Now())
+				time.Sleep(2 * time.Minute)
+				assert.GreaterOrEqual(t, ahead(), int64(read+pieces+window))
+			},
 			"a reader still waits": func(t *testing.T, dls *Downloaders, _ func() int64) {
 				waits := download(dls, ranges.Range{Pos: read, Size: 40 * mib})
 				time.Sleep(time.Second)

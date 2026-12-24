@@ -141,6 +141,8 @@ type downloader struct {
 	maxOffset int64     // maximum offset we are reading to
 	wanted    time.Time // when somebody last read here
 	read      int64     // end of that read
+	paused    bool      // by the last close of the file
+	again     bool      // read from after that: somebody opens the file for each piece
 	tr        *accounting.Transfer
 	in        *accounting.Account // input we are reading from
 	ahead     aheadLimiter        // source if it reads ahead with several streams
@@ -952,6 +954,7 @@ func (dl *downloader) setRange(r ranges.Range, read int64) {
 	// defer log.Trace(dl.dls.src, "r=%v", r)("")
 	dl.mu.Lock()
 	dl.wanted, dl.read = time.Now(), read
+	dl.again, dl.paused = dl.again || dl.paused, false
 	maxOffset := r.End()
 	if maxOffset > dl.maxOffset {
 		dl.maxOffset = maxOffset
@@ -981,7 +984,9 @@ func (dl *downloader) makeRoom() {
 	}
 }
 
-// Pause ends the read ahead, as nobody has had the file open since closed.
+// Pause ends the read ahead, as nobody has had the file open since closed. A place
+// that was read from again after a pause keeps it: the NFS server, for one, opens
+// the file for each read.
 //
 // Call it without the lock of the item, which a running write needs.
 func (dls *Downloaders) Pause(closed time.Time) {
@@ -989,7 +994,8 @@ func (dls *Downloaders) Pause(closed time.Time) {
 	defer dls.mu.Unlock()
 	for _, dl := range dls.dls {
 		dl.mu.Lock()
-		if !dl.wanted.After(closed) { // else a reader is back already
+		if !dl.wanted.After(closed) && !dl.again { // else a reader is back already
+			dl.paused = true
 			dl._endReadAhead()
 		}
 		dl.mu.Unlock()
