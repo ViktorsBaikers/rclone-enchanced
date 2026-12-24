@@ -624,6 +624,9 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 		if change.kind == fs.EntryDirectory {
 			scope.Subtrees = change.paths
 		}
+		if eventName == "file.trashed" && !scope.All && len(scope.Parents) == 1 && len(change.paths) == 1 {
+			scope.RemovedID, scope.RemovedPath = resource, change.paths[0]
+		}
 		if !global {
 			view.BumpDir(dirs...)
 		} else {

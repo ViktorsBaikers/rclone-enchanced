@@ -560,12 +560,14 @@ func (d *Dir) delObject(leaf string) {
 }
 
 // delNode is delObject for node, unless leaf is another node by now.
-func (d *Dir) delNode(leaf string, node Node) {
+func (d *Dir) delNode(leaf string, node Node) (gone bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if got, ok := d.items[leaf]; !ok || got == node {
-		d._delObject(leaf)
+	if got, ok := d.items[leaf]; ok && got != node {
+		return false
 	}
+	d._delObject(leaf)
+	return true
 }
 
 // dropNode removes f, which was removed or replaced, if it is still there.
@@ -979,8 +981,8 @@ func jsonErrorf(format string, a ...any) []byte {
 //
 // Returns true if it is a metadata name
 func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
-	// Find original file - note that this is recursing into stat()
-	node, err := d.stat(baseLeaf)
+	// Find original file - note that this is recursing into statOnce()
+	node, err := d.statOnce(baseLeaf)
 	if err != nil {
 		return node, err
 	}
@@ -1017,7 +1019,19 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 // returns ENOENT if not found.
 // returns a custom error if directory on a case-insensitive file system
 // contains files with names that differ only by case.
-func (d *Dir) stat(leaf string) (Node, error) {
+//
+// A read of the directory crossed by a namespace event is repeated.
+func (d *Dir) stat(leaf string) (node Node, err error) {
+	for attempt := 1; ; attempt++ {
+		node, err = d.statOnce(leaf)
+		if !d.vfs.retryDirRead(attempt, err) {
+			return node, err
+		}
+	}
+}
+
+// statOnce is stat without the repetition
+func (d *Dir) statOnce(leaf string) (Node, error) {
 	d.mu.Lock()
 	err := d._readDir()
 	if err != nil {
@@ -1078,7 +1092,7 @@ func (d *Dir) stat(leaf string) (Node, error) {
 func (d *Dir) isEmpty() (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	err := d._readDir()
+	err := d._readDirRetry()
 	if err != nil {
 		return false, err
 	}
@@ -1155,12 +1169,7 @@ func (d *Dir) cachedNode(relativePath string) Node {
 // Stat need not to handle the names "." and "..".
 func (d *Dir) Stat(name string) (node Node, err error) {
 	// fs.Debugf(path, "Dir.Stat")
-	for attempt := 1; ; attempt++ {
-		node, err = d.stat(name)
-		if !d.vfs.retryDirRead(attempt, err) {
-			break
-		}
-	}
+	node, err = d.stat(name)
 	if err != nil {
 		if err != ENOENT {
 			fs.Errorf(d, "Dir.Stat error: %v", err)
@@ -1316,9 +1325,14 @@ func (d *Dir) Remove() error {
 		return ENOTEMPTY
 	}
 	// remove directory
+	removed := d.vfs.namespace.removes(d.parent, d.path, d.entry)
 	err = d.f.Rmdir(d.vfs.ctx, d.path)
 	if err != nil {
+		removed(false)
 		fs.Errorf(d, "Dir.Remove failed to remove directory: %v", err)
+		if errors.Is(err, fs.ErrorDirectoryNotEmpty) {
+			return ENOTEMPTY
+		}
 		return err
 	}
 	// The directory is gone, so no listing will resolve its virtual
@@ -1335,6 +1349,7 @@ func (d *Dir) Remove() error {
 	if d.parent != nil {
 		d.parent.delObject(d.Name())
 	}
+	removed(true)
 	return nil
 }
 

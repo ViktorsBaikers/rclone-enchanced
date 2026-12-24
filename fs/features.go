@@ -602,6 +602,9 @@ type ChangeScope struct {
 	All      bool
 	Parents  []string
 	Subtrees []string
+	// RemovedID and RemovedPath are set if the removal of this one entry is
+	// the whole change.
+	RemovedID, RemovedPath string
 }
 
 // ScopedChangeNotifier is an optional Fs interface for acknowledged changes.

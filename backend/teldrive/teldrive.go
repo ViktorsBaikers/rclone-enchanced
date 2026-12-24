@@ -1684,8 +1684,10 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 	// up from the account root.
 	startID, p := rootID, root
 	if dir != "" {
-		var err error
-		if startID, err = f.dirCache.RootID(ctx, false); err != nil {
+		if err := f.retryNamespace(ctx, func() (err error) {
+			startID, err = f.dirCache.RootID(ctx, false)
+			return err
+		}); err != nil {
 			return err
 		}
 		p = dir
