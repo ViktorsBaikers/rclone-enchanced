@@ -23,6 +23,8 @@ type dirNamespace struct {
 	changed map[string]dirChange // path -> last changes, bounded
 
 	removing map[string]ownRemoval // ID -> entries this VFS removes, until their event
+
+	connected chan struct{} // closed by the first change that covers every directory, if somebody waits
 }
 
 // ownRemoval is the entry at path which the VFS removes from the directory
@@ -87,6 +89,10 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 		n.all = n.epoch
 		clear(n.listed)
 		clear(n.removing) // their events may be lost
+		if n.connected != nil {
+			close(n.connected)
+			n.connected = nil
+		}
 		return nil
 	}
 	own := n.removing[scope.RemovedID]
@@ -190,6 +196,56 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 		}
 	}
 	return true
+}
+
+// refreshStartLimit is how long a refresh at the start waits for the first
+// connection of the change events.
+const refreshStartLimit = 5 * time.Second
+
+// waitForChanges waits until the change events are connected. That makes every
+// earlier listing stale, as a change between the two would be lost, while a
+// listing that begins afterwards is good.
+func (vfs *VFS) waitForChanges() {
+	n := vfs.namespace
+	if n == nil || vfs.Opt.PollInterval <= 0 {
+		return
+	}
+	n.mu.Lock()
+	if n.all != 0 {
+		n.mu.Unlock()
+		return
+	}
+	if n.connected == nil {
+		n.connected = make(chan struct{})
+	}
+	connected := n.connected
+	n.mu.Unlock()
+	select {
+	case <-connected:
+	case <-time.After(refreshStartLimit):
+		fs.Debugf(vfs.f, "Refreshing the directory cache without change events")
+	case <-vfs.ctx.Done():
+	}
+}
+
+// refreshTree is refresh for the directory with everything below it.
+func (d *Dir) refreshTree() error {
+	return d.refresh(d.readDirTree)
+}
+
+// refreshTries is how often a refresh is made. One more costs some pages, and
+// without it a walk asks for each folder.
+const refreshTries = 6
+
+// refresh runs read, which is readDir or readDirTree of d, again if a change
+// crossed it. Nobody holds a lock meanwhile, so it may take its time.
+func (d *Dir) refresh(read func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := read()
+		if attempt == refreshTries || !d.vfs.retryDirRead(min(attempt, maxDirReadRetries-1), time.Now(), err) {
+			return err
+		}
+	}
 }
 
 // _readDirRetry reads the directory, repeating a read crossed by a namespace

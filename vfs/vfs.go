@@ -301,7 +301,8 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 func (vfs *VFS) refresh() {
 	defer vfscommon.RecoverPanic(vfs.f, nil)
 	fs.Debugf(vfs.f, "Refreshing VFS directory cache")
-	err := vfs.root.readDirTree()
+	vfs.waitForChanges()
+	err := vfs.root.refreshTree()
 	if err != nil {
 		fs.Errorf(vfs.f, "Error refreshing VFS directory cache: %v", err)
 	}

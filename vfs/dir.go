@@ -957,7 +957,7 @@ func (d *Dir) readDirTree() error {
 	if err != nil {
 		return err
 	}
-	fs.Debugf(d.path, "Reading directory tree done in %s", time.Since(when))
+	fs.Infof(d.vfs.f, "Refreshed the directory cache below %q: %d folders in %v", d.path, len(dt), time.Since(when).Round(time.Millisecond))
 	return nil
 }
 
