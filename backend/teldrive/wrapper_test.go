@@ -56,9 +56,10 @@ type wrapServer struct {
 	copies       map[string]string            // result of each copy by Idempotency-Key, "" for a refusal
 	copyPost     func(post int) int           // status sent instead of the answer to this copy request, 0 for none; 4xx: not applied
 	posts        int                          // copy requests
-	failCopy     func(n int) string           // fails the n-th copy that runs: "failed", "running", or "" for none
+	failCopy     func(n int) string           // fails the n-th copy that runs: "failed", "running", "running, first answer lost", or "" for none
 	copyRuns     int                          // copies that ran
 	conflictCode string                       // of a refused copy, "conflict" if empty
+	refuseLookup func() bool                  // lookups of one name get 403
 	server       copyServer                   // how it repeats a stored failure
 	refuse       func(name string) int        // status that refuses a new upload, 0 for none
 	loseNew      func(name string) bool       // session created, but the client gets only 503
@@ -96,7 +97,9 @@ func (s *wrapServer) failedCopy(key string) (status int, code string) {
 		s.copies[key] = result
 	}
 	switch {
-	case result == "running":
+	case result == "running, first answer lost" && !replay:
+		return http.StatusServiceUnavailable, "unavailable"
+	case strings.HasPrefix(result, "running"):
 		return http.StatusConflict, "conflict"
 	case result == "failed" && replay && s.server == copyFailedServer:
 		return http.StatusServiceUnavailable, "copy_failed"
@@ -160,6 +163,9 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(page)
+	case p == "/api/v1/files" && r.URL.Query().Has("name") && s.refuseLookup != nil && s.refuseLookup():
+		defer s.mu.Unlock()
+		apiErrorReply(w, http.StatusForbidden, "forbidden")
 	case isContent:
 		file, data := s.files[id], s.content[id]
 		s.mu.Unlock()

@@ -56,6 +56,9 @@ old destination. Other conflict codes retain their existing error policy.
 Interrupted error responses retain their transport cause for normal retry
 handling; undecodable responses are not treated as decoded parent failures.
 
+If the server is interrupted during a server-side copy, it can take up to 90
+seconds until it accepts that copy again. Run the command again after that.
+
 This decoded-error protection alone does not establish command-wide retry
 identity or guard discovery paths that can skip uploading an unchanged file.
 Those lifecycle boundaries require separate command-selection, discovery, and

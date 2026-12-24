@@ -2217,20 +2217,35 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	lookup := func() {
 		found, lookupErr = f.findObject(ctx, parentIDOrRoot(selected.copyRequest.ParentId), f.opt.Enc.ToStandardName(selected.copyRequest.Name))
 	}
-	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-		attempts++
-		resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
-		switch code := apiErrorCode(err); {
-		case code == "copy_failed":
-			return false, err // the server repeats this answer for the key
-		case code == "conflict" && mayRun() && !admission.wrapped:
-			if lookup(); lookupErr != nil || len(found) != 0 {
+	limit := fs.GetConfig(ctx).LowLevelRetries
+	for wait := true; wait; {
+		wait = false
+		err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+			attempts++
+			resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
+			switch code := apiErrorCode(err); {
+			case code == "copy_failed":
+				return false, err // the server repeats this answer for the key
+			case code == "conflict" && mayRun() && !admission.wrapped:
+				lookup()
+				wait = lookupErr == nil && len(found) == 0 && attempts < limit
 				return false, err
 			}
-			return true, pacer.RetryAfterError(err, copyRetryDelay)
+			retry, err := shouldRetry(ctx, resp, err)
+			if retry && attempts >= limit { // the pacer starts to count again after a wait
+				return false, fserrors.RetryError(err)
+			}
+			return retry, err
+		})
+		if wait {
+			// Not in the pacer, which would slow down all other calls.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(copyRetryDelay):
+			}
 		}
-		return shouldRetry(ctx, resp, err)
-	})
+	}
 	var status *apiError
 	if admission.wrapped && errors.As(err, &status) && status.StatusCode == http.StatusConflict {
 		// The copy never replaces a file, so send the contents instead.
@@ -2250,14 +2265,16 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			return nil, pacer.RetryAfterError(err, copyRetryDelay)
 		case len(found) == 0:
 			return nil, err
-		case f.isCopyOf(ctx, srcObj, &found[0]):
-			info, err = found[0], nil // the answer of this copy was lost
-		case code == "copy_conflict" || !mayRun():
+		case !mayRun():
 			admission.finish(false)
 			if found[0].Kind == "file" {
 				return nil, fs.ErrorCantCopy
 			}
 			return nil, err
+		case f.isCopyOf(ctx, srcObj, &found[0]):
+			info, err = found[0], nil // the answer of this copy was lost
+		default:
+			return nil, err // someone else may have stored this file meanwhile
 		}
 	}
 	moved := err == nil && (info.Name != selected.copyRequest.Name ||

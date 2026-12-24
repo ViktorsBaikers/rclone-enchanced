@@ -386,16 +386,94 @@ func TestServerCopyFailedOnce(t *testing.T) {
 		require.Equal(t, 2, s.copyRuns, "one copy for each low level retry")
 		require.Equal(t, 4, s.posts)
 	})
-	t.Run("stored conflict", func(t *testing.T) {
+	t.Run("another file after a lost answer", func(t *testing.T) {
+		for name, other := range map[string]struct {
+			time int64
+			data []byte
+		}{"size": {2000, old}, "contents": {2000, bytes.Repeat([]byte("b"), 2000)}, "time": {1000, a}} {
+			ctx, s := wrapContext(t), newWrapServer(t)
+			s.put("src/a", 2000, a)
+			s.put("dst", 0, nil)
+			s.conflictCode = "copy_conflict"
+			s.copyPost = func(post int) int {
+				if post != 1 {
+					return 0
+				}
+				s.store(s.at("dst").Id, "a", time.Unix(other.time, 0), other.data)
+				return http.StatusServiceUnavailable
+			}
+			require.ErrorContains(t, pass(ctx, s), "copy_conflict", name)
+			if name != "time" { // which the next pass only corrects
+				require.ErrorIs(t, pass(ctx, s), errAdmissionUnresolved, name)
+			}
+			require.Len(t, s.copies, 1, name)
+			require.Empty(t, s.order, "it may be the file of someone else")
+			requireWrapped(ctx, t, s.plain(ctx, "", false), map[string][]byte{"src/a": a, "dst/a": other.data})
+		}
+	})
+	t.Run("lookup after a lost answer fails", func(t *testing.T) {
 		ctx, s := wrapContext(t), newWrapServer(t)
 		s.copyPost = func(post int) int { return map[int]int{1: http.StatusServiceUnavailable}[post] }
+		s.refuseLookup = func() bool { return s.posts == 2 }
+		s.conflictCode = "copy_conflict"
 		s.put("src/a", 2000, a)
 		s.put("dst/a", 1000, old)
-		s.conflictCode = "copy_conflict"
-		require.NoError(t, pass(ctx, s))
+		require.ErrorIs(t, pass(ctx, s), fs.ErrorPermissionDenied)
 		require.Len(t, s.copies, 1)
-		require.Len(t, s.order, 1, "nothing was copied, so the contents replace the old file")
+		require.Empty(t, s.order)
+	})
+	t.Run("damaged file with the same metadata", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		fs.GetConfig(ctx).IgnoreTimes = true
+		s.put("src/a", 2000, a)
+		s.put("dst/a", 2000, a)
+		s.content[s.at("dst/a").Id] = make([]byte, len(a))
+		require.NoError(t, pass(ctx, s))
+		require.Len(t, s.order, 1, "the contents replace it")
 		requireWrapped(ctx, t, s.plain(ctx, "", false), map[string][]byte{"src/a": a, "dst/a": a})
+	})
+	t.Run("wrapped", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		fs.GetConfig(ctx).LowLevelRetries = 4
+		f := s.wrap(ctx, wrapCases()[0], false)
+		_, err := operations.Copy(ctx, f, nil, "src/a", wrapSource(ctx, t, a))
+		require.NoError(t, err)
+		s.failCopy = func(n int) string { return map[int]string{1: "running"}[n] }
+		s.copyPost = func(post int) int { return map[int]int{1: http.StatusServiceUnavailable}[post] }
+		require.NoError(t, operations.CopyFile(ctx, f, f, "dst/a", "src/a"))
+		require.Equal(t, 2, s.posts, "no wait, the contents are sent")
+		requireWrapped(ctx, t, f, map[string][]byte{"src/a": a, "dst/a": a})
+	})
+	t.Run("no more requests after a wait", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		fs.GetConfig(ctx).LowLevelRetries = 4
+		s.failCopy = func(int) string { return "running, first answer lost" }
+		s.copyPost = func(post int) int { return map[bool]int{true: http.StatusServiceUnavailable}[post > 2] }
+		s.put("src/a", 2000, a)
+		require.Error(t, pass(ctx, s))
+		require.Equal(t, 4, s.posts)
+	})
+	t.Run("others do not wait", func(t *testing.T) {
+		ctx, s := wrapContext(t), newWrapServer(t)
+		fs.GetConfig(ctx).LowLevelRetries = 5
+		s.failCopy = func(int) string { return "running, first answer lost" }
+		f := s.plain(ctx, "", false)
+		var copies sync.WaitGroup
+		for i := range 4 {
+			name := strconv.Itoa(i)
+			s.put("src/"+name, 2000, a)
+			copies.Go(func() { assert.Error(t, operations.CopyFile(ctx, f, f, "dst/"+name, "src/"+name)) })
+		}
+		time.Sleep(1500 * time.Millisecond) // all have failed twice
+		start := time.Now()
+		for range 20 {
+			_, err := f.findObject(ctx, rootID, "src")
+			require.NoError(t, err)
+			time.Sleep(50 * time.Millisecond)
+		}
+		assert.Less(t, time.Since(start), 3*time.Second)
+		copies.Wait()
+		require.Equal(t, 20, s.posts)
 	})
 	t.Run("stored conflict with a file that is gone", func(t *testing.T) {
 		ctx, s := wrapContext(t), newWrapServer(t)
