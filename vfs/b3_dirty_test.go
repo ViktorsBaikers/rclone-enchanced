@@ -31,7 +31,6 @@ import (
 	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1450,10 +1449,10 @@ func TestB3GuardedRestartCancelledWritesNothing(t *testing.T) {
 		defer fixture.mu.Unlock()
 		return cancelled
 	}, 5*time.Second, time.Millisecond)
-	require.Never(t, func() bool {
-		return !assert.ObjectsAreEqual(before, b3CacheFiles(t, m))
-	}, 300*time.Millisecond, 10*time.Millisecond)
-	require.Equal(t, before, b3CacheFiles(t, m))
+	// Not with require.Never: its last check can outlive the test.
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		require.Equal(t, before, b3CacheFiles(t, m))
+	}
 }
 
 // The VFS fence itself finds another file id at the name: the backend proof
