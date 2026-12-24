@@ -79,6 +79,23 @@ func (cr *parallel) newStream(ctx context.Context, offset, size int64) (s *strea
 	return s, nil
 }
 
+// promptReader reads little at a time, as the source fills each read completely
+// and nobody sees the bytes before. It ends with the last byte of the range, not
+// with one more read for which a page would be needed.
+type promptReader struct {
+	in   io.Reader
+	left int64
+}
+
+func (r *promptReader) Read(p []byte) (n int, err error) {
+	n, err = r.in.Read(p[:min(int64(len(p)), r.left, 64*1024)])
+	r.left -= int64(n)
+	if err == nil && r.left == 0 {
+		err = io.EOF
+	}
+	return n, err
+}
+
 // read the file into the buffer
 func (s *stream) readFrom(ctx context.Context) {
 	defer close(s.done)
@@ -94,7 +111,7 @@ func (s *stream) readFrom(ctx context.Context) {
 	s.rc = rc
 
 	fs.Debugf(s.cr.o, "%s: readfrom started", s.name)
-	_, err = s.rw.ReadFrom(s.rc)
+	_, err = s.rw.ReadFrom(&promptReader{in: s.rc, left: s.size})
 	fs.Debugf(s.cr.o, "%s: readfrom finished (%d bytes): %v", s.name, s.rw.Size(), err)
 	s.err = err
 }

@@ -18,18 +18,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The streams hand over whole blocks, so more than a block can have arrived that
-// the downloader can not get yet. If the connection dies there, that is silence
-// and no wait for the disk.
+// If the connection dies inside a block, that is silence and no wait for the
+// disk. The bytes which have arrived are handed out at once all the same, up to
+// the last whole 64 KiB of a block and all of a range.
 func TestSilentConnectionInABlock(t *testing.T) {
 	const from = 4*mib - 300000 // the first range is shorter than a block
 	for name, test := range map[string]struct {
 		dies   int64 // the range whose connection dies
 		after  int64
-		wanted ranges.Range
+		here   ranges.Range // has arrived
+		wanted ranges.Range // has not all, empty if there is no such thing
 	}{
-		"before the end of a block":       {4 * mib, mib - 1000, ranges.Range{Pos: from, Size: 400000}},
-		"after all bytes, without an end": {from, 300000, ranges.Range{Pos: from, Size: 4096}},
+		"before the end of a block":       {4 * mib, mib - 1000, ranges.Range{Pos: from, Size: 1200000}, ranges.Range{Pos: from, Size: 300000 + mib}},
+		"after all bytes, without an end": {from, 300000, ranges.Range{Pos: from, Size: 300000}, ranges.Range{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_ = pool.Global()
@@ -42,6 +43,11 @@ func TestSilentConnectionInABlock(t *testing.T) {
 				})
 				defer func() { require.NoError(t, dls.Close(nil)) }()
 				began := time.Now()
+				require.NoError(t, waitFor(t, download(dls, test.here), 24*time.Hour, "read"))
+				assert.Zero(t, time.Since(began), "bytes which have arrived")
+				if test.wanted.IsEmpty() {
+					return
+				}
 				require.Error(t, waitFor(t, download(dls, test.wanted), 24*time.Hour, "read"))
 				assert.LessOrEqual(t, time.Since(began), stallLimit+backgroundKickerInterval)
 			})
