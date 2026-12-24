@@ -752,6 +752,72 @@ func (dls *Downloaders) kickWaiters() (err error) {
 //
 // Implementations must not retain p.
 func (dl *downloader) Write(p []byte) (n int, err error) {
+	// Several streams ask for more with the next read, so wait before it. A
+	// buffer has read on already, there p waits with it.
+	parallel := dl.dls.parallel()
+	if !parallel {
+		dl.waitForReader()
+	}
+	n, err = dl.write(p)
+	if parallel && err == nil {
+		dl.waitForReader()
+	}
+	dl.mu.Lock()
+	defer dl.mu.Unlock()
+
+	// If running without a async buffer then stop now as
+	// StopBuffering has no effect if the Account wasn't buffered
+	// so we need to stop manually now rather than wait for the
+	// AsyncReader to stop.
+	if dl.stop && !dl.in.HasBuffer() {
+		err = asyncreader.ErrorStreamAbandoned
+	}
+	return n, err
+}
+
+// waitForReader waits if we have reached wantedEnd until
+// - we are quitting
+// - we get kicked
+// - timeout happens
+func (dl *downloader) waitForReader() {
+	dl.mu.Lock()
+	defer dl.mu.Unlock()
+	for dl.offset >= dl.wantedEnd() && dl.offset < dl.dls.src.Size() {
+		var timeout = time.NewTimer(time.Duration(dl.dls.opt.DownloaderIdleTime))
+		dl.mu.Unlock()
+		select {
+		case <-dl.quit:
+			dl.mu.Lock()
+			timeout.Stop()
+			return
+		case <-dl.kick:
+			dl.mu.Lock()
+			timeout.Stop()
+		case <-timeout.C:
+			// stop any future reading
+			dl.mu.Lock()
+			if !dl.stop {
+				fs.Debugf(dl.dls.src, "vfs cache: stopping download thread as it timed out")
+				dl._stop()
+			}
+			return
+		}
+	}
+}
+
+// wantedEnd returns maxOffset, or the end of what the streams have asked for
+// already, which would be thrown away and asked for again.
+//
+// Call with the mutex held
+func (dl *downloader) wantedEnd() int64 {
+	if dl.ahead == nil {
+		return dl.maxOffset
+	}
+	return max(dl.maxOffset, dl.ahead.Asked())
+}
+
+// write writes p to the item and wakes those who wait for it.
+func (dl *downloader) write(p []byte) (n int, err error) {
 	// defer log.Trace(dl.dls.src, "p_len=%d", len(p))("n=%d, err=%v", &n, &err)
 
 	// Kick the waiters on exit if some characters received
@@ -773,33 +839,6 @@ func (dl *downloader) Write(p []byte) (n int, err error) {
 	dl.mu.Lock()
 	defer dl.mu.Unlock()
 
-	// Wait here if we have reached maxOffset until
-	// - we are quitting
-	// - we get kicked
-	// - timeout happens
-loop:
-	for dl.offset >= dl.maxOffset {
-		var timeout = time.NewTimer(time.Duration(dl.dls.opt.DownloaderIdleTime))
-		dl.mu.Unlock()
-		select {
-		case <-dl.quit:
-			dl.mu.Lock()
-			timeout.Stop()
-			break loop
-		case <-dl.kick:
-			dl.mu.Lock()
-			timeout.Stop()
-		case <-timeout.C:
-			// stop any future reading
-			dl.mu.Lock()
-			if !dl.stop {
-				fs.Debugf(dl.dls.src, "vfs cache: stopping download thread as it timed out")
-				dl._stop()
-			}
-			break loop
-		}
-	}
-
 	n, skipped, err := dl.dls.item.WriteAtNoOverwrite(p, dl.offset)
 	if err != nil {
 		dl.writeErr = err
@@ -816,14 +855,6 @@ loop:
 	if !dl.stop && dl.skipped > maxSkipBytes {
 		fs.Debugf(dl.dls.src, "vfs cache: stopping download thread as it has skipped %d bytes", dl.skipped)
 		dl._stop()
-	}
-
-	// If running without a async buffer then stop now as
-	// StopBuffering has no effect if the Account wasn't buffered
-	// so we need to stop manually now rather than wait for the
-	// AsyncReader to stop.
-	if dl.stop && !dl.in.HasBuffer() {
-		err = asyncreader.ErrorStreamAbandoned
 	}
 	return n, err
 }
