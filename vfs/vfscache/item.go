@@ -98,6 +98,7 @@ type Item struct {
 	pause             *Pause       // this has set admissionChanging
 	handles           int          // file handles that hold the item, opened or not
 	owner             any          // the file of the first of these handles
+	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
@@ -968,11 +969,17 @@ func (item *Item) _createFile(osPath string) (err error) {
 // Open the local file from the object passed in.  Wraps open()
 // to provide recovery from out of space error.
 func (item *Item) Open(o fs.Object) (err error) {
+	return item.openUnlessUploaded(o, -1)
+}
+
+// openUnlessUploaded is Open, but returns errUploaded if there were not that
+// many uploads yet, as o may be from before the last one. -1 is for any number.
+func (item *Item) openUnlessUploaded(o fs.Object, uploads int) (err error) {
 	for range fs.GetConfig(item.c.ctx).LowLevelRetries {
 		item.preAccess()
-		err = item.open(o)
+		err = item.open(o, uploads)
 		item.postAccess()
-		if err == nil {
+		if err == nil || err == errUploaded {
 			break
 		}
 		fs.Errorf(item.name, "vfs cache: failed to open item: %v", err)
@@ -987,7 +994,7 @@ func (item *Item) Open(o fs.Object) (err error) {
 
 // Open the local file from the object passed in (which may be nil)
 // which implies we are about to create the file
-func (item *Item) open(o fs.Object) (err error) {
+func (item *Item) open(o fs.Object, uploads int) (err error) {
 	// defer log.Trace(o, "item=%p", item)("err=%v", &err)
 	item.mu.Lock()
 	defer item.mu.Unlock()
@@ -1001,6 +1008,9 @@ func (item *Item) open(o fs.Object) (err error) {
 		item.mu.Lock()
 	}
 
+	if uploads >= 0 && item.uploads != uploads {
+		return errUploaded
+	}
 	if item.unlinked {
 		return item._openUnlinked(o)
 	}
@@ -1319,6 +1329,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 
 	// Show item is clean and is eligible for cache removal
 	item.info.Dirty, item.syncErr = false, nil
+	item.uploads++
 	item.admissionUnsaved = false
 	item.incompleteLogged = false
 	// Clean metadata was committed before exposing the result.

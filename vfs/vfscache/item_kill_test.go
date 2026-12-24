@@ -469,3 +469,38 @@ func TestMovesRunSideBySide(t *testing.T) {
 		assert.Equal(t, "t%d", string(readItem(t, c, fmt.Sprintf("doc%d", i))))
 	}
 }
+
+// An upload can end between the look at the object of a file, which has none
+// yet, and the opening of the cached file. That does not take the file for one
+// which was deleted on the remote, whether or not it is already open.
+func TestOpenWhileUploadEnds(t *testing.T) {
+	for _, isOpen := range []bool{false, true} {
+		_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+		item := c.HandleItem("f", t, true)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("contents"), 0)
+		require.NoError(t, err)
+		if !isOpen {
+			require.NoError(t, item.Close(nil))
+		}
+		var o fs.Object
+		opened, err := c.OpenHandle(item, func() fs.Object {
+			before := o
+			if o == nil {
+				require.NoError(t, item.store(context.Background(), func(uploaded fs.Object) { o = uploaded }))
+			}
+			return before
+		})
+		require.NoError(t, err)
+		assert.Same(t, item, opened)
+		buf := make([]byte, len("contents"))
+		_, err = opened.ReadAt(buf, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "contents", string(buf))
+		require.NoError(t, opened.Close(nil))
+		if isOpen {
+			require.NoError(t, item.Close(nil))
+		}
+		c.ReleaseHandle(opened)
+	}
+}

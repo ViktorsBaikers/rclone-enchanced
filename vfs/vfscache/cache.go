@@ -999,15 +999,38 @@ func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
 	return item
 }
 
-// FreshItem returns the item to open for a file handle that has got item and
-// whose file has the object o, which may be nil.
+// errUploaded says that an upload ended after the object of the file was read.
+var errUploaded = errors.New("vfs cache: the file was uploaded meanwhile")
+
+// OpenHandle opens the item for a file handle that has got item. object returns
+// the object of the file, which may be nil. As the end of an upload changes it,
+// it is read again if one ends meanwhile: the uploaded file would be taken for
+// one that was deleted on the remote.
+func (c *Cache) OpenHandle(item *Item, object func() fs.Object) (*Item, error) {
+	for {
+		item.mu.Lock()
+		uploads := item.uploads
+		item.mu.Unlock()
+		o := object()
+		if fresh := c.freshItem(item, o, uploads); fresh != item {
+			item = fresh
+			continue
+		}
+		if err := item.openUnlessUploaded(o, uploads); err != errUploaded {
+			return item, err
+		}
+	}
+}
+
+// freshItem returns the item to open for a file handle that has got item and
+// whose file had the object o, which may be nil, after that many uploads.
 //
 // This is a new one if other handles have a version of the file open which was
 // replaced on the remote. They go on reading that version and can not write.
-func (c *Cache) FreshItem(item *Item, o fs.Object) *Item {
+func (c *Cache) freshItem(item *Item, o fs.Object, uploads int) *Item {
 	item.mu.Lock()
 	inUse := func() bool {
-		return item.opens > 0 && !item.unlinked && !item.info.Dirty && item.info.Fingerprint != ""
+		return item.uploads == uploads && item.opens > 0 && !item.unlinked && !item.info.Dirty && item.info.Fingerprint != ""
 	}
 	stale := inUse() && (o == nil || item.info.Fingerprint != fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint))
 	item.mu.Unlock()
