@@ -263,6 +263,11 @@ func newItem(c *Cache, name string) (item *Item) {
 		}
 	}
 
+	cut := false // not closed, as far as the metadata tells
+	if !guarded && err == nil && statErr == nil && item.info.Dirty {
+		// rclone 1.76.1 saves which parts it has of a new file at the close only.
+		cut = item.info.Fingerprint == "" && item.info.Distrusted == nil && item.info.Rs.Size() < fi.Size()
+	}
 	if !guarded && item.info.Dirty && item.info.Fingerprint == "" {
 		// It never had a remote version, so all that is in the file was written
 		// here, whatever a kill kept from the metadata.
@@ -312,6 +317,11 @@ func newItem(c *Cache, name string) (item *Item) {
 		// These two do not follow from the disk at the next start, so they are saved.
 		if statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(item.info.Changed) {
 			item.info.Changed = fi.ModTime() // of the last write before a kill
+			cut = true
+		}
+		if cut {
+			fs.Logf(name, "vfs cache: rclone stopped before this file was closed, so it can be incomplete (%v)", fs.SizeSuffix(fi.Size()))
+			item.loadedInfo = nil // saved in full, so it is said only once
 		}
 		if item.info.Changed.After(now) {
 			item.info.Changed = now // the clock was wrong, or is
@@ -1769,14 +1779,15 @@ func (item *Item) reload(ctx context.Context) error {
 	ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{
 		Source: cacheObj, Destination: item.c.fremote, DestinationRemote: name,
 	})
-	fullRecovery := false
+	fullRecovery, begun := false, false
 	if _, aware := item.c.fremote.(fs.UploadAdmissionChecker); aware {
 		state, err := store.LoadUploadAdmission(ctx)
 		if err != nil {
 			return fmt.Errorf("reload: upload journal is unavailable: %w", err)
 		}
 		item.mu.Lock()
-		fullRecovery = state.RequestKey != "" && len(state.Request) != 0 && state.IntentFingerprint != "" &&
+		begun = state.RequestKey != ""
+		fullRecovery = begun && len(state.Request) != 0 && state.IntentFingerprint != "" &&
 			cacheObj.Size() == item.info.Size && item._present()
 		item.mu.Unlock()
 	}
@@ -1795,6 +1806,9 @@ func (item *Item) reload(ctx context.Context) error {
 	}
 	item.mu.Lock()
 	renamed := item.name != name
+	if !renamed && !begun && obj != nil {
+		item._checkNewer(obj)
+	}
 	item.mu.Unlock()
 	if renamed {
 		return errors.New("reload: file was renamed meanwhile") // so that is not its object
@@ -1822,6 +1836,22 @@ func (item *Item) reload(ctx context.Context) error {
 	item.mu.Unlock()
 	item.queueFromChange(id)
 	return item.addVirtual()
+}
+
+// _checkNewer holds the upload of a file which waited while rclone did not run if
+// someone else has stored o since, which is a later version.
+//
+// Call with the lock held.
+func (item *Item) _checkNewer(o fs.Object) {
+	f, ctx := item.c.fremote, item.c.ctx
+	replaced := fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint) != item.info.Fingerprint // the changes were made to another one
+	if replaced && o.ModTime(ctx).After(item.info.ModTime.Add(f.Precision())) {
+		item.info.Conflict = true
+	}
+	if item.info.Conflict {
+		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded",
+			fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
+	}
 }
 
 // addVirtual puts the file into the directory listings, unless it was removed.
