@@ -246,7 +246,8 @@ func NewMountPoint(mount MountFn, mountPoint string, f fs.Fs, mountOpt *Options,
 
 // Global constants
 const (
-	MaxLeafSize = 1024 // don't pass file names longer than this
+	MaxLeafSize   = 1024 // don't pass file names longer than this
+	MaxBackground = 128  // requests for read-ahead and async reads at one time
 )
 
 // Opt contains options set by command line flags
