@@ -522,6 +522,53 @@ func TestRecordOfOlderFiles(t *testing.T) {
 	}
 }
 
+// If the metadata of a file is saved while it is renamed, the record is written
+// again. A kill right after that is like one before it.
+func TestKillAfterSecondRecord(t *testing.T) {
+	ctx := context.Background()
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	for _, name := range []string{"X", "doc"} {
+		r.WriteObject(ctx, name, "contents of "+name, time.Now().Add(-time.Hour))
+		o, err := c.fremote.NewObject(ctx, name)
+		require.NoError(t, err)
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(o))
+		_, err = item.WriteAt([]byte("CHANGED"), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	o, err := c.fremote.NewObject(ctx, "X")
+	require.NoError(t, err)
+	o, err = c.fremote.Features().Move(ctx, o, "doc")
+	require.NoError(t, err)
+	item, _ := c.get("X")
+	image := ""
+	previous := fsync
+	defer func() { fsync = previous }()
+	fsync = func(f *os.File) error {
+		if _, err := os.Stat(c.toOSPath("X")); !os.IsNotExist(err) || image != "" {
+			return previous(f)
+		} else if !strings.HasPrefix(filepath.Base(f.Name()), ".admission-") {
+			item.saves++ // as for a save between the first record and now
+			return previous(f)
+		}
+		image = killImage(t)
+		records, err := globRecords(image)
+		require.NoError(t, err)
+		require.Len(t, records, 1)
+		require.NoError(t, os.Rename(filepath.Join(filepath.Dir(records[0]), filepath.Base(f.Name())), records[0]))
+		moveRecordsTo(t, image)
+		return previous(f)
+	}
+	require.NoError(t, c.Rename("X", "doc", o))
+	fsync = previous
+	require.NotEmpty(t, image)
+	withImage(t, c, image, func(c *Cache) {
+		assert.Equal(t, "CHANGEDs of X", string(readItem(t, c, "doc")))
+		assert.Empty(t, keptData(t, image))
+	})
+}
+
 // silentFs does not answer lookups while it is silent.
 type silentFs struct {
 	fs.Fs
