@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -408,9 +409,15 @@ func TestSilentPartBeforeTheReader(t *testing.T) {
 // errorLines counts the lines which were logged as an error.
 var errorLines atomic.Int32
 
+// slowLines gets the lines about reads that waited for long.
+var slowLines = make(chan string, 1000)
+
 type countingLogger struct{ slog.Handler }
 
 func (l countingLogger) Handle(ctx context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, "for the source") {
+		slowLines <- r.Message
+	}
 	if r.Level >= slog.LevelError {
 		errorLines.Add(1)
 	}
@@ -443,6 +450,62 @@ func TestStopIsNoErrorInTheLog(t *testing.T) {
 					assert.Equal(t, sourceErr != nil, errorLines.Load() > 0)
 				})
 			}
+		}
+	}
+}
+
+// A read that waited for long and then worked is named in the log, but a line
+// that stays slow does not fill it.
+func TestSlowReadIsLogged(t *testing.T) {
+	_ = pool.Global()
+	for name, test := range map[string]struct {
+		wait   time.Duration // before the source answers
+		refuse bool          // it gives an error meanwhile
+		reads  int64         // of 1 MiB, each from a place of its own
+		lines  []string
+	}{
+		"quick":        {wait: 8 * time.Second, reads: 3},
+		"slow once":    {wait: 25 * time.Second, reads: 1, lines: []string{"a read at 0 waited 25s for the source"}},
+		"with a cause": {wait: 25 * time.Second, refuse: true, reads: 1, lines: []string{"for the source, last error: boom"}},
+		"never":        {wait: time.Hour, reads: 1},
+		"stays slow": {wait: 25 * time.Second, reads: 5, lines: []string{
+			"a read at 0 waited 25s for the source",
+			"a read at 96Mi waited 25s for the source",
+		}},
+	} {
+		for _, streams := range []int{0, 4} {
+			t.Run(fmt.Sprintf("%s/%d streams", name, streams), func(t *testing.T) {
+				for len(slowLines) > 0 {
+					<-slowLines
+				}
+				synctest.Test(t, func(t *testing.T) {
+					begin := time.Now()
+					_, dls := newScripted(t, 256*mib, streams, func(ctx context.Context, _ int64, in io.Reader) (io.ReadCloser, error) {
+						if test.refuse {
+							if time.Since(begin) < test.wait {
+								time.Sleep(3 * time.Second)
+								return nil, errors.New("boom")
+							}
+							return io.NopCloser(in), nil
+						}
+						select {
+						case <-time.After(test.wait):
+							return io.NopCloser(in), nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					})
+					for i := range test.reads {
+						err := waitFor(t, download(dls, ranges.Range{Pos: i * 32 * mib, Size: mib}), time.Hour, "read")
+						assert.Equal(t, test.wait > stallLimit, err != nil)
+					}
+					require.NoError(t, dls.Close(nil))
+				})
+				require.Len(t, slowLines, len(test.lines))
+				for _, line := range test.lines {
+					assert.Contains(t, <-slowLines, line)
+				}
+			})
 		}
 	}
 }

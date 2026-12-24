@@ -47,6 +47,10 @@ const (
 	// The same with at least half of --vfs-read-ahead in hand, enough for a break
 	// of the line.
 	makeRoomFullAfter = time.Second
+	// A read that waited for slowRead and then worked is named in the log, for
+	// each opened film at most once in slowReadEvery
+	slowRead      = 10 * time.Second
+	slowReadEvery = time.Minute
 )
 
 // ErrClosed is returned to a waiter whose range had not arrived when the
@@ -101,7 +105,8 @@ type Downloaders struct {
 	retryTimer *time.Timer
 	retryReady bool
 	closing    bool
-	lostLogged bool // has logged that the content of the file is lost
+	lostLogged bool      // has logged that the content of the file is lost
+	slowLogged time.Time // when logSlow has logged
 }
 
 // waiter is a range we are waiting for and a channel to signal when
@@ -392,10 +397,32 @@ func (dls *Downloaders) Download(r ranges.Range) (err error) {
 	dls._dispatchWaiters() // the range may have arrived meanwhile
 	dls.mu.Unlock()
 	err = <-errChan
+	if waited := time.Since(waiter.since); err == nil && waited >= slowRead {
+		dls.logSlow(r.Pos, waited)
+	}
 	if stall, ok := err.(*stallError); ok {
 		return stall.wait(dls)
 	}
 	return err
+}
+
+// logSlow names a read that made a player stand still. Those which fail are
+// logged as errors.
+func (dls *Downloaders) logSlow(pos int64, waited time.Duration) {
+	dls.mu.Lock()
+	quiet := time.Since(dls.slowLogged) < slowReadEvery
+	if !quiet {
+		dls.slowLogged = time.Now()
+	}
+	dls.mu.Unlock()
+	if quiet {
+		return
+	}
+	cause := ""
+	if last := dls.sourceErr.Load(); last != nil && time.Since(last.at) < waited {
+		cause = fmt.Sprintf(", last error: %v", last.err)
+	}
+	fs.Logf(dls.src, "vfs cache: a read at %v waited %v for the source%s", fs.SizeSuffix(pos), waited.Round(time.Second/10), cause)
 }
 
 // close any waiters with the error passed in
