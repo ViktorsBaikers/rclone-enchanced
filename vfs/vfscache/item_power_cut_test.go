@@ -412,7 +412,7 @@ func TestCloseWaitsForBackgroundSync(t *testing.T) {
 	cancel()
 	c.Wait()
 	assert.Equal(t, calls.Load(), ended.Load())
-	assert.Less(t, calls.Load()-before, int32(3), "one file has two syncs")
+	assert.Less(t, calls.Load()-before, int32(4), "one file has two syncs, and the next can have started before the end")
 }
 
 // Before the first change of a file its data is synced, without blocking other
