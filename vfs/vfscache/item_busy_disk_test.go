@@ -108,6 +108,9 @@ func TestBusyDisk(t *testing.T) {
 				}
 				<-begun
 				release := time.AfterFunc(5*time.Second, func() { close(goOn) })
+				saved := make(chan struct{})
+				go func() { defer close(saved); item.saveRead() }() // does not make readers wait for the download
+				time.Sleep(20 * time.Millisecond)
 				start, got := time.Now(), make([]byte, 1000)
 				_, err = item.ReadAt(got, 100)
 				require.NoError(t, err)
@@ -122,6 +125,7 @@ func TestBusyDisk(t *testing.T) {
 				}
 				now := <-acted
 				<-ended
+				<-saved
 
 				look := func() {
 					if act.now != "f" {

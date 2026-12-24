@@ -114,6 +114,7 @@ type Item struct {
 	writing           ranges.Range // where a write is under way, which a download must not touch
 	changed           ranges.Range // what the change that is under way wrote, for _saveRanges
 	disk              sync.RWMutex // read locked by saveRead and downloads while they write without mu, see _waitDisk
+	savingRead        bool         // saveRead is at work
 	cuts              int64        // number of times the size of the file was set
 }
 
@@ -1498,16 +1499,23 @@ func (item *Item) closeAfterGrace() {
 func (item *Item) saveRead() {
 	item.mu.Lock()
 	defer item.mu.Unlock()
+	for item.savingRead {
+		item.cond.Wait()
+	}
 	if item.fd == nil || item.info.Rs.Size() == item.savedRead || item.info.Dirty || item._mustSync() ||
 		item.unlinked || item.admissionChanging || item.admissionErr != nil {
 		return
 	}
-	item._waitDisk() // for another one
 	info, osPathMeta := item.info, item.c.toOSPathMeta(item.name)
 	info.Rs = slices.Clone(info.Rs)
 	item.savedInfo, item.loadedInfo, item.savedRead = nil, nil, info.Rs.Size()
+	item.savingRead = true
 	item.disk.RLock()
 	var err error
+	defer func() {
+		item.savingRead = false
+		item.cond.Broadcast()
+	}()
 	unlockMutexForCall(&item.mu, func() {
 		defer item.disk.RUnlock()
 		var tmp string
