@@ -22,7 +22,7 @@ type feeds struct {
 	mu   sync.Mutex // leaf lock, also for each feed
 	list []*feed
 	busy int  // calls which wait for the source
-	bad  bool // the last call failed, so the next one is due
+	bad  bool // the last call failed or there was none, so the next one is due
 	done bool // the downloader has ended
 
 	writing atomic.Bool // the downloader has read bytes of a watched source and writes them
@@ -39,7 +39,7 @@ type watched struct {
 func (w watched) Read(p []byte) (int, error) {
 	w.fds.writing.Store(false)
 	n, err := w.ReadCloser.Read(p)
-	w.fds.writing.Store(err == nil || err == io.EOF)
+	w.fds.writing.Store(n > 0)
 	return n, err
 }
 

@@ -232,6 +232,7 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 		kick:      make(chan struct{}, 1),
 		quit:      make(chan struct{}),
 		dls:       dls,
+		feeds:     feeds{bad: true},
 		start:     r.Pos,
 		offset:    r.Pos,
 		maxOffset: r.End(),
