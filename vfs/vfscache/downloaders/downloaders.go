@@ -240,12 +240,6 @@ func (dls *Downloaders) logError(what string, err error) {
 	}
 }
 
-func (dls *Downloaders) countErrors(n int64, err error) {
-	dls.mu.Lock()
-	dls._countErrors(n, err)
-	dls.mu.Unlock()
-}
-
 // countErrorsFor ignores a late failure from a downloader that was already
 // removed by Close or by a fresh Download, so it cannot poison that work.
 func (dls *Downloaders) countErrorsFor(dl *downloader, n int64, err error) {

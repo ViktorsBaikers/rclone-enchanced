@@ -429,11 +429,11 @@ var _ = (fusefs.NodeMknoder)((*Node)(nil))
 // FS tree automatically. Default is to return EROFS.
 func (n *Node) Unlink(ctx context.Context, name string) (errno syscall.Errno) {
 	defer log.Trace(n, "name=%q", name)("errno=%v", &errno)
-	vfsNode, errno := n.lookupVfsNodeInDir(name)
-	if errno != 0 {
-		return errno
+	dir, ok := n.node.(*vfs.Dir)
+	if !ok {
+		return syscall.ENOTDIR
 	}
-	return translateError(vfsNode.Remove())
+	return translateError(dir.RemoveName(name, false))
 }
 
 var _ = (fusefs.NodeUnlinker)((*Node)(nil))
@@ -442,11 +442,11 @@ var _ = (fusefs.NodeUnlinker)((*Node)(nil))
 // Default is to return EROFS.
 func (n *Node) Rmdir(ctx context.Context, name string) (errno syscall.Errno) {
 	defer log.Trace(n, "name=%q", name)("errno=%v", &errno)
-	vfsNode, errno := n.lookupVfsNodeInDir(name)
-	if errno != 0 {
-		return errno
+	dir, ok := n.node.(*vfs.Dir)
+	if !ok {
+		return syscall.ENOTDIR
 	}
-	return translateError(vfsNode.Remove())
+	return translateError(dir.RemoveName(name, true))
 }
 
 var _ = (fusefs.NodeRmdirer)((*Node)(nil))

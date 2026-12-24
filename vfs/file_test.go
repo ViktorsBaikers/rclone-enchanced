@@ -214,7 +214,7 @@ func TestFileNoModTime(t *testing.T) {
 		func() error {
 			dir, err := vfs.Stat("dir")
 			require.NoError(t, err)
-			return dir.(*Dir).RemoveName("gone")
+			return dir.(*Dir).RemoveName("gone", false)
 		},
 		func() error { return vfs.Chtimes("dir", t3, time.Now()) },
 	} {

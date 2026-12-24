@@ -860,12 +860,7 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 	var resp *http.Response
 	var previousErr error
 	attempt := 0
-	var hasher interface {
-		io.Writer
-		Reset()
-		BlockHashes() []byte
-	}
-	hasher = tdhash.New().(interface {
+	hasher := tdhash.New().(interface {
 		io.Writer
 		Reset()
 		BlockHashes() []byte

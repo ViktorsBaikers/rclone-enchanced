@@ -218,7 +218,7 @@ func TestB3HeldDirectoryRefusal(t *testing.T) {
 
 	root, err := v.Root()
 	require.NoError(t, err)
-	held, err := root.Mkdir("hold")
+	_, err = root.Mkdir("hold")
 	require.NoError(t, err)
 
 	const name = "hold/pending.txt"
@@ -257,8 +257,9 @@ func TestB3HeldDirectoryRefusal(t *testing.T) {
 func TestB3QuarantineRefusesRunningClient(t *testing.T) {
 	cacheBase := t.TempDir()
 	require.NoError(t, os.Chmod(cacheBase, 0o700))
+	previous := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(cacheBase))
-	t.Cleanup(func() { require.NoError(t, config.SetCacheDir("")) })
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(previous)) })
 
 	fixture := new(b3DirtyFixture)
 	server := httptest.NewServer(http.HandlerFunc(fixture.serve))
@@ -303,7 +304,6 @@ type b3Upload struct {
 	revealed  bool
 	segments  []string
 	wrongHash bool
-	missing   bool
 	expected  string // file id a version-baseline create replaces
 	gen       int64  // result generation; 1 when zero
 }
@@ -1017,7 +1017,7 @@ func TestB3DirtyRestartReconcile(t *testing.T) {
 		session := fixture.uploadID(t)
 		b3WaitAttempt(t, m, session)
 
-		creates, parts, completes, legacy, _ := fixture.counts()
+		creates, parts, _, _, _ := fixture.counts()
 		require.NotZero(t, creates)
 		require.NotZero(t, parts)
 		require.NotNil(t, v.cache.DirtyItem(name))
@@ -1025,7 +1025,7 @@ func TestB3DirtyRestartReconcile(t *testing.T) {
 		v.Shutdown()
 		// The server committed the result; only its response was lost.
 		fixture.reveal()
-		creates, parts, completes, legacy, _ = fixture.counts()
+		creates, parts, completes, legacy, _ := fixture.counts()
 
 		v = m.restart(t)
 		t.Cleanup(v.Shutdown)

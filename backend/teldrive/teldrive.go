@@ -53,9 +53,6 @@ import (
 const (
 	rootID = "root"
 
-	// timeFormat is the format used for timestamps in API requests
-	timeFormat = time.RFC3339
-
 	// maxChunkSize leaves headroom under Telegram's default 4000-part
 	// document ceiling (1984 MiB = 3968 parts of 512 KiB).
 	maxChunkSize = 1984 * fs.Mebi

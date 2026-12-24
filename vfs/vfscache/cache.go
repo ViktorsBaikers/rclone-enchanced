@@ -67,7 +67,7 @@ type Cache struct {
 	uploaded   map[string]fs.Object                  // objects from before uploadedFn was set, protected by mu
 
 	reconcileWG   sync.WaitGroup     // background guarded reconciliations
-	syncWG        sync.WaitGroup     // syncer
+	syncWG        sync.WaitGroup     // syncer and cleaner
 	syncMu        sync.Mutex         // protects toSync
 	toSync        map[*Item]struct{} // new files to sync in the background
 	syncKick      chan struct{}      // toSync has items
@@ -246,7 +246,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c._fillReserve()
 	c.reserveMu.Unlock()
 	c.hasCleaner.Store(true)
-	go c.cleaner(ctx)
+	c.syncWG.Go(func() { c.cleaner(ctx) })
 	c.syncWG.Go(func() { c.syncer(ctx) })
 	if len(c.unsettled) > 0 {
 		c.syncWG.Go(func() { c.settleMoves(ctx) })
@@ -1629,7 +1629,7 @@ func (c *Cache) purgeClean() {
 
 	// Reset items until the quota is OK
 	for _, item := range items {
-		if c.quotasOK() {
+		if c.quotasOK() || c.ctx.Err() != nil {
 			break
 		}
 		resetResult, spaceFreed, err := item.Reset()
@@ -1660,6 +1660,9 @@ func (c *Cache) purgeOld(maxAge time.Duration) {
 	defer c.mu.Unlock()
 	// cutoff := time.Now().Add(-maxAge)
 	for _, item := range c.item {
+		if c.ctx.Err() != nil {
+			break // Wait waits for this
+		}
 		c.removeNotInUse(item, maxAge, false)
 	}
 	if c.quotasOK() {
@@ -1759,6 +1762,9 @@ func (c *Cache) purgeOverQuota() {
 
 	// Remove items until the quota is OK
 	for _, item := range items {
+		if c.ctx.Err() != nil {
+			break
+		}
 		c.removeNotInUse(item, 0, c.quotasOK())
 	}
 	if c.quotasOK() {
@@ -1906,7 +1912,7 @@ func (c *Cache) cleaner(ctx context.Context) {
 	// Then every interval specified
 	timer := time.NewTicker(time.Duration(c.opt.CachePollInterval))
 	defer timer.Stop()
-	for {
+	for ctx.Err() == nil { // select may choose any case
 		select {
 		case <-c.kick: // a thread encountering ENOSPC kicked me
 			c.clean(true) // kicked is true

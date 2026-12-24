@@ -23,7 +23,7 @@ func deviceOf(info os.FileInfo) (uint64, bool) {
 	if !ok {
 		return 0, false
 	}
-	return uint64(stat.Dev), true
+	return uint64(stat.Dev), true //nolint:unconvert // not uint64 on macOS
 }
 
 // lockQuarantineRoot takes an exclusive non-blocking lock on the root
