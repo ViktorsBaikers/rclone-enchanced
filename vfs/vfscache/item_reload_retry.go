@@ -178,10 +178,12 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 		if err = item.Open(obj); err != nil {
 			return
 		}
-		item.mu.Lock()
-		err = item._ensure(0, item.info.Size)
-		item.completing = true // this is the upload which a close would queue
-		item.mu.Unlock()
+		func() {
+			item.mu.Lock()
+			defer item.mu.Unlock() // also on a panic
+			err = item._ensure(0, item.info.Size)
+			item.completing = true // this is the upload which a close would queue
+		}()
 		err = errors.Join(err, item.Close(nil))
 	})
 	if obj != nil && err == nil && item._presentFrom(obj) {
