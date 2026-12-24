@@ -938,3 +938,25 @@ func TestDirModTimeRace(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestDirRenameOverDir(t *testing.T) {
+	r, vfs := newTestVFS(t)
+	features := r.Fremote.Features()
+	if features.DirMove == nil && features.Move == nil && features.Copy == nil {
+		t.Skip("can't rename directories")
+	}
+	ctx := context.Background()
+	from := r.WriteObject(ctx, "from/file", "new", t1)
+	to := r.WriteObject(ctx, "to/file", "old!", t2)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+
+	assert.Equal(t, ENOTEMPTY, root.Rename("from", "to", root))
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{from, to}, []string{"from", "to"}, r.Fremote.Precision())
+
+	_, err = root.Mkdir("empty")
+	require.NoError(t, err)
+	require.NoError(t, root.Rename("from", "empty", root))
+	from.Path = "empty/file"
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{from, to}, []string{"empty", "to"}, r.Fremote.Precision())
+}
