@@ -79,7 +79,7 @@ func (store *itemAdmissionStore) StoreUploadAdmission(ctx context.Context, state
 		state.RequestKey != "" && state.UploadID == ""
 	if state.Generation != previous.Generation ||
 		(previous.RequestKey != "" && (previous.RequestKey != state.RequestKey && !restart ||
-			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request))) ||
+			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request) && !restart)) ||
 		(previous.UploadID != "" && previous.UploadID != state.UploadID && !restart) {
 		return errors.New("vfs cache: conflicting upload admission")
 	}
@@ -878,7 +878,7 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		}
 		item.modified, item.info.Dirty, item.info.Conflict = true, true, false
 		item.info.ModTime = time.Now()
-		item.info.ATime = item.info.ModTime
+		item.info.ATime, item.info.Changed = item.info.ModTime, item.info.ModTime
 		if marker != "" && (marker == item.info.UploadGeneration || marker == mutationMarkerPending || begin) {
 			item.info.MutationMarker = ""
 			if journal := item.guardJournal; journal != nil {

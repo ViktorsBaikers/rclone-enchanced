@@ -811,6 +811,15 @@ func (a *uploadAdmission) SelectUploadID(ctx context.Context, uploadID string) e
 	return nil
 }
 
+// setPartSize makes the request that follows restart ask for parts of this size.
+func (a *uploadAdmission) setPartSize(size int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.request = cloneAdmissionRequest(a.request)
+	a.request.PreferredPartSize = size
+	a.durable.Request, _ = json.Marshal(a.request)
+}
+
 // restart makes the next attempt send the same request as a new one, because the
 // session ended has no file for it and never will. ended is the key of the
 // request if the server never told the name of the session.

@@ -2,6 +2,7 @@ package teldrive
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -528,8 +529,8 @@ func TestRetryPassAfterEndedSession(t *testing.T) {
 	}
 }
 
-// reformattingJournal refuses another request, and like the cache compares the
-// bytes, which are not the same in its file and in its memory.
+// reformattingJournal refuses another request for the same session, and like the
+// cache compares the bytes, which are not the same in its file and in its memory.
 type reformattingJournal struct{ b2AdmissionJournal }
 
 func (j *reformattingJournal) StoreUploadAdmission(ctx context.Context, state fs.UploadAdmissionState) error {
@@ -537,7 +538,8 @@ func (j *reformattingJournal) StoreUploadAdmission(ctx context.Context, state fs
 	if err != nil {
 		return err
 	}
-	if len(previous.Request) != 0 && string(previous.Request) != string(state.Request) {
+	restart := state.Ended != "" && state.Ended == cmp.Or(previous.UploadID, previous.RequestKey) && state.UploadID == ""
+	if len(previous.Request) != 0 && string(previous.Request) != string(state.Request) && !restart {
 		return errors.New("conflicting upload admission")
 	}
 	if state.Request, err = json.Marshal(state.Request); err != nil {
