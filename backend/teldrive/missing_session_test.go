@@ -3,10 +3,10 @@ package teldrive
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,40 +137,97 @@ func TestMissingSessionOtherAnswers(t *testing.T) {
 	})
 }
 
-// The write-back of a mount sends the file in the end, although its journal
-// names a session that is missing.
-func TestWriteBackAfterMissingSession(t *testing.T) {
+// writeBackMount returns a mount of s with an empty cache, and what starts it
+// again. The answer to its first upload is lost, and then change runs with the
+// lock of s.
+func writeBackMount(t *testing.T, s *wrapServer, change func()) (v *vfs.VFS, restart func() *vfs.VFS) {
 	cacheDir := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(t.TempDir()))
 	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
-	s := newWrapServer(t)
-	mount := func(ctx context.Context) *vfs.VFS {
-		opt := vfscommon.Opt
+	s.loseDone = func(int) bool {
+		s.loseDone = nil
+		change()
+		return true
+	}
+	mount := func() *vfs.VFS {
+		ctx, opt := wrapContext(t), vfscommon.Opt
 		opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(20*time.Millisecond)
 		return vfs.New(ctx, s.plain(ctx, "", false), &opt)
 	}
-	lost := make(chan struct{})
-	s.loseDone = func(int) bool {
-		delete(s.files, s.stored[0])
-		s.loseDone = nil
-		close(lost)
-		return true
+	v = mount()
+	t.Cleanup(func() { v.Shutdown() })
+	return v, func() *vfs.VFS {
+		v.Shutdown()
+		v = mount()
+		return v
 	}
-	v := mount(wrapContext(t))
-	data := bytes.Repeat([]byte("film"), tdhash.BlockSize/4)
-	fh, err := v.OpenFile("film", os.O_CREATE|os.O_WRONLY, 0o600)
-	require.NoError(t, err)
-	_, err = fh.Write(slices.Clone(data))
-	require.NoError(t, err)
-	require.NoError(t, fh.Close())
-	<-lost
-	v.Shutdown()
-	v = mount(wrapContext(t)) // rclone starts again
-	defer v.Shutdown()
-	assert.Eventually(t, func() bool {
+}
+
+func (s *wrapServer) eventually(name string, data []byte) {
+	s.t.Helper()
+	require.Eventually(s.t, func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		file := s.at("film")
+		file := s.at(name)
 		return file != nil && bytes.Equal(s.content[file.Id], data)
 	}, 20*time.Second, 20*time.Millisecond)
+}
+
+// The write-back of a mount sends the file in the end, although its journal
+// names a session that is missing.
+func TestWriteBackAfterMissingSession(t *testing.T) {
+	s := newWrapServer(t)
+	lost := make(chan struct{})
+	v, restart := writeBackMount(t, s, func() {
+		delete(s.files, s.stored[0])
+		close(lost)
+	})
+	data := bytes.Repeat([]byte("film"), tdhash.BlockSize/4)
+	require.NoError(t, v.WriteFile("film", data, 0o600))
+	<-lost
+	restart()
+	s.eventually("film", data)
+}
+
+// Another client has replaced the file of a mount before the mount knew that it
+// was stored. A rename in the mount leaves that file where it is, and a rename
+// of the folder, which moves it too, does not let the own file replace it.
+func TestWriteBackHeldRename(t *testing.T) {
+	own, other := []byte("own data"), []byte("newer")
+	for _, folder := range []bool{false, true} {
+		for _, early := range []bool{false, true} { // the mount starts again before the rename
+			t.Run(fmt.Sprintf("folder=%v/restart=%v", folder, early), func(t *testing.T) {
+				s := newWrapServer(t)
+				s.put("dir", 0, nil)
+				logged := captureLogs(t)
+				count := func() int { return strings.Count(strings.Join(logged(), "\n"), "upload held") }
+				v, restart := writeBackMount(t, s, func() { s.store(s.at("dir").Id, "film", time.Unix(1000, 0), other) })
+				require.NoError(t, v.WriteFile("dir/film", own, 0o600))
+				require.Eventually(t, func() bool { return count() == 1 }, 20*time.Second, 20*time.Millisecond)
+				id := s.stored[1]
+				if early {
+					v = restart()
+				}
+				if !folder {
+					require.NoError(t, v.Rename("dir/film", "dir/mine"))
+					got, err := v.ReadFile("dir/film")
+					require.NoError(t, err)
+					assert.Equal(t, other, got)
+					restart()
+					s.eventually("dir/mine", own)
+				} else {
+					require.NoError(t, v.Rename("dir", "dir2"))
+					v = restart()
+					before := count()
+					require.Eventually(t, func() bool { return count() > before }, 20*time.Second, 20*time.Millisecond)
+					got, err := v.ReadFile("dir2/film")
+					require.NoError(t, err)
+					assert.Equal(t, own, got)
+				}
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				assert.Equal(t, id, s.at(map[bool]string{false: "dir/film", true: "dir2/film"}[folder]).Id)
+			})
+		}
+	}
 }

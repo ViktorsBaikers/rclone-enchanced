@@ -310,6 +310,10 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 				return
 			}
 		}
+		if dir := s.files[body.ParentId]; body.ParentId != "" && (dir == nil || dir.Status != "active") {
+			apiErrorReply(w, http.StatusConflict, "upload_parent_unavailable")
+			return
+		}
 		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
 			ID: uuid.NewString(), ParentId: body.ParentId, Name: body.Name, ExpectedSize: body.Size, MimeType: body.MimeType,
 			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",

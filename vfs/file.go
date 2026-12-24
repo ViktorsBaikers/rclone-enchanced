@@ -255,7 +255,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	oldPendingRenameFun := f.pendingRenameFun
 	oldPath := f._cachePath()
 	newCacheName := f._fixCachePath(newName)
-	gone := f.gone
+	gone, oldLeaf := f.gone, f.leaf
 	f.mu.RUnlock()
 	if gone {
 		return ESTALE
@@ -299,7 +299,15 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		o := f.o
 		d := f.d
 		f.mu.RUnlock()
-		if o == nil && pause != nil {
+		var other fs.Object // keeps its name on the remote
+		conflict := pause != nil && d.vfs.cache.InConflict(oldPath)
+		if conflict {
+			o = nil
+			if other, err = d.Fs().NewObject(ctx, oldPath); err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+				fs.Errorf(f.Path(), "File.Rename error: %v", err)
+				return err
+			}
+		} else if o == nil && pause != nil {
 			if o, err = f.replacedObject(ctx, oldPath); err != nil {
 				fs.Errorf(f.Path(), "File.Rename error: %v", err)
 				return err
@@ -346,6 +354,9 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 				if err == nil || newObject != nil {
 					f.pendingRenameFun = nil
 				}
+				if err == nil && conflict {
+					f.o = nil
+				}
 				return err
 			}
 			if !delayed {
@@ -369,6 +380,9 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			}
 			// The changes of the file that was replaced must not follow.
 			d.vfs.cache.Remove(newPath)
+		}
+		if other != nil {
+			d.addObject(newFile(d, d.Path(), other, oldLeaf))
 		}
 		return nil
 	}

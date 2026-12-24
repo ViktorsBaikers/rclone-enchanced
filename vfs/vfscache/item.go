@@ -129,6 +129,7 @@ type Info struct {
 	UploadGuard      json.RawMessage `json:",omitempty"` // versioned guarded write journal
 	MutationMarker   string          `json:",omitempty"` // generation of in-flight local mutation
 	GuardHold        string          `json:",omitempty"` // sticky non-runnable reason
+	Conflict         bool            `json:",omitempty"` // the remote refused the changes, as it has another file with this name
 	MoveFrom         string          `json:",omitempty"` // in a record of a move only: names of the file
 	MoveTo           string          `json:",omitempty"`
 	MoveDir          bool            `json:",omitempty"` // the record is of a directory
@@ -1144,6 +1145,11 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 	f()
 }
 
+type nameTakenError struct{}
+
+func (nameTakenError) Error() string        { return "the remote has another file with this name" }
+func (nameTakenError) UploadConflict() bool { return true }
+
 // Store stores the local cache file to the remote object, returning
 // the new remote object. objOld is the old object if known.
 //
@@ -1261,11 +1267,29 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		ctx, ci = fs.AddConfig(fs.WithGuardedWriteIntent(ctx, journal.Intent))
 		ci.NameTransform = nil
 	}
-	o, name := item.o, item.name
+	name := item.name
+	if state, _ := item._admissionStateLocked(); item.info.Conflict && state.RequestKey == "" {
+		// A rename has dropped the request which the remote refused.
+		unlockMutexForCall(&item.mu, func() { _, err = item.c.fremote.NewObject(ctx, name) })
+		if err == nil {
+			return nameTakenError{}
+		} else if !errors.Is(err, fs.ErrorObjectNotFound) {
+			return fmt.Errorf("vfs cache: failed to look for another file with this name: %w", err)
+		} else if err = current(); err != nil {
+			return err
+		}
+	}
+	o := item.o
 	item.mayReplace = true // also if this fails or is canceled, the file can be on the remote
 	unlockMutexForCall(&item.mu, func() {
 		o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
 	})
+	if writeback.IsConflict(err) && !item.guardActive && !item.info.Conflict && item.info.UploadGeneration == generation {
+		item.info.Conflict = true
+		if saveErr := item._save(); saveErr != nil {
+			fs.Errorf(name, "vfs cache: failed to save an upload conflict: %v", saveErr)
+		}
+	}
 	if err := current(); err != nil {
 		return err
 	}
@@ -1323,7 +1347,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 
 	// Persist success before StoreFn, but keep the item ineligible for removal
 	// until the VFS callback returns.
-	item.info.Dirty, item.info.Distrusted = false, nil
+	item.info.Dirty, item.info.Distrusted, item.info.Conflict = false, nil, false
 	err = item._save()
 	diskFull := fserrors.IsErrNoSpace(err) && !item.guardActive
 	if diskFull {
