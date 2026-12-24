@@ -32,6 +32,13 @@ func killImage(t *testing.T) string {
 	return image
 }
 
+// copiedCache copies the cache directory like a backup or a move to another disk.
+func copiedCache(t *testing.T) string {
+	image := t.TempDir()
+	copyDir(t, config.GetCacheDir(), image)
+	return image
+}
+
 // moveRecordsTo makes the records of moves in image, a copy of the cache
 // directory, ones of the files in it. A copy is another file than the original.
 func moveRecordsTo(t *testing.T, image string) {
@@ -42,7 +49,7 @@ func moveRecordsTo(t *testing.T, image string) {
 	}
 	dir := filepath.Join(config.GetCacheDir(), "vfs")
 	require.NoError(t, filepath.WalkDir(dir, func(osPath string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
 			return err
 		}
 		id, err := dataID(osPath)
@@ -52,7 +59,14 @@ func moveRecordsTo(t *testing.T, image string) {
 		for _, record := range records {
 			body, err := os.ReadFile(record)
 			require.NoError(t, err)
-			body = bytes.ReplaceAll(body, []byte(`"MoveData": "`+id+`"`), []byte(`"MoveData": "`+copied+`"`))
+			if d.IsDir() {
+				number, _, _ := strings.Cut(id, " ")
+				copiedNumber, _, _ := strings.Cut(copied, " ")
+				body = bytes.ReplaceAll(body, []byte(`"MoveCache": "`+number+`"`), []byte(`"MoveCache": "`+copiedNumber+`"`))
+			}
+			for _, field := range []string{"MoveData", "MoveOver"} {
+				body = bytes.ReplaceAll(body, []byte(`"`+field+`": "`+id+`"`), []byte(`"`+field+`": "`+copied+`"`))
+			}
 			require.NoError(t, os.WriteFile(record, body, 0o600))
 		}
 		return nil
@@ -325,9 +339,11 @@ func TestKillWhileMovingOver(t *testing.T) {
 					type state struct{ cache, remote string }
 					var states []state
 					take := func() {
-						s := state{killImage(t), t.TempDir()}
-						copyDir(t, r.Fremote.Root(), s.remote)
-						states = append(states, s)
+						for _, image := range []string{killImage(t), copiedCache(t)} {
+							s := state{image, t.TempDir()}
+							copyDir(t, r.Fremote.Root(), s.remote)
+							states = append(states, s)
+						}
 					}
 					previous := fsync
 					fsync = func(f *os.File) error {
@@ -567,6 +583,144 @@ func TestKillAfterSecondRecord(t *testing.T) {
 		assert.Equal(t, "CHANGEDs of X", string(readItem(t, c, "doc")))
 		assert.Empty(t, keptData(t, image))
 	})
+}
+
+// If rclone is killed while a file is renamed and then the cache is copied, the
+// file has one of the names. If the copy lost the exact times, it can also be kept
+// aside.
+func TestCopyCacheAfterKill(t *testing.T) {
+	const contents, old = "contents that are only here", "old contents"
+	ctx := context.Background()
+	for _, target := range []string{"free", "clean", "changed", "same size and time"} {
+		for _, isNew := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, new %v", target, isNew), func(t *testing.T) {
+				r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+				write := func(name, remote, body string) {
+					var o fs.Object
+					if remote != "" {
+						r.WriteObject(ctx, name, remote, time.Now().Add(-time.Hour))
+						var err error
+						o, err = c.fremote.NewObject(ctx, name)
+						require.NoError(t, err)
+					}
+					item, _ := c.get(name)
+					require.NoError(t, item.Open(o))
+					if body != "" {
+						_, err := item.WriteAt([]byte(body), 0)
+						require.NoError(t, err)
+					} else {
+						_, err := item.ReadAt(make([]byte, len(remote)), 0)
+						require.NoError(t, err)
+					}
+					require.NoError(t, item.Close(nil))
+				}
+				write("A", map[bool]string{false: "remote A"}[isNew], contents)
+				same := target == "same size and time"
+				switch {
+				case same:
+					write("B", old, strings.ToUpper(contents))
+					now := time.Now()
+					require.NoError(t, os.Chtimes(c.toOSPath("A"), now, now))
+					require.NoError(t, os.Chtimes(c.toOSPath("B"), now, now))
+				case target == "changed":
+					write("B", old, "changed B")
+				case target == "clean":
+					write("B", old, "")
+				}
+
+				var images []string
+				previous := fsync
+				defer func() { fsync = previous }()
+				fsync = func(f *os.File) error {
+					images = append(images, copiedCache(t))
+					return previous(f)
+				}
+				require.NoError(t, c.Rename("A", "B", nil))
+				images = append(images, copiedCache(t))
+				fsync = previous
+
+				for i, image := range images {
+					for _, exact := range []bool{true, false} {
+						if !exact {
+							require.NoError(t, filepath.WalkDir(filepath.Join(image, "vfs"), func(osPath string, d os.DirEntry, err error) error {
+								if err != nil || d.IsDir() {
+									return err
+								}
+								day := time.Now().Truncate(24 * time.Hour)
+								return os.Chtimes(osPath, day, day)
+							}))
+						}
+						dir := t.TempDir()
+						copyDir(t, image, dir)
+						withImage(t, c, dir, func(c *Cache) {
+							var found []string
+							for _, name := range []string{"A", "B"} {
+								if c.has(name) {
+									found = append(found, string(readItem(t, c, name)))
+								}
+							}
+							if !exact || same {
+								found = append(found, keptData(t, dir)...)
+							}
+							assert.Contains(t, found, contents, "image %d of %d, exact %v", i+1, len(images), exact)
+							for _, item := range c.item {
+								if item.IsDirty() {
+									body := string(readItem(t, c, item.name))
+									assert.Contains(t, []string{contents, strings.ToUpper(contents), "changed Bnts"}, body)
+								}
+							}
+						})
+					}
+				}
+			})
+		}
+	}
+}
+
+// A record of a rename is not finished with another file of the same size and
+// time, as rclone 1.76.1 and a program that keeps times can leave it.
+func TestRecordOfReplacedFile(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("data moved %v", moved), func(t *testing.T) {
+			_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+			for name, body := range map[string]string{"A": "contents of A", "B": "contents of B, longer"} {
+				item, _ := c.get(name)
+				require.NoError(t, item.Open(nil))
+				_, err := item.WriteAt([]byte(body), 0)
+				require.NoError(t, err)
+				require.NoError(t, item.Close(nil))
+			}
+			item, _ := c.get("A")
+			item.mu.Lock()
+			_, err := item._recordMove("A", "B", false, nil)
+			item.mu.Unlock()
+			require.NoError(t, err)
+			image := killImage(t)
+			paths := map[string]string{}
+			for _, name := range []string{"A", "B"} {
+				paths[name] = filepath.Join(image, "vfs", strings.TrimPrefix(c.toOSPath(name), filepath.Join(config.GetCacheDir(), "vfs")))
+			}
+			fi, err := os.Stat(paths["A"])
+			require.NoError(t, err)
+			other := paths["A"] + ".other"
+			require.NoError(t, os.WriteFile(other, []byte("CONTENTS OF A"), 0o600))
+			require.NoError(t, os.Chtimes(other, fi.ModTime(), fi.ModTime()))
+			if moved {
+				require.NoError(t, os.Rename(other, paths["B"]))
+				require.NoError(t, os.Remove(paths["A"]))
+			} else {
+				require.NoError(t, os.Rename(other, paths["A"]))
+			}
+			withImage(t, c, image, func(c *Cache) {
+				if moved {
+					assert.Equal(t, []string{"CONTENTS OF A"}, keptData(t, image))
+					return
+				}
+				assert.Equal(t, "CONTENTS OF A", string(readItem(t, c, "A")))
+				assert.Equal(t, "contents of B, longer", string(readItem(t, c, "B")))
+			})
+		})
+	}
 }
 
 // silentFs does not answer lookups while it is silent.
@@ -877,4 +1031,83 @@ func TestKillWhileTruncatingAndAppending(t *testing.T) {
 		})
 	}
 	assert.Greater(t, short, 1)
+}
+
+// countingFs counts the lookups.
+type countingFs struct {
+	fs.Fs
+	lookups atomic.Int32
+}
+
+func (f *countingFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	f.lookups.Add(1)
+	return f.Fs.NewObject(ctx, remote)
+}
+
+// After the time limit of the start the remote is not asked for the other records,
+// as each request would first wait in the pacer.
+func TestNoLookupsAfterTimeLimit(t *testing.T) {
+	remote := &countingFs{}
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { remote.Fs = f; return remote }, 24*time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.hasMoved(ctx, Info{MoveFrom: "A", MoveTo: "B"})
+	require.ErrorIs(t, err, errMoveUnknown)
+	assert.Zero(t, remote.lookups.Load())
+}
+
+// A file that is removed while it is loaded again does not come back.
+func TestReloadOfRemovedFile(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("contents"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.addVirtual())
+	assert.Len(t, avInfos.get(), 1)
+	avInfos.reset()
+	c.Remove("f")
+	require.NoError(t, item.addVirtual()) // the open handle still has the data
+	assert.Empty(t, avInfos.get())
+	require.NoError(t, item.Close(nil))
+}
+
+// Cleaning the cache does not remove what is written to a file at that moment.
+func TestCleanWhileWriting(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	for i := range 5000 { // with a long queue its lock is held longer
+		c.writeback.Add(0, fmt.Sprintf("queued%d", i), 1, true, func(context.Context) error { return nil })
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(stop)
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				c.writeback.Queue()
+			}
+		}
+	})
+	for i := range 100 {
+		item, _ := c.get(fmt.Sprintf("f%d", i))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			item.RemoveNotInUse(0, false)
+		}()
+		time.Sleep(time.Duration(i) * time.Microsecond)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("contents"), 0)
+		require.NoError(t, err)
+		<-done
+		require.NoError(t, item.Close(nil))
+		require.True(t, item.IsDirty(), "file %d", i)
+		body, err := os.ReadFile(c.toOSPath(item.name))
+		require.NoError(t, err)
+		require.Equal(t, "contents", string(body))
+	}
 }

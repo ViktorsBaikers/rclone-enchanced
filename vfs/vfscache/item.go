@@ -134,6 +134,8 @@ type Info struct {
 	MoveDir          bool            `json:",omitempty"` // the record is of a directory
 	MoveCheck        bool            `json:",omitempty"` // the record is from before the file moved on the remote
 	MoveData         string          `json:",omitempty"` // dataID of the file at MoveFrom
+	MoveOver         string          `json:",omitempty"` // dataID of the file at MoveTo, if it has not moved there yet
+	MoveCache        string          `json:",omitempty"` // number of the cache directory, which a copy of the cache changes
 	// what the metadata was when the record was written, by name
 	MoveSaved map[string]savedState `json:",omitempty"`
 }
@@ -329,6 +331,11 @@ func (item *Item) load() (exists bool, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	exists, err = item.info.read(item.c.toOSPathMeta(item.name)) // No locking in Cache
+	if end, ok := item._sourceEnd(); ok && err == nil && item.info.Run == "" && item.info.Size < end && !item.c.guarded() {
+		// rclone 1.76.1 cuts the file and then saves its size, but not that it was cut.
+		size := item.info.Size
+		item.info.SourceEnd = &size
+	}
 	item.info.Run = ""
 	return exists, err
 }
@@ -345,6 +352,7 @@ func (info *Info) read(osPathMeta string) (exists bool, err error) {
 	decoder := json.NewDecoder(in)
 	err = decoder.Decode(info)
 	info.MoveFrom, info.MoveTo, info.MoveData, info.MoveSaved = "", "", "", nil
+	info.MoveOver, info.MoveCache = "", ""
 	if err != nil {
 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
 	}
@@ -1656,7 +1664,17 @@ func (item *Item) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// put the file into the directory listings
+	return item.addVirtual()
+}
+
+// addVirtual puts the file into the directory listings, unless it was removed.
+func (item *Item) addVirtual() error {
+	item.mu.Lock()
+	unlinked := item.unlinked
+	item.mu.Unlock()
+	if unlinked {
+		return nil
+	}
 	size, err := item.GetSize()
 	if err != nil {
 		return fmt.Errorf("reload: failed to read size: %w", err)
@@ -1692,6 +1710,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 			// OK
 		}
 	} else {
+		if err := item._dropUnproven(o); err != nil {
+			return err
+		}
 		remoteFingerprint := fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint)
 		fs.Debugf(item.name, "vfs cache: checking remote fingerprint %q against cached fingerprint %q", remoteFingerprint, item.info.Fingerprint)
 		if item.info.Fingerprint != "" {
@@ -1723,12 +1744,36 @@ func (item *Item) _checkObject(o fs.Object) error {
 	}
 	item.o = o
 
-	err := item._truncateToCurrentSize()
+	var err error
+	if o != nil && o.Size() >= 0 && !item.info.Dirty && item.opens == 0 {
+		err = item._truncate(o.Size()) // the data file can have another size
+	} else {
+		err = item._truncateToCurrentSize()
+	}
 	if err != nil {
 		return fmt.Errorf("vfs cache item: open truncate failed: %w", err)
 	}
 
 	return nil
+}
+
+// _dropUnproven makes an item without unsent changes forget its data unless that
+// is known to be of a version of the remote file. rclone 1.76.1 can leave an empty
+// data file without a fingerprint for a file which it uploaded.
+//
+// Call with the lock held.
+func (item *Item) _dropUnproven(o fs.Object) error {
+	if item.info.Dirty || item.opens != 0 {
+		return nil
+	}
+	fi, err := item._stat()
+	if err != nil || item.info.Fingerprint != "" && (o.Size() < 0 || fi.Size() == o.Size()) {
+		return nil
+	}
+	fs.Infof(item.name, "vfs cache: not using %d bytes of cached data which may not be those of the remote file", fi.Size())
+	item._removeMeta("the data is not proven") // first, or a kill could leave it for the new size
+	item.info.clean()
+	return item._truncate(0) // in place, as it is still open in the grace period
 }
 
 // WrittenBack checks to see if the item has been written back or not
@@ -1789,10 +1834,13 @@ func (item *Item) _removeMeta(reason string) {
 //
 // call with lock held
 func (item *Item) _remove(reason string) (wasWriting bool) {
-	// Cancel writeback, if any
-	item.mu.Unlock()
-	wasWriting = item.c.writeback.Remove(item.writeBackID)
-	item.mu.Lock()
+	// Cancel writeback, if any. A clean item has none, and without the lock a
+	// program could write to it, and its changes would go.
+	if item.info.Dirty {
+		item.mu.Unlock()
+		wasWriting = item.c.writeback.Remove(item.writeBackID)
+		item.mu.Lock()
+	}
 	item.info.clean()
 	item._removeFile(reason)
 	item._removeMeta(reason)
@@ -2275,7 +2323,7 @@ func (item *Item) _setModTime(modTime time.Time) {
 func (item *Item) setModTime(modTime time.Time) {
 	// defer log.Trace(item.name, "modTime=%v", modTime)("")
 	item.mu.Lock()
-	item._setObject(item.o)
+	item._setObject(item.o, false)
 	item._setModTime(modTime)
 	item.info.ModTime = modTime
 	err := item._save()
@@ -2584,7 +2632,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		return errUnlinked
 	}
 	if name == newName {
-		item._setObject(newObj)
+		item._setObject(newObj, true)
 		item.mu.Unlock()
 		return commit(func() error { return nil })
 	}
@@ -2608,7 +2656,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen, oldMayReplace := item.admissionErr, item.admissionFrozen, item.mayReplace
 	overwrites = overwrites || newObj == nil && item._replacesRemote() // moved with its folder
-	item._setObject(newObj)
+	item._setObject(newObj, true)
 	if item.info.Dirty {
 		item._newUploadGeneration()
 		item.mayReplace = item.mayReplace || overwrites
@@ -2820,7 +2868,7 @@ func (item *Item) _finishMove(name, record string, sync bool, saves int) {
 	if item.saves != saves { // a write that was running saved more ranges
 		info := item.info
 		if err = item.c.fillRecord(&info, name, item.name); err == nil {
-			info.MoveData, err = dataID(item.c.toOSPath(item.name)) // it has moved
+			info.MoveData, info.MoveOver = info.MoveOver, "" // it has moved
 		}
 		var tmp string
 		if err == nil {

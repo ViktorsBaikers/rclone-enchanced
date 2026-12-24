@@ -104,23 +104,29 @@ func (item *Item) _sourceEnd() (end int64, ok bool) {
 	return size, ok
 }
 
-// _setObject sets the object after its name or modification time changed. The
-// fingerprint changes too, but not to the one of other content.
+// _setObject sets the object after its name or, if moved is false, its
+// modification time changed. The fingerprint changes too, but not to the one of
+// other content.
 //
 // Call with the lock held.
-func (item *Item) _setObject(o fs.Object) {
+func (item *Item) _setObject(o fs.Object, moved bool) {
 	item.o = o
 	if o == nil {
 		return
 	}
 	fingerprint := fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint)
-	if item.info.Dirty && item.info.Fingerprint != "" {
-		size, _, hash := splitFingerprint(item.info.Fingerprint)
-		newSize, _, newHash := splitFingerprint(fingerprint)
+	if item.info.Fingerprint != "" {
+		size, modTime, hash := splitFingerprint(item.info.Fingerprint)
+		newSize, newModTime, newHash := splitFingerprint(fingerprint)
 		if size != newSize || hash != "" && newHash != "" && hash != newHash {
 			return
 		}
-	} else if item.info.Dirty && !item.guardActive {
+		if moved && !item.info.Dirty && (hash == "" || newHash == "") && modTime != newModTime {
+			return // it can be another version of the same size
+		}
+	} else if !item.info.Dirty {
+		return // nothing is known of the data
+	} else if !item.guardActive {
 		item.info.SourceEnd = new(int64) // a file made here
 	}
 	item.info.Fingerprint = fingerprint

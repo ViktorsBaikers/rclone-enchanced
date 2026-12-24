@@ -8,7 +8,8 @@ import (
 	"syscall"
 )
 
-// dataID identifies the file at osPath whatever name it gets.
+// dataID identifies the file at osPath whatever name it gets. A copy of the file
+// has another number, but the same size and time.
 func dataID(osPath string) (string, error) {
 	fi, err := os.Stat(osPath)
 	if os.IsNotExist(err) {
@@ -16,5 +17,5 @@ func dataID(osPath string) (string, error) {
 	} else if err != nil {
 		return "", err
 	}
-	return fmt.Sprint(fi.Sys().(*syscall.Stat_t).Ino), nil
+	return fmt.Sprint(fi.Sys().(*syscall.Stat_t).Ino, fi.Size(), fi.ModTime().UnixNano()), nil
 }

@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -96,6 +97,10 @@ func (c *Cache) fillRecord(info *Info, from, to string, names ...string) (err er
 	if info.MoveData, err = dataID(c.toOSPath(from)); err != nil {
 		return fmt.Errorf("vfs cache: failed to record a move: %w", err)
 	}
+	if info.MoveOver, err = dataID(c.toOSPath(to)); err != nil {
+		return fmt.Errorf("vfs cache: failed to record a move: %w", err)
+	}
+	info.MoveCache = c.number()
 	info.MoveFrom, info.MoveTo, info.MoveSaved = from, to, make(map[string]savedState)
 	for _, name := range append(names, from, to) {
 		var saved Info
@@ -124,6 +129,34 @@ func (c *Cache) ignoreRecord(record string, info Info) error {
 
 // noData is the dataID of no file.
 const noData = "none"
+
+// number identifies the cache directory, "" if that is not known.
+func (c *Cache) number() string {
+	id, err := dataID(c.root)
+	if err != nil {
+		return ""
+	}
+	number, _, _ := strings.Cut(id, " ")
+	return number
+}
+
+// wasCopied reports whether the cache was copied since the record in info was
+// written, so that all files have new numbers.
+func (c *Cache) wasCopied(info Info) bool {
+	number := c.number()
+	return number != "" && info.MoveCache != "" && number != info.MoveCache
+}
+
+// sameData reports whether two dataIDs are of the same file. In a copy of the
+// cache its size and time tell that.
+func sameData(a, b string, copied bool) bool {
+	numberA, statA, _ := strings.Cut(a, " ")
+	numberB, statB, _ := strings.Cut(b, " ")
+	if copied {
+		return statA == statB && (statA != "" || a == b)
+	}
+	return numberA == numberB
+}
 
 // recordSaved writes the record of a move of a saved item, over the one at
 // record if that is set. It returns "" if there is no such item.
@@ -290,7 +323,7 @@ func (c *Cache) checkRemoteMove(ctx context.Context, record string, info Info) (
 	case moved:
 		if fromID, err := dataID(c.toOSPath(from)); err != nil {
 			return false, err
-		} else if fromID != info.MoveData && info.MoveData != noData || !c.sameFile(info, from) {
+		} else if !sameData(fromID, info.MoveData, c.wasCopied(info)) && info.MoveData != noData || !c.sameFile(info, from) {
 			if info.Dirty { // what moved is an old version of something that is gone
 				return false, c.ignoreRecord(record, info)
 			}
@@ -312,6 +345,9 @@ func (c *Cache) checkRemoteMove(ctx context.Context, record string, info Info) (
 // hasMoved reports whether the file of a record from RecordMove has its new name
 // on the remote. It moves the file if nothing has that name any more.
 func (c *Cache) hasMoved(ctx context.Context, info Info) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, moveUnknown(err) // the pacer would wait before the request fails
+	}
 	src, err := c.fremote.NewObject(ctx, info.MoveFrom)
 	if err == nil {
 		// The file with the new name is deleted before the move. Go on if that
