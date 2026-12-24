@@ -317,6 +317,11 @@ func (cr *parallel) Read(p []byte) (n int, err error) {
 	}
 
 	for n < len(p) {
+		// Only a read with nothing else to give may start a stream at the limit
+		if limit := cr.limit.Load(); n > 0 && len(cr.streams) == 0 && limit > 0 && cr.endStream >= limit {
+			return n, nil
+		}
+
 		// Make sure we have the correct number of streams open
 		err = cr._open()
 		if err != nil {
@@ -368,7 +373,7 @@ func (cr *parallel) Close() error {
 // Limit stops the reader from starting streams at or after offset ahead of a
 // read which needs them. It may be called at any time.
 func (cr *parallel) Limit(offset int64) {
-	cr.limit.Store(offset)
+	cr.limit.Store(max(offset, 1)) // 0 is no limit
 }
 
 // Asked returns the end of what has been asked for. It may be called at any

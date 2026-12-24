@@ -19,3 +19,9 @@ func dataID(osPath string) (string, error) {
 	}
 	return fmt.Sprint(fi.Sys().(*syscall.Stat_t).Ino, fi.Size(), fi.ModTime().UnixNano()), nil
 }
+
+// sizeOnDisk returns what the file takes on the disk, which is less than its
+// size if it has holes.
+func sizeOnDisk(fi os.FileInfo) int64 {
+	return min(fi.Size(), int64(fi.Sys().(*syscall.Stat_t).Blocks)*512) //nolint:unconvert // not int64 everywhere
+}

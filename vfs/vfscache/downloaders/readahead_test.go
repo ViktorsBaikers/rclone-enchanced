@@ -472,3 +472,45 @@ func TestPauseEndsTheReadAhead(t *testing.T) {
 		}
 	}
 }
+
+// A downloader that waits for a reader has asked for nothing that it would throw
+// away if nobody comes: the next read goes on where the cache ends.
+func TestNothingIsAskedForTwice(t *testing.T) {
+	const look = 5*mib + 100
+	for _, streams := range []int{2, 4} {
+		t.Run(fmt.Sprintf("%d streams", streams), func(t *testing.T) {
+			inFilm(t, streams, func(item *testItem, dls *Downloaders, asked func() ([]int64, int)) {
+				require.NoError(t, dls.Download(ranges.Range{Pos: look, Size: 128 * 1024}))
+				least := max(int64(fs.GetConfig(context.Background()).BufferSize), int64(streams)*4*mib)
+				assert.Equal(t, (look+128*1024+least)/(4*mib)*4*mib+4*mib, look+item.ahead(look), "a short look")
+				all, _ := asked()
+				for pos := int64(look); pos < item.size; pos += 40 * mib {
+					// The player reads in bursts, between which the downloader ends.
+					for p := pos; p < min(pos+40*mib, item.size); p += 128 * 1024 {
+						require.NoError(t, dls.Download(ranges.Range{Pos: p, Size: 128 * 1024}))
+					}
+					item.ahead(pos)
+					starts, _ := asked()
+					all = append(all, starts...)
+				}
+				slices.Sort(all)
+				want := []int64{look}
+				for pos := int64(8 * mib); pos < item.size; pos += 4 * mib {
+					want = append(want, pos)
+				}
+				assert.Equal(t, want, all)
+			})
+		})
+	}
+}
+
+// A file that is closed before the first request for it is not loaded to its end.
+func TestPauseBeforeTheFirstRequest(t *testing.T) {
+	inFilm(t, 4, func(item *testItem, dls *Downloaders, asked func() ([]int64, int)) {
+		require.NoError(t, dls.EnsureDownloader(ranges.Range{Pos: 0, Size: mib}))
+		dls.Pause(time.Now())
+		item.ahead(0)
+		starts, _ := asked()
+		assert.LessOrEqual(t, len(starts), 4)
+	})
+}

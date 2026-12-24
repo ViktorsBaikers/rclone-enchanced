@@ -865,6 +865,7 @@ func (c *Cache) Wait() {
 	c.mu.Unlock()
 	for _, item := range items {
 		item.endGrace()
+		item.saveRead()
 	}
 }
 
@@ -1802,7 +1803,7 @@ func (c *Cache) guarded() bool {
 	return ok && guard.GuardedWriteEnabled()
 }
 
-// usedByPreserved returns the size of the data files that are kept aside. They
+// usedByPreserved returns what the data files that are kept aside take on the disk. They
 // can be the only copy of a change, so only a person removes them.
 func (c *Cache) usedByPreserved() (used int64) {
 	c.preservedMu.Lock()
@@ -1812,7 +1813,7 @@ func (c *Cache) usedByPreserved() (used int64) {
 		if os.IsNotExist(err) {
 			delete(c.preserved, osPath)
 		} else if err == nil && fi.Mode().IsRegular() {
-			used += fi.Size()
+			used += sizeOnDisk(fi)
 		}
 	}
 	return used
@@ -1828,7 +1829,7 @@ func (c *Cache) logPreserved() {
 			rel = osPath
 		}
 		name := keptUnreadableName.ReplaceAllString(filepath.ToSlash(rel), "")
-		fs.Errorf(name, "vfs cache: data which may hold changes that were not uploaded is kept until you move or delete it: %q", osPath)
+		fs.Errorf(name, "vfs cache: cached data without usable metadata is kept until you move or delete it. Delete it if the remote has the file as you want it, else check it, as parts can be missing: %q", osPath)
 	}
 }
 
@@ -1890,13 +1891,17 @@ func (c *Cache) clean(kicked bool) {
 	// Stats
 	c.mu.Lock()
 	newItems, newUsed := len(c.item), fs.SizeSuffix(c.used)
-	totalInUse := 0
+	var inUse []*Item
 	for _, item := range c.item {
 		if item.inUse() {
-			totalInUse++
+			inUse = append(inUse, item)
 		}
 	}
 	c.mu.Unlock()
+	totalInUse := len(inUse)
+	for _, item := range inUse {
+		item.saveRead()
+	}
 	uploadsInProgress, uploadsQueued := c.writeback.Stats()
 
 	stats := fmt.Sprintf("objects %d (was %d) in use %d, to upload %d, uploading %d, total size %v (was %v)",

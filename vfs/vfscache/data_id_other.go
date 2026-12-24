@@ -13,3 +13,8 @@ func dataID(osPath string) (string, error) {
 	}
 	return "some", nil
 }
+
+// sizeOnDisk returns the size of the file, as its holes are not known here.
+func sizeOnDisk(fi os.FileInfo) int64 {
+	return fi.Size()
+}

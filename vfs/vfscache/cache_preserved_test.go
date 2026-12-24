@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -105,4 +106,41 @@ func TestPreservedFilesSurviveQuotaPurge(t *testing.T) {
 	c.purgeOld(0)
 	assert.FileExists(t, p)
 	assert.Equal(t, int64(100), c.updateUsed())
+}
+
+// A power cut can leave the first metadata of a film empty. What is kept aside
+// then counts with what is on the disk, not with the length of the film.
+func TestKeptFilmCountsWhatIsOnTheDisk(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("the size on the disk is not known here")
+	}
+	const filmSize, watchedSize = 64 << 20, 100 << 10
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 0)
+	ctx := context.Background()
+	r.WriteObject(ctx, "film.bin", strings.Repeat("f", filmSize), time.Now())
+	r.WriteObject(ctx, "watched.bin", strings.Repeat("w", watchedSize), time.Now())
+	require.NoError(t, os.MkdirAll(c.root, 0o700))
+	require.NoError(t, os.WriteFile(c.toOSPath("film.bin"), []byte(strings.Repeat("f", 4096)), 0o600))
+	require.NoError(t, os.Truncate(c.toOSPath("film.bin"), filmSize))
+	require.NoError(t, os.WriteFile(c.toOSPathMeta("film.bin"), nil, 0o600))
+	logs := captureErrors(t)
+	require.NoError(t, c.reload(ctx))
+	kept := keptUnreadable(t, c, "film.bin")
+	require.Len(t, kept, 1)
+	assert.Zero(t, logs.count("unsent"), "a copy of the remote file is not called a change")
+	assert.Equal(t, 1, logs.count("delete it, unless you changed the file"))
+
+	obj, err := r.Fremote.NewObject(ctx, "watched.bin")
+	require.NoError(t, err)
+	item, _ := c.get("watched.bin")
+	require.NoError(t, item.Open(obj))
+	_, err = item.ReadAt(make([]byte, watchedSize), 0)
+	require.NoError(t, err)
+	c.opt.CacheMaxSize = 32 << 20
+	assert.Less(t, c.updateUsed(), int64(1<<20))
+	c.purgeOverQuota()
+	c.purgeClean()
+	assert.Equal(t, int64(watchedSize), item.getDiskSize(), "a file that is watched keeps its parts")
+	require.NoError(t, item.Close(nil))
+	assert.FileExists(t, kept[0])
 }
