@@ -70,6 +70,9 @@ type wrapServer struct {
 	onDone       func()                       // runs before the answer to a completion
 	onGet        func(session int)            // runs before a session is read, without the lock
 	onPart       func(session, part int)      // runs after a part was received, without the lock
+	onDelete     func(session int) int        // runs before a session ends; status sent instead, 0 for none
+	afterDelete  func()                       // runs before the answer to a session that ended, without the lock
+	failGet      string                       // 503 for a read of "session" or its "parts"
 	preferred    bool                         // sessions get the part size that the client asks for
 	requests     []string                     // method and path of each request
 }
@@ -322,12 +325,24 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return
 		}
+		if s.failGet == "session" {
+			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
+		if session.State == "overdue" {
+			apiErrorReply(w, http.StatusGone, "upload_expired")
+			return
+		}
 		if session.State == "changed" {
 			apiErrorReply(w, http.StatusConflict, "upload_destination_changed")
 			return
 		}
 		_ = json.NewEncoder(w).Encode(session.UploadSession)
 	case r.Method == http.MethodGet:
+		if s.failGet == "parts" {
+			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
 		s.resumed++
 		page := api.UploadPartPage{Items: []api.UploadPart{}}
 		for part, data := range session.parts {
@@ -404,7 +419,27 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		w.Header().Set("Location", "/files/"+session.FileId)
 		_ = json.NewEncoder(w).Encode(s.files[session.FileId])
 	case r.Method == http.MethodDelete:
-		session.State = "aborted"
+		if s.onDelete != nil {
+			if status := s.onDelete(number); status != 0 {
+				apiErrorReply(w, status, "unavailable")
+				return
+			}
+		}
+		switch session.State {
+		case "completed":
+			apiErrorReply(w, http.StatusConflict, "upload_invalid_state")
+			return
+		case "overdue":
+			apiErrorReply(w, http.StatusGone, "upload_expired")
+			return
+		case "open":
+			session.State = "aborted"
+		}
+		if s.afterDelete != nil {
+			s.mu.Unlock()
+			s.afterDelete()
+			s.mu.Lock()
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

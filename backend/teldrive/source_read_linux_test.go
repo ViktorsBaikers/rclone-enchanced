@@ -327,6 +327,12 @@ func TestUploadUnknownSize(t *testing.T) {
 // The mount uploads a cached file while somebody writes to it: the mixed bytes
 // are never published, and the new content is uploaded afterwards.
 func TestWriteBackOfFileInUse(t *testing.T) {
+	for _, restored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("time restored=%t", restored), func(t *testing.T) { writeBackOfFileInUse(t, restored) })
+	}
+}
+
+func writeBackOfFileInUse(t *testing.T, restored bool) {
 	cacheDir := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(t.TempDir()))
 	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
@@ -357,6 +363,9 @@ func TestWriteBackOfFileInUse(t *testing.T) {
 			go func() {
 				time.Sleep(time.Second) // the upload goes on for a while with the writer still there
 				assert.NoError(t, fh.Close())
+				if restored { // the parts sent before belong to a file with the same size and time
+					assert.NoError(t, v.Chtimes("film", time.Unix(1000, 0), time.Unix(1000, 0)))
+				}
 			}()
 		})
 	}

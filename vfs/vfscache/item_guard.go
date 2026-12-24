@@ -74,10 +74,12 @@ func (store *itemAdmissionStore) StoreUploadAdmission(ctx context.Context, state
 	if err != nil {
 		return err
 	}
+	restart := !item.guardActive && state.Ended != "" && state.Ended == previous.UploadID &&
+		state.RequestKey != "" && state.UploadID == ""
 	if state.Generation != previous.Generation ||
-		(previous.RequestKey != "" && (previous.RequestKey != state.RequestKey ||
+		(previous.RequestKey != "" && (previous.RequestKey != state.RequestKey && !restart ||
 			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request))) ||
-		(previous.UploadID != "" && previous.UploadID != state.UploadID) {
+		(previous.UploadID != "" && previous.UploadID != state.UploadID && !restart) {
 		return errors.New("vfs cache: conflicting upload admission")
 	}
 	body, err := json.Marshal(state)

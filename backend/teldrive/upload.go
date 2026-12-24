@@ -2,6 +2,7 @@
 package teldrive
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -61,6 +62,8 @@ type uploadInfo struct {
 	chunkSizes      map[int]int64
 	hashInvalid     bool
 	started         time.Time
+	differs         sync.Mutex // held while the session ends because of differsErr
+	differsErr      error      // the first stored part that differs from the source
 }
 
 type objectChunkWriter struct {
@@ -75,6 +78,10 @@ func (w *objectChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, rea
 			info.blockMu.Lock()
 			info.hashInvalid = true
 			info.blockMu.Unlock()
+			// The server refuses the other parts once the session has ended.
+			info.differs.Lock()
+			err = cmp.Or(info.differsErr, err)
+			info.differs.Unlock()
 		}
 	}()
 	if info.chunkSize <= 0 || chunkNumber < 0 || int64(chunkNumber) >= math.MaxInt32 || int64(chunkNumber) > math.MaxInt64/info.chunkSize {
@@ -112,7 +119,7 @@ func (w *objectChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, rea
 		}
 		blocks = h.(interface{ BlockHashes() []byte }).BlockHashes()
 		if stored.size != size || !validPartChecksum(stored.checksum) || !strings.EqualFold(stored.checksum, hex.EncodeToString(tdhash.SumBlockHashes(blocks))) {
-			return 0, fmt.Errorf("stored upload part %d does not match source", chunkNumber+1)
+			return 0, w.o.storedPartDiffers(ctx, info, chunkNumber+1)
 		}
 		if info.expectedSize >= 0 {
 			var accountErr error
@@ -184,22 +191,72 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 		admitted, err := w.o.fs.reconcileAdmissionEntry(cleanupCtx, info.admission)
 		known = !admitted && err == nil
 	}
-	opts := rest.Opts{
-		Method:     http.MethodDelete,
-		Path:       "/api/v1/uploads/" + url.PathEscape(info.uploadID),
-		NoResponse: true,
-	}
-	err := w.o.fs.pacer.CallRetryAfter(cleanupCtx, func() (bool, error) {
-		resp, err := w.o.fs.srv.Call(cleanupCtx, &opts)
-		if resp != nil && (resp.StatusCode == http.StatusNotFound && errors.Is(err, fs.ErrorObjectNotFound) || resp.StatusCode == http.StatusConflict) {
-			return false, nil
-		}
-		return shouldRetry(cleanupCtx, resp, err)
-	})
+	_, err := w.o.endUploadSession(cleanupCtx, info.uploadID)
 	if err == nil && known {
 		info.admission.finish(false)
 	}
 	return err
+}
+
+// endUploadSession aborts a session, so that the server deletes its parts.
+// ended reports that it has not stored a file and can not do so any more.
+func (o *Object) endUploadSession(ctx context.Context, uploadID string) (ended bool, err error) {
+	opts := rest.Opts{
+		Method:     http.MethodDelete,
+		Path:       "/api/v1/uploads/" + url.PathEscape(uploadID),
+		NoResponse: true,
+	}
+	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		resp, err := o.fs.srv.Call(ctx, &opts)
+		if resp != nil && (resp.StatusCode == http.StatusNotFound && errors.Is(err, fs.ErrorObjectNotFound) || resp.StatusCode == http.StatusConflict) {
+			return false, nil
+		}
+		ended = err == nil || sessionHasEnded(err)
+		if ended {
+			return false, nil
+		}
+		return shouldRetry(ctx, resp, err)
+	})
+	return ended, err
+}
+
+// restartUpload ends the session of admission, so that its next request begins
+// a new one. Only the server can tell that no completion has won meanwhile.
+func (o *Object) restartUpload(ctx context.Context, admission *uploadAdmission, uploadID, why string) error {
+	ended, err := o.endUploadSession(ctx, uploadID)
+	if err == nil && !ended {
+		err = errAdmissionUnresolved
+	}
+	if err != nil {
+		return err
+	}
+	if err := admission.restart(ctx, uploadID); err != nil {
+		return err
+	}
+	fs.Logf(o.fs, "upload session %s %s: all parts are sent again in a new session", uploadID, why)
+	return nil
+}
+
+// storedPartDiffers returns the error for a stored part that is not that of the
+// source, which has changed since. No attempt can use the session any more, so
+// it ends, and the next attempt begins a new one.
+func (o *Object) storedPartDiffers(ctx context.Context, info *uploadInfo, partNo int) error {
+	err := fmt.Errorf("stored upload part %d does not match source", partNo)
+	if info.admission == nil || info.guarded != nil || info.completed || info.admission.completing() ||
+		info.expectedSize < 0 && info.admission.shared() { // another stream can still use the session
+		return err
+	}
+	info.differs.Lock()
+	defer info.differs.Unlock()
+	if info.differsErr != nil {
+		return info.differsErr
+	}
+	if endErr := o.restartUpload(ctx, info.admission, info.uploadID, fmt.Sprintf("ended because its part %d differs from the source", partNo)); endErr != nil {
+		info.differsErr = fmt.Errorf("%w, and its session did not end: %w", err, endErr)
+	} else {
+		info.differsErr = fserrors.RetryError(fmt.Errorf("%w: its session has ended", err))
+	}
+	return info.differsErr
 }
 
 // prepareUpload selects or creates the session of an upload that sends one part
@@ -280,12 +337,18 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 	leaf, directoryID := o.fs.opt.Enc.ToStandardName(request.Name), parentIDOrRoot(request.ParentId)
 	if selected.uploadID != "" {
 		info, err := o.selectedUploadInfo(ctx, selected.uploadID, *request, leaf, directoryID, admission)
-		if err != nil {
+		if err == nil {
+			info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
+			fs.Debugf(o.fs, "upload session resumed: session %s, stored parts %d", info.uploadID, len(info.storedParts))
+			return info, nil
+		}
+		if !sessionHasEnded(err) || admission.completing() {
 			return nil, err
 		}
-		info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
-		fs.Debugf(o.fs, "upload session resumed: session %s, stored parts %d", info.uploadID, len(info.storedParts))
-		return info, nil
+		if err := o.restartUpload(ctx, admission, selected.uploadID, "has ended"); err != nil {
+			return nil, err
+		}
+		selected, fresh = admission.snapshot(), true
 	}
 	opts := rest.Opts{
 		Method: http.MethodPost, Path: "/api/v1/uploads",
@@ -406,6 +469,9 @@ func (o *Object) selectedUploadInfo(ctx context.Context, uploadID string, reques
 	}
 	if admission.selectionVersion() != version {
 		return nil, errAdmissionUnresolved
+	}
+	if session.State == "aborted" || session.State == "expired" {
+		return nil, errSessionEnded
 	}
 	if session.State != "open" && session.State != "completed" {
 		return nil, errAdmissionUnresolved
@@ -665,7 +731,7 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 			}
 			blocks := h.(interface{ BlockHashes() []byte }).BlockHashes()
 			if stored.size != partSize || !validPartChecksum(stored.checksum) || !strings.EqualFold(stored.checksum, hex.EncodeToString(tdhash.SumBlockHashes(blocks))) {
-				return nil, fmt.Errorf("stored upload part %d does not match source", partNo)
+				return nil, o.storedPartDiffers(ctx, info, int(partNo))
 			}
 			info.addBlockHashes(int(partNo-1), consumed, partSize, blocks)
 			consumed += partSize

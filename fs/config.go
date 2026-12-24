@@ -837,6 +837,7 @@ type UploadAdmissionState struct {
 	IntentFingerprint string
 	Request           json.RawMessage `json:",omitempty"`
 	UploadID          string
+	Ended             string `json:"-"` // UploadID that this state replaces: it ended without a file
 }
 
 // UploadAdmissionStore durably compares and saves one dirty generation.
