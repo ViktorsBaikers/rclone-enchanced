@@ -118,6 +118,27 @@ func TestBufferSizeIsReadAheadForParallelStreams(t *testing.T) {
 	})
 }
 
+// All streams work from the first read on, also if they are more than fit into
+// --buffer-size.
+func TestAllStreamsFromTheFirstRead(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	defer func(size fs.SizeSuffix) { ci.BufferSize = size }(ci.BufferSize)
+	for _, ci.BufferSize = range []fs.SizeSuffix{0, 16 * mib} {
+		for _, streams := range []int{2, 4, 16} {
+			t.Run(fmt.Sprintf("%d streams/buffer %v", streams, ci.BufferSize), func(t *testing.T) {
+				inFilm(t, streams, func(item *testItem, dls *Downloaders, asked func() ([]int64, int)) {
+					dls.opt.ReadAhead = 0
+					require.NoError(t, dls.Download(ranges.Range{Pos: 0, Size: 128 * 1024}))
+					item.ahead(0)
+					starts, together := asked()
+					assert.Equal(t, streams, together)
+					assert.LessOrEqual(t, len(starts), max(streams, int(ci.BufferSize/(4*mib)))+1)
+				})
+			})
+		}
+	}
+}
+
 // After a jump the download of the old place must not keep its share of a full
 // line from the reader who waits at the new one.
 func TestAbandonedReadAheadMakesRoom(t *testing.T) {
