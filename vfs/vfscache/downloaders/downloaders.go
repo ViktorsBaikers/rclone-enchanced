@@ -837,9 +837,12 @@ func (dl *downloader) write(p []byte) (n int, err error) {
 	}()
 
 	dl.mu.Lock()
+	offset := dl.offset
+	dl.mu.Unlock()
+	// Without the lock, as readers need it for the parts that are cached, too.
+	n, skipped, err := dl.dls.item.WriteAtNoOverwrite(p, offset)
+	dl.mu.Lock()
 	defer dl.mu.Unlock()
-
-	n, skipped, err := dl.dls.item.WriteAtNoOverwrite(p, dl.offset)
 	if err != nil {
 		dl.writeErr = err
 	}
