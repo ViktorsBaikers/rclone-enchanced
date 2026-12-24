@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest/mockobject"
@@ -68,4 +69,38 @@ func TestParallelRangesStartOnChunks(t *testing.T) {
 			require.NoError(t, cr.Close())
 		})
 	}
+}
+
+// Behind its limit a reader starts a stream only for a read, never ahead of it.
+func TestParallelLimit(t *testing.T) {
+	const chunk = multipart.BufferSize
+	content := makeContent(t, 8*chunk)
+	o := &recordingObject{Object: mockobject.New("film").WithContent(content, mockobject.SeekModeNone)}
+	cr := newParallel(context.Background(), o, chunk, 4).(*parallel)
+	defer func() { require.NoError(t, cr.Close()) }()
+	got := make([]byte, 0, len(content))
+	read := func(n int) {
+		buf := make([]byte, n)
+		_, err := io.ReadFull(cr, buf)
+		require.NoError(t, err)
+		got = append(got, buf...)
+	}
+	opened := func(want int) {
+		t.Helper()
+		assert.Eventually(t, func() bool { return len(o.opened()) == want }, 5*time.Second, time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
+		assert.Len(t, o.opened(), want)
+	}
+	cr.Limit(chunk)
+	read(10)
+	opened(1)
+	cr.Limit(chunk + 1)
+	read(10)
+	opened(2)
+	read(3*chunk - 20)
+	opened(3)
+	cr.Limit(0)
+	read(5 * chunk)
+	opened(8)
+	assert.True(t, slices.Equal(content, got), "wrong bytes")
 }

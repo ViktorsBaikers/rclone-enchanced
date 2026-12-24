@@ -52,6 +52,18 @@ func (item *testItem) FindMissing(r ranges.Range) (outr ranges.Range) {
 	return outr
 }
 
+// RunStart returns the start of the bytes which reach up to pos.
+func (item *testItem) RunStart(pos int64) int64 {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	for _, r := range item.rs {
+		if r.Pos <= pos && pos <= r.End() {
+			return r.Pos
+		}
+	}
+	return pos
+}
+
 // WriteAtNoOverwrite writes b to the file, but will not overwrite
 // already present ranges.
 //
