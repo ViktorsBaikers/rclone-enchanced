@@ -2499,6 +2499,18 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 
 // WriteAt bytes to the file at off
 func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
+	n, _, err = item.writeAt(b, off, false)
+	return n, err
+}
+
+// Append writes bytes to the end of the file, which off returns. It is looked
+// up with other writes kept out, as those could be making the file longer.
+func (item *Item) Append(b []byte) (n int, off int64, err error) {
+	return item.writeAt(b, 0, true)
+}
+
+// writeAt is WriteAt, or Append if atEnd is set.
+func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, err error) {
 	item.preAccess()
 	defer item.postAccess()
 	item.mutation.Lock()
@@ -2506,15 +2518,19 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 	item.mu.Lock()
 	if item.fd == nil {
 		item.mu.Unlock()
-		return 0, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
+		return 0, off, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
 	}
 	begin := false
 	if len(b) != 0 {
 		begin, err = item._beginMutation(item.c.ctx, true)
 		if err != nil {
 			item.mu.Unlock()
-			return 0, err
+			return 0, off, err
 		}
+	}
+	if atEnd {
+		_, _ = item._getSize()
+		off = item.info.Size
 	}
 	item.writing = ranges.Range{Pos: off, Size: int64(len(b))}
 	item.mu.Unlock()
@@ -2546,7 +2562,7 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 		err = errors.Join(err, item._finishWrite(begin, n > 0))
 	}
 	item.mu.Unlock()
-	return n, err
+	return n, off, err
 }
 
 // WriteAtNoOverwrite writes b to the file, but will not overwrite
