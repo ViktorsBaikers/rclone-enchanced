@@ -307,3 +307,41 @@ func TestFetchEndsWithCache(t *testing.T) {
 	assert.Equal(t, string(meta), string(after), "the old upload replaced the metadata")
 	next.Remove("f")
 }
+
+// With a full disk an upload that Wait waits for asks the cleaner for room, also
+// when that has ended.
+func TestKickAfterCleaner(t *testing.T) {
+	_, old := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	opt := *old.opt
+	opt.CachePollInterval = fs.Duration(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, err := New(ctx, old.fremote, &opt, addVirtual)
+	require.NoError(t, err)
+	c.KickCleaner()
+	require.Eventually(t, func() bool { // the cleaner waits for the next kick
+		c.kickerMu.Lock()
+		defer c.kickerMu.Unlock()
+		return !c.cleanerKicked
+	}, 10*time.Second, time.Millisecond)
+	c.kickerMu.Lock()
+	c.mu.Lock()
+	c.cleanerKicked, c.outOfSpace = true, true // a kick which the cleaner does not see any more
+	c.mu.Unlock()
+	c.kickerMu.Unlock()
+	for _, when := range []string{"before the end", "after the end"} {
+		kicked := make(chan struct{})
+		go func() {
+			defer close(kicked)
+			c.KickCleaner()
+		}()
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+		c.Wait()
+		select {
+		case <-kicked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a kick %s waits for ever", when)
+		}
+	}
+}

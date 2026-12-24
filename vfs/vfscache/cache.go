@@ -1543,7 +1543,7 @@ func (c *Cache) KickCleaner() {
 	c.kickerMu.Unlock()
 
 	c.mu.Lock()
-	for c.outOfSpace {
+	for c.outOfSpace && c.ctx.Err() == nil { // without the cleaner nobody makes room
 		fs.Debugf(c.fremote, "vfs cache: in KickCleaner, looping on c.outOfSpace")
 		c.cond.Wait()
 	}
@@ -1901,6 +1901,11 @@ func (c *Cache) cleaner(ctx context.Context) {
 		fs.Debugf(c.fremote, "vfs cache: cleaning thread disabled because poll interval <= 0")
 		return
 	}
+	defer func() {
+		c.mu.Lock()
+		c.cond.Broadcast() // KickCleaner sees the cancel
+		c.mu.Unlock()
+	}()
 	// Start cleaning the cache immediately
 	c.clean(false)
 	// Then every interval specified
