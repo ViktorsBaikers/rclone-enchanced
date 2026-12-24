@@ -145,6 +145,28 @@ func (item *Item) _distrust() {
 	item.info.Boot = bootID()
 }
 
+// _dropHoles makes a file without unsent changes forget the parts which never
+// reached the disk before a crash of the machine: they are holes in the file and
+// would read as zeros. It looks once in each run of the machine, before
+// anything is added to the file.
+//
+// Call with the lock held.
+func (item *Item) _dropHoles() {
+	if item.info.Dirty || item.o == nil || item.info.Boot == bootID() || item.info.Checked == bootID() {
+		return
+	}
+	found, err := withoutHoles(item.fd, item.info.Rs)
+	if err != nil {
+		fs.Debugf(item.name, "vfs cache: failed to look for holes in the cached data: %v", err)
+		return
+	}
+	item.info.Checked = bootID()
+	if lost := item.info.Rs.Size() - found.Size(); lost > 0 {
+		fs.Logf(item.name, "vfs cache: %v of the cached data are not on the disk, as after a power cut: fetching them again", fs.SizeSuffix(lost))
+		item.info.Rs = found
+	}
+}
+
 // _trustAgain goes back to the parts from _distrust if the remote does not have
 // their version any more. It reports whether it did.
 //

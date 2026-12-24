@@ -123,6 +123,7 @@ type Info struct {
 	Dirty            bool            // set if the backing file has been modified
 	SourceEnd        *int64          `json:",omitempty"` // from here on a changed file has nothing of its remote version, nil if it was never cut
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
+	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
 	Run              string          `json:",omitempty"` // run of the cache which saved this, not set in an Item
 	Distrusted       ranges.Ranges   `json:",omitempty"` // which parts were present before _distrust
 	UploadGeneration string          `json:",omitempty"`
@@ -1115,6 +1116,8 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 		item.opens--
 		return fmt.Errorf("vfs cache item: create cache file failed: %w", err)
 	}
+	item._dropHoles()
+
 	// Unlock the Item.mu so we can call some methods which take Cache.mu
 	item.mu.Unlock()
 
