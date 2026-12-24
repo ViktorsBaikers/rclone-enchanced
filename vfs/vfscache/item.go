@@ -875,8 +875,10 @@ func (item *Item) _stat() (fi os.FileInfo, err error) {
 //
 // Call with mutex held
 func (item *Item) _getSize() (size int64, err error) {
-	if item.shrinking {
-		return item.info.Size, nil // the file still has to be cut
+	if item.shrinking || !item.writing.IsEmpty() {
+		// The file still has to be cut, or WriteAt makes it longer right now
+		// and compares with this size after it.
+		return item.info.Size, nil
 	}
 	fi, err := item._stat()
 	if err != nil {
@@ -1799,7 +1801,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 			// rebinds it.
 			return nil
 		}
-		item.info.Size = o.Size()
+		if item.writing.IsEmpty() {
+			item.info.Size = o.Size()
+		}
 	}
 	item.o = o
 
