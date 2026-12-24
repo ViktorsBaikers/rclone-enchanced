@@ -105,3 +105,30 @@ func TestCleanerLeavesChangedFile(t *testing.T) {
 	item.mu.Unlock()
 	require.NoError(t, item.Close(nil))
 }
+
+// The metadata of a clean file is on its way to the disk before it gets its
+// name, or a power cut could leave an empty file. Nothing waits for the disk.
+func TestCleanMetadataIsWrittenBeforeItsRename(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	r.WriteObject(context.Background(), "f", "film", time.Now())
+	obj, err := c.fremote.NewObject(context.Background(), "f")
+	require.NoError(t, err)
+	var started []os.FileInfo
+	previous, previousSync := startWrite, fsync
+	startWrite = func(f *os.File) {
+		fi, err := f.Stat()
+		require.NoError(t, err)
+		assert.NotZero(t, fi.Size())
+		started = append(started, fi)
+		previous(f)
+	}
+	fsync = func(*os.File) error { t.Error("waits for the disk"); return nil }
+	defer func() { startWrite, fsync = previous, previousSync }()
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(obj))
+	saved, err := os.Stat(c.toOSPathMeta("f"))
+	require.NoError(t, err)
+	require.NotEmpty(t, started)
+	assert.True(t, os.SameFile(saved, started[len(started)-1]))
+	require.NoError(t, item.Close(nil))
+}

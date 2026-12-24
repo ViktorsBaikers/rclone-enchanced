@@ -543,6 +543,8 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 		if err = fsync(out); err != nil {
 			return "", fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
 		}
+	} else {
+		startWrite(out)
 	}
 	if err = out.Close(); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to close metadata: %w", err)

@@ -8,6 +8,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// startWrite starts writing f to the disk and does not wait for it. A power cut
+// after a rename can leave a file empty whose data was not on its way. ext4 does
+// the same by itself, but only if the rename replaces a file, xfs and btrfs never.
+// It is replaced in tests.
+var startWrite = func(f *os.File) {
+	_ = unix.SyncFileRange(int(f.Fd()), 0, 0, unix.SYNC_FILE_RANGE_WRITE)
+}
+
 // withoutHoles returns the parts of rs for which the file has data. A file system
 // that does not know its holes reports data everywhere.
 func withoutHoles(fd *os.File, rs ranges.Ranges) (found ranges.Ranges, err error) {
