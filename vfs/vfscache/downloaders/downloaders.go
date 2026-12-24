@@ -213,8 +213,8 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 
 	dl.wg.Go(func() {
 		n, err := dl.download()
+		dl.dls.countErrorsFor(dl, n, err) // only finds dl until it is closed
 		_ = dl.close(err)
-		dl.dls.countErrorsFor(dl, n, err)
 		if err != nil {
 			fs.Errorf(dl.dls.src, "vfs cache: failed to download: %v", err)
 		}
