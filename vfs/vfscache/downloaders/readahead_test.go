@@ -206,8 +206,9 @@ func TestAbandonedReadAheadMakesRoom(t *testing.T) {
 	}
 }
 
-// A player reads in bursts. Its pauses must not cost it the read ahead, which it
-// needs when the line breaks, only because somebody else reads the same film.
+// A player reads in bursts. Its pauses must not cost it more than half of the read
+// ahead, which it needs when the line breaks, only because somebody else reads the
+// same film.
 func TestPauseOfAPlayerIsNotAbandoned(t *testing.T) {
 	const jump, burst = 200 * mib, 24 * mib
 	_ = pool.Global()
@@ -229,8 +230,52 @@ func TestPauseOfAPlayerIsNotAbandoned(t *testing.T) {
 			time.Sleep(4 * time.Second)
 			inHand = item.FindMissing(ranges.Range{Pos: pos + burst, Size: 96 * mib}).Pos - pos - burst
 		}
-		assert.GreaterOrEqual(t, inHand, int64(80*mib))
+		assert.GreaterOrEqual(t, inHand, int64(dls.opt.ReadAhead)/2)
 		require.NoError(t, <-other)
+		require.NoError(t, dls.Close(nil))
+	})
+}
+
+// A place with at least half of its read ahead in hand makes room at once, so that
+// a jump on a full line gets the line. One with less keeps on for the time of a
+// pause, as does any without --vfs-read-ahead.
+func TestFullReadAheadMakesRoomSooner(t *testing.T) {
+	for _, test := range []struct {
+		ahead, inHand int64
+		makesRoom     bool
+	}{{64 * mib, 32 * mib, true}, {64 * mib, 32*mib - 1, false}, {0, 32 * mib, false}} {
+		synctest.Test(t, func(t *testing.T) {
+			_, dls := newScripted(t, 256*mib, 0, nil)
+			dls.opt.ReadAhead = fs.SizeSuffix(test.ahead)
+			dl := &downloader{dls: dls, kick: make(chan struct{}, 1), offset: 8*mib + test.inHand}
+			dl.setRange(ranges.Range{Pos: 0, Size: 200 * mib}, 8*mib)
+			full := dl.maxOffset
+			time.Sleep(makeRoomFullAfter - 1)
+			dl.makeRoom()
+			assert.Equal(t, full, dl.maxOffset, "a short pause")
+			time.Sleep(1)
+			dl.makeRoom()
+			assert.Equal(t, test.makesRoom, dl.maxOffset < full, "%+v", test)
+			time.Sleep(makeRoomAfter)
+			dl.makeRoom()
+			assert.Less(t, dl.maxOffset, full, "a long pause")
+			require.NoError(t, dls.Close(nil))
+		})
+	}
+}
+
+// A download far into the file has nothing in hand when it begins.
+func TestNewDownloadHasNothingInHand(t *testing.T) {
+	const pos = 128 * mib
+	synctest.Test(t, func(t *testing.T) {
+		_, dls := newScripted(t, 256*mib, 4, func(ctx context.Context, _ int64, _ io.Reader) (io.ReadCloser, error) {
+			return io.NopCloser(silence(ctx)), nil
+		})
+		dls.opt.ReadAhead = 64 * mib
+		require.NoError(t, dls.EnsureDownloader(ranges.Range{Pos: pos, Size: mib}))
+		dls.mu.Lock()
+		assert.Equal(t, int64(pos+mib), dls.dls[0].read)
+		dls.mu.Unlock()
 		require.NoError(t, dls.Close(nil))
 	})
 }
