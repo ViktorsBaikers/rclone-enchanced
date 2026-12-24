@@ -2,10 +2,12 @@ package downloaders
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/ranges"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -168,6 +171,112 @@ func TestAbandonedReadAheadMakesRoom(t *testing.T) {
 				require.NoError(t, <-jumped)
 				require.NoError(t, dls.Close(nil))
 			})
+		})
+	}
+}
+
+// A download which is held back for a reader elsewhere gets no bytes for as long
+// as that takes. That is not a silent source: it costs no error, no new request,
+// and its own reader goes on where it was.
+func TestHeldBackIsNotSilent(t *testing.T) {
+	const jump, begun = 96 * mib, 2 * time.Second
+	_ = pool.Global()
+	type parts struct {
+		dls                     *Downloaders
+		opens                   *atomic.Int32 // at the old place
+		died, silent, jumpQuiet *atomic.Bool
+		back                    ranges.Range // the next one of the reader held back
+		jumped                  <-chan error
+	}
+	// idle is how long a downloader lives which has nothing to do
+	run := func(name string, idle time.Duration, fn func(t *testing.T, p parts)) {
+		for _, streams := range []int{0, 4} {
+			t.Run(fmt.Sprintf("%s/%d streams/idle %v", name, streams, idle), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					p := parts{opens: new(atomic.Int32), died: new(atomic.Bool), silent: new(atomic.Bool), jumpQuiet: new(atomic.Bool)}
+					item, dls := newScripted(t, 128*mib, streams, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+						if start >= jump {
+							trickle, quiet := slow(ctx, in), silence(ctx)
+							return io.NopCloser(readerFunc(func(b []byte) (int, error) {
+								if p.jumpQuiet.Load() {
+									return quiet.Read(b)
+								}
+								return trickle.Read(b)
+							})), nil
+						}
+						p.opens.Add(1)
+						old := !p.died.Load()
+						return io.NopCloser(readerFunc(func(b []byte) (int, error) { // 1 MiB/s
+							select {
+							case <-time.After(time.Second / 16):
+							case <-ctx.Done():
+								return 0, ctx.Err()
+							}
+							if p.silent.Load() {
+								return silence(ctx).Read(b)
+							}
+							if old && p.died.Load() {
+								return 0, errors.New("connection reset by peer")
+							}
+							return in.Read(b[:min(len(b), 64*1024)])
+						})), nil
+					})
+					dls.opt.ReadAhead = 64 * mib
+					dls.opt.DownloaderIdleTime = fs.Duration(idle)
+					p.dls = dls
+					require.NoError(t, dls.Download(ranges.Range{Pos: 0, Size: 15 * mib}))
+					p.jumped = download(dls, ranges.Range{Pos: jump, Size: 2 * mib}) // takes 512 s
+					time.Sleep(begun + 60*time.Second)                               // all that was asked for is there
+					p.back = item.FindMissing(ranges.Range{Pos: 0, Size: 64 * mib})
+					require.Less(t, p.back.Pos, int64(64*mib), "it was not held back")
+					fn(t, p)
+					require.NoError(t, dls.Close(nil))
+				})
+			})
+		}
+	}
+	for _, idle := range []time.Duration{time.Duration(vfscommon.Opt.DownloaderIdleTime), time.Hour} {
+		run("comes back", idle, func(t *testing.T, p parts) {
+			opens := p.opens.Load()
+			time.Sleep(5 * time.Minute)
+			assert.Equal(t, opens, p.opens.Load(), "asked for the old place again")
+			p.dls.mu.Lock()
+			assert.Zero(t, p.dls.errorCount)
+			for _, dl := range p.dls.dls {
+				assert.NoError(t, dl.ctx.Err(), "taken for silent")
+			}
+			p.dls.mu.Unlock()
+			assert.Nil(t, p.dls.sourceErr.Load())
+
+			began := time.Now()
+			require.NoError(t, p.dls.Download(ranges.Range{Pos: p.back.Pos, Size: 64 * 1024}))
+			assert.LessOrEqual(t, time.Since(began), time.Second, "goes on at once")
+
+			p.silent.Store(true) // from now on nothing arrives
+			began = time.Now()
+			require.Error(t, p.dls.Download(ranges.Range{Pos: p.back.Pos + 48*mib, Size: 64 * 1024}))
+			assert.GreaterOrEqual(t, time.Since(began), stallLimit-time.Second)
+			assert.LessOrEqual(t, time.Since(began), stallLimit+backgroundKickerInterval)
+			require.NoError(t, <-p.jumped)
+		})
+		run("silent elsewhere", idle, func(t *testing.T, p parts) {
+			opens := p.opens.Load()
+			p.jumpQuiet.Store(true)
+			began := time.Now()
+			require.Error(t, <-p.jumped)
+			assert.LessOrEqual(t, time.Since(began), stallLimit+backgroundKickerInterval)
+			assert.Equal(t, opens, p.opens.Load(), "asked for the old place again")
+		})
+		run("connection died", idle, func(t *testing.T, p parts) {
+			opens := p.opens.Load()
+			p.died.Store(true)
+			time.Sleep(5 * time.Minute)
+			assert.Equal(t, opens, p.opens.Load(), "asked for the old place again")
+			began := time.Now()
+			require.NoError(t, p.dls.Download(ranges.Range{Pos: p.back.Pos, Size: 24 * mib}))
+			assert.LessOrEqual(t, time.Since(began), 30*time.Second)
+			assert.Greater(t, p.opens.Load(), opens)
+			require.NoError(t, <-p.jumped)
 		})
 	}
 }
