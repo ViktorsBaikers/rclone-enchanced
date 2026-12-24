@@ -7,10 +7,13 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/lib/atexit"
+	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
@@ -20,7 +23,8 @@ import (
 // outageFs answers no reads while down is set.
 type outageFs struct {
 	fs.Fs
-	down atomic.Bool
+	down atomic.Bool // answers with an error
+	mute atomic.Bool // does not answer
 	puts atomic.Int32
 }
 
@@ -58,6 +62,10 @@ func (f *outageFs) List(ctx context.Context, dir string) (entries fs.DirEntries,
 }
 
 func (o *outageObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	if o.f.mute.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if o.f.down.Load() {
 		return nil, errors.New("server is down")
 	}
@@ -67,6 +75,23 @@ func (o *outageObject) Open(ctx context.Context, options ...fs.OpenOption) (io.R
 // A changed file which is closed while the server does not answer stays usable
 // and is uploaded complete once the server is back.
 func TestCloseDuringOutage(t *testing.T) {
+	testCloseDuringOutage(t, func(f *outageFs) *atomic.Bool { return &f.down })
+}
+
+// The same, but the server accepts the request and does not answer: the close
+// ends after the limit for a read without data.
+func TestCloseWhileServerIsSilent(t *testing.T) {
+	// What lives as long as the process must not belong to the test bubble.
+	_ = pool.Global()
+	atexit.Unregister(atexit.Register(func() {}))
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		testCloseDuringOutage(t, func(f *outageFs) *atomic.Bool { return &f.mute })
+		assert.Less(t, time.Since(start), 2*time.Minute)
+	})
+}
+
+func testCloseDuringOutage(t *testing.T, broken func(f *outageFs) *atomic.Bool) {
 	const size = 4 << 20
 	r := fstest.NewRun(t)
 	contents := random.String(size)
@@ -82,11 +107,11 @@ func TestCloseDuringOutage(t *testing.T) {
 	require.NoError(t, err)
 	_, err = h.WriteAt([]byte("tag"), 0)
 	require.NoError(t, err)
-	f.down.Store(true)
+	broken(f).Store(true)
 	require.NoError(t, h.Close())
 	assert.Equal(t, 1, v.cache.Stats()["uploadsQueued"])
 
-	f.down.Store(false)
+	broken(f).Store(false)
 	uploadNow(t, v)
 	want := "tag" + contents[3:]
 	assert.True(t, want == getRemote(t, r, "f"), "the upload is not complete")
