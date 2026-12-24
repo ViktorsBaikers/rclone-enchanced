@@ -188,3 +188,52 @@ func TestRetryFailedResetsWhileInUse(t *testing.T) {
 		c.retryFailedResets()
 	}
 }
+
+// The cleaner of a cache which was shut down does not remove files of the next
+// cache in the same directory.
+func TestCleanerEndsWithCache(t *testing.T) {
+	r, old := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	r.WriteObject(context.Background(), "f", "remote", time.Now().Add(-time.Hour))
+	o, err := r.Fremote.NewObject(context.Background(), "f")
+	require.NoError(t, err)
+	opt := *old.opt
+	opt.CachePollInterval, opt.CacheMaxAge = fs.Duration(time.Millisecond), 1
+	for range 20 {
+		ctx, cancel := context.WithCancel(context.Background())
+		c, err := New(ctx, r.Fremote, &opt, addVirtual)
+		require.NoError(t, err)
+		item, _ := c.get("f")
+		require.NoError(t, item.Open(o))
+		_, err = item.ReadAt(make([]byte, 6), 0)
+		require.NoError(t, err)
+		c.reserveMu.Lock() // holds the cleaner in a pass
+		time.Sleep(5 * time.Millisecond)
+		require.NoError(t, item.Close(nil))
+
+		cancel()
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			c.Wait()
+		}()
+		select {
+		case <-ended:
+		case <-time.After(20 * time.Millisecond):
+			c.reserveMu.Unlock()
+			<-ended
+			c.reserveMu.Lock()
+		}
+
+		next, err := New(context.Background(), r.Fremote, old.opt, addVirtual)
+		require.NoError(t, err)
+		changed, _ := next.get("f")
+		require.NoError(t, changed.Open(o))
+		_, err = changed.WriteAt([]byte("CHANGED"), 0)
+		require.NoError(t, err)
+		require.NoError(t, changed.Close(nil))
+		c.reserveMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		require.True(t, changed.Exists(), "the unsent change was removed")
+		next.Remove("f")
+	}
+}
