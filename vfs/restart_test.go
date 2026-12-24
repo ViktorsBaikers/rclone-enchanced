@@ -546,6 +546,54 @@ func TestUnknownEndOfRename(t *testing.T) {
 	v.Shutdown()
 }
 
+// The remote deletes the file that is replaced before the other gets its name.
+// If rclone ends between the two, the next start goes on, or the name is gone.
+func TestKillAfterDeletingTarget(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		ctx := context.Background()
+		r, f, v := newHookVFS(t)
+		putRemote(t, r, "x", "contents of x")
+		putRemote(t, r, "doc", "old doc")
+		want := "contents of x"
+		assert.Equal(t, want, mustRead(t, v, "x")) // so it is in the cache
+		if changed {
+			want = "CONTENTS of x"
+			mustWrite(t, v, "x", os.O_WRONLY, "CONTENTS")
+		}
+		killed := t.TempDir()
+		f.hook = func(ctx context.Context, op, remote string) error {
+			if op == "move" {
+				_, err := r.Fremote.NewObject(ctx, "doc")
+				require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+				return errors.Join(errors.New("rclone ended"), os.CopyFS(killed, os.DirFS(config.GetCacheDir())))
+			}
+			return nil
+		}
+		require.Error(t, v.Rename("x", "doc"))
+		f.hook = nil
+
+		previous := config.GetCacheDir()
+		require.NoError(t, config.SetCacheDir(killed))
+		v = restartVFS(t, v)
+		assert.Equal(t, want, mustRead(t, v, "doc"))
+		_, err := v.Stat("x")
+		require.ErrorIs(t, err, ENOENT)
+		if changed {
+			uploadNow(t, v)
+		}
+		assert.Equal(t, want, getRemote(t, r, "doc"))
+		_, err = r.Fremote.NewObject(ctx, "x")
+		require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		putRemote(t, r, "y", "contents of y")
+		require.NoError(t, v.Rename("doc", "y"))
+		records, err := filepath.Glob(filepath.Join(killed, "vfsMeta", "#vfsMetaTmp", "move*"))
+		require.NoError(t, err)
+		assert.Empty(t, records)
+		v.Shutdown()
+		require.NoError(t, config.SetCacheDir(previous))
+	}
+}
+
 // A kill during the rename of a directory hides none of the files in it that
 // wait for their upload. If the directory has moved on the remote, they follow.
 func TestKillDuringDirRename(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/operations"
 )
 
 // RecordMove has to be called before o moves on the remote from name to
@@ -16,10 +17,11 @@ import (
 // remote and then in the cache. If rclone is killed in between, the changes that
 // wait for their upload would go to the wrong file: those of a replaced file over
 // the one that took its place. So the next start checks how far the move came and
-// finishes it.
-func (pause *Pause) RecordMove(name, newName string, o fs.Object) error {
+// finishes it. The same goes for a file on the remote that is replaced, as it is
+// deleted before the move.
+func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool) error {
 	c := pause.c
-	if len(pause.items) == 0 || c.guarded() {
+	if len(pause.items) == 0 && !replaces || c.guarded() {
 		return nil
 	}
 	info := Info{
@@ -169,12 +171,19 @@ func (c *Cache) checkRemoteMove(record string, info Info) (goOn bool, err error)
 }
 
 // hasMoved reports whether the file of a record from RecordMove has its new name
-// on the remote.
+// on the remote. It moves the file if nothing has that name any more.
 func (c *Cache) hasMoved(info Info) (bool, error) {
 	ctx := context.WithoutCancel(c.ctx)
-	_, err := c.fremote.NewObject(ctx, info.MoveFrom)
+	src, err := c.fremote.NewObject(ctx, info.MoveFrom)
 	if err == nil {
-		return false, nil
+		// The file with the new name is deleted before the move. Go on if that
+		// happened, or the name would be gone.
+		_, err = c.fremote.NewObject(ctx, info.MoveTo)
+		if !errors.Is(err, fs.ErrorObjectNotFound) || !sameVersion(info.Fingerprint, fs.Fingerprint(ctx, src, c.opt.FastFingerprint)) {
+			return false, nil
+		}
+		_, err = operations.Move(ctx, c.fremote, nil, info.MoveTo, src)
+		return err == nil, err
 	} else if !errors.Is(err, fs.ErrorObjectNotFound) {
 		return false, err
 	}

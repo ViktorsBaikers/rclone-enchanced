@@ -313,15 +313,15 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 				return f.commitRename(destDir, newName, nil, func() error { return nil })
 			}
 
+			dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
 			if pause != nil {
-				if err = pause.RecordMove(oldPath, newPath, o); err != nil {
+				if err = pause.RecordMove(oldPath, newPath, o, dstOverwritten != nil); err != nil {
 					fs.Errorf(f.Path(), "File.Rename error: %v", err)
 					return err
 				}
 			}
 
 			// do the move of the remote object
-			dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
 			newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
 			if err != nil {
 				fs.Errorf(f.Path(), "File.Rename error: %v", err)

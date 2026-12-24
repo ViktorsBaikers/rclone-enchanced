@@ -309,7 +309,7 @@ func TestKillWhileMovingOver(t *testing.T) {
 					obj, err := c.fremote.NewObject(ctx, "d/X")
 					require.NoError(t, err)
 					pause := c.PauseUploads("d/X", "doc")
-					require.NoError(t, pause.RecordMove("d/X", "doc", obj))
+					require.NoError(t, pause.RecordMove("d/X", "doc", obj, true))
 					take()
 					if !remoteFails {
 						newObj, err := c.fremote.Features().Move(ctx, obj, "doc")
