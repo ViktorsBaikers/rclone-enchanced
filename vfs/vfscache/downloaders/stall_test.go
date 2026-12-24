@@ -190,3 +190,16 @@ func TestStopRaces(t *testing.T) {
 		}
 	}
 }
+
+// The range can arrive between the look of the caller and its Download. No
+// downloader starts then, and nothing would wake the caller for up to 5 s.
+func TestDownloadOfPresentRangeReturnsAtOnce(t *testing.T) {
+	item, dls := newScripted(t, 8*mib, 0, func(context.Context, int64, io.Reader) (io.ReadCloser, error) {
+		return nil, errors.New("nothing to download")
+	})
+	item.rs.Insert(ranges.Range{Pos: 0, Size: 8 * mib})
+	start := time.Now()
+	require.NoError(t, waitFor(t, download(dls, ranges.Range{Pos: 0, Size: 1024}), 10*time.Second, "download"))
+	assert.Less(t, time.Since(start), time.Second)
+	require.NoError(t, dls.Close(nil))
+}

@@ -296,7 +296,7 @@ func (dls *Downloaders) Download(r ranges.Range) (err error) {
 		dls._resetErrorsLocked()
 	}
 
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	waiter := waiter{
 		r:       r,
 		errChan: errChan,
@@ -309,6 +309,7 @@ func (dls *Downloaders) Download(r ranges.Range) (err error) {
 	}
 
 	dls.waiters = append(dls.waiters, waiter)
+	dls._dispatchWaiters() // the range may have arrived meanwhile
 	dls.mu.Unlock()
 	return <-errChan
 }
