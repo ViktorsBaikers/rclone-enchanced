@@ -376,10 +376,10 @@ func (dls *Downloaders) _closeWaiters(err error) {
 func (dls *Downloaders) readAhead(r ranges.Range) int64 {
 	least, streams := int64(0), int64(0)
 	if dls.parallel() {
-		least = int64(fs.GetConfig(dls.ctx).BufferSize)
-		// On top, as streams which wait for the reader are too late
 		streams = int64(dls.opt.ChunkStreams) * int64(dls.opt.ChunkSize)
+		least = max(int64(fs.GetConfig(dls.ctx).BufferSize), streams)
 	}
+	// Once more, as streams which wait for the reader are too late
 	most := least + streams + max(int64(dls.opt.ReadAhead), 0)
 	return min(most, max(least, readAheadFactor*(r.End()-dls.item.RunStart(r.Pos))))
 }
