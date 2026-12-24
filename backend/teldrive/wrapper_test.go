@@ -42,6 +42,19 @@ type wrapSession struct {
 	key   string
 }
 
+// refuse answers a request that needs a session which has not ended.
+func (s *wrapSession) refuse(w http.ResponseWriter) bool {
+	switch s.State {
+	case "overdue":
+		apiErrorReply(w, http.StatusGone, "upload_expired")
+	case "aborted", "expired":
+		apiErrorReply(w, http.StatusConflict, "upload_invalid_state")
+	default:
+		return false
+	}
+	return true
+}
+
 // wrapServer adds uploads, server-side copies and file contents to moveServer.
 // A completion that does not match the stored parts is refused, as on the server.
 type wrapServer struct {
@@ -67,7 +80,9 @@ type wrapServer struct {
 	loseNew      func(name string) bool       // session created, but the client gets only 503
 	dropDone     func(session int) bool       // completion not applied, and the client gets only 504
 	dones        int                          // completions
+	beforeDone   func(session int)            // runs before a completion is looked at, without the lock
 	onDone       func()                       // runs before the answer to a completion
+	stored       []string                     // ids of all files, the oldest first
 	onGet        func(session int)            // runs before a session is read, without the lock
 	onPart       func(session, part int)      // runs after a part was received, without the lock
 	onDelete     func(session int) int        // runs before a session ends; status sent instead, 0 for none
@@ -139,6 +154,7 @@ func (s *wrapServer) store(parent, name string, modTime time.Time, data []byte) 
 		Size: int64(len(data)), Hash: &api.FileHash{Algorithm: "blake3", Value: tdhash.SumString(data)}, Generation: 1,
 	}
 	s.files[file.Id], s.content[file.Id] = file, data
+	s.stored = append(s.stored, file.Id)
 	return file
 }
 
@@ -282,6 +298,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		}
 		for _, id := range s.order {
 			if session := s.sessions[id]; session.key == r.Header.Get("Idempotency-Key") {
+				if session.refuse(w) {
+					return
+				}
 				if s.loseNew != nil && s.loseNew(body.Name) {
 					apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 					return
@@ -379,6 +398,14 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		s.dones++
 		if s.dropDone != nil && s.dropDone(number) {
 			apiErrorReply(w, http.StatusGatewayTimeout, "timeout")
+			return
+		}
+		if s.beforeDone != nil {
+			s.mu.Unlock()
+			s.beforeDone(number)
+			s.mu.Lock()
+		}
+		if session.refuse(w) {
 			return
 		}
 		var data []byte

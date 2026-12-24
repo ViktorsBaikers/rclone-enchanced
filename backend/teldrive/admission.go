@@ -552,14 +552,17 @@ func (a *uploadAdmission) markCreateSent() {
 	a.createSent = true
 }
 
-// addCompletes counts a completion before it is sent, and takes it back if the
-// server refused it.
-func (a *uploadAdmission) addCompletes(n int) {
+// addCompletes counts a completion of the session uploadID before it is sent,
+// and takes it back if the server refused it.
+func (a *uploadAdmission) addCompletes(uploadID string, n int) {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.uploadID != uploadID {
+		return // replaced meanwhile, with its completions
+	}
 	a.completes += n
 	a.refused = false
 }
@@ -582,7 +585,7 @@ func refusedOutright(err error, attempts int) bool {
 	}
 	switch status.StatusCode {
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
-		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
 		return true
 	}
 	return false
@@ -806,15 +809,16 @@ func (a *uploadAdmission) SelectUploadID(ctx context.Context, uploadID string) e
 }
 
 // restart makes the next attempt send the same request as a new one, because the
-// session uploadID has ended without a file.
-func (a *uploadAdmission) restart(ctx context.Context, uploadID string) error {
+// session ended has no file for it and never will. ended is the key of the
+// request if the server never told the name of the session.
+func (a *uploadAdmission) restart(ctx context.Context, ended string) error {
 	a.mu.Lock()
-	if a.uploadID != uploadID {
+	if cmp.Or(a.uploadID, a.key) != ended {
 		a.mu.Unlock()
 		return nil // another attempt did it
 	}
 	state, version := a.durable, a.version
-	state.RequestKey, state.UploadID, state.Ended = uuid.NewString(), "", uploadID
+	state.RequestKey, state.UploadID, state.Ended = uuid.NewString(), "", ended
 	a.mu.Unlock()
 	if a.store != nil {
 		err := a.store.StoreUploadAdmission(ctx, state)
@@ -832,7 +836,7 @@ func (a *uploadAdmission) restart(ctx context.Context, uploadID string) error {
 	}
 	state.Ended = ""
 	a.key, a.uploadID, a.durable = state.RequestKey, "", state
-	a.partSize, a.encryption, a.createSent = 0, false, false
+	a.partSize, a.encryption, a.createSent, a.resultID, a.completes = 0, false, false, "", 0
 	a.version++
 	return nil
 }
@@ -843,6 +847,14 @@ func sessionHasEnded(err error) bool {
 	var status *apiError
 	return errors.Is(err, errSessionEnded) ||
 		errors.As(err, &status) && status.StatusCode == http.StatusGone && status.Code == "upload_expired"
+}
+
+// sameKeyHasEnded reports that err, the answer to a repeated creation, is about
+// a session that has ended.
+func sameKeyHasEnded(err error) bool {
+	var status *apiError
+	return sessionHasEnded(err) ||
+		errors.As(err, &status) && status.StatusCode == http.StatusConflict && status.Code == "upload_invalid_state"
 }
 
 func (a *uploadAdmission) observeSession(ctx context.Context, session api.UploadSession) error {
@@ -1177,9 +1189,9 @@ func (f *Fs) UnfinishedUpload(ctx context.Context, source fs.Object, destination
 }
 
 // reconcileAdmissionEntry returns false, nil if the destination is certainly
-// unchanged by entry: no copy was sent, no completion has an unknown outcome,
-// and the session, if known, is still open or has ended without a file. The next
-// attempt then continues entry.
+// unchanged by entry: no copy was sent, and the session, if known, has ended
+// without a file or is still open while no completion has an unknown outcome.
+// The next attempt then continues entry.
 func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission) (bool, error) {
 	snapshot := entry.snapshot()
 	if snapshot.finished {
@@ -1198,6 +1210,9 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 		return true, errAdmissionUnresolved
 	}
 	session, err := (&Object{fs: f}).getUploadSession(ctx, snapshot.uploadID)
+	if entry.store == nil && !entry.completing() && sessionHasEnded(err) {
+		return false, nil // a completion that still runs can win against the expiry
+	}
 	if err != nil {
 		return true, err
 	}
@@ -1215,7 +1230,7 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 		return true, errAdmissionConflict
 	}
 	// A journal does not say whether an earlier process sent a completion.
-	if entry.store == nil && !entry.completing() && (session.State == "open" && session.ExpiresAt.After(time.Now()) ||
+	if entry.store == nil && (session.State == "open" && session.ExpiresAt.After(time.Now()) && !entry.completing() ||
 		session.State == "aborted" || session.State == "expired") {
 		return false, nil
 	}

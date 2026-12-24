@@ -947,7 +947,7 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	var resp *http.Response
 	var result api.GuardedFileEntry
 	attempts, completing := 0, info.admission.completing()
-	info.admission.addCompletes(1)
+	info.admission.addCompletes(info.uploadID, 1)
 	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		attempts++
 		var callErr error
@@ -958,7 +958,7 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	})
 	if err != nil {
 		if refusedOutright(err, attempts) {
-			info.admission.addCompletes(-1)
+			info.admission.addCompletes(info.uploadID, -1)
 		}
 		err = o.fs.noteGuardedError(err)
 		err = info.admission.destinationChanged(ctx, err, attempts == 1 && !completing)
