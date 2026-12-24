@@ -128,7 +128,7 @@ func TestKeptFilmCountsWhatIsOnTheDisk(t *testing.T) {
 	kept := keptUnreadable(t, c, "film.bin")
 	require.Len(t, kept, 1)
 	assert.Zero(t, logs.count("unsent"), "a copy of the remote file is not called a change")
-	assert.Equal(t, 1, logs.count("delete it, unless you changed the file"))
+	assert.Equal(t, 1, logs.count("delete it, unless the file can have changes"))
 
 	obj, err := r.Fremote.NewObject(ctx, "watched.bin")
 	require.NoError(t, err)
