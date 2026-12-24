@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -2102,6 +2103,19 @@ func (item *Item) FindMissing(r ranges.Range) (outr ranges.Range) {
 	// Clip returned block to size of file
 	outr.Clip(item.info.Size)
 	return outr
+}
+
+// RunStart returns the start of the cached bytes which reach up to pos without
+// a hole, or pos if there are none.
+func (item *Item) RunStart(pos int64) int64 {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	rs := item.info.Rs
+	i := sort.Search(len(rs), func(i int) bool { return rs[i].Pos > pos })
+	if i > 0 && rs[i-1].End() >= pos {
+		return rs[i-1].Pos
+	}
+	return pos
 }
 
 // ensure the range from offset, size is present in the backing file

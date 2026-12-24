@@ -1872,3 +1872,14 @@ func TestB2VFSWriteJournalPersistenceFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestItemRunStart(t *testing.T) {
+	_, c := newItemTestCache(t)
+	item, _ := c.get("film")
+	item.info.Rs = ranges.Ranges{{Pos: 0, Size: 10}, {Pos: 20, Size: 10}, {Pos: 40, Size: 10}}
+	for pos, want := range map[int64]int64{0: 0, 5: 0, 10: 0, 11: 11, 19: 19, 20: 20, 21: 20, 30: 20, 35: 35, 50: 40, 51: 51} {
+		assert.Equal(t, want, item.RunStart(pos), "pos %d", pos)
+	}
+	item.info.Rs = nil
+	assert.Equal(t, int64(7), item.RunStart(7))
+}

@@ -185,9 +185,15 @@ the data that has been downloaded present in them.
 This mode should support all normal file system operations and is
 otherwise identical to `--vfs-cache-mode` writes.
 
-When reading a file rclone will read `--buffer-size` plus
+When reading a file rclone will read up to `--buffer-size` plus
 `--vfs-read-ahead` bytes ahead.  The `--buffer-size` is buffered in memory
-whereas the `--vfs-read-ahead` is buffered on disk.
+whereas the `--vfs-read-ahead` is buffered on disk.  With
+`--vfs-read-chunk-streams` above 1 the streams buffer in memory, so both are
+buffered on disk.
+
+The `--vfs-read-ahead` is not used at once. The read ahead grows to four times
+what has been read without a gap, so a program which only looks into a file does
+not download all of it.
 
 When using this mode it is recommended that `--buffer-size` is not set
 too large and `--vfs-read-ahead` is set large if required.

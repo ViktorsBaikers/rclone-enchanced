@@ -37,6 +37,12 @@ const (
 	// If a downloader is within this range or --buffer-size
 	// whichever is the larger, we will reuse the downloader
 	minWindow = 1024 * 1024
+	// Read ahead this many times what was read without a break, within the
+	// limits of --buffer-size and --vfs-read-ahead
+	readAheadFactor = 4
+	// A downloader nobody has read from for this long makes room for a reader
+	// who waits elsewhere in the file
+	makeRoomAfter = time.Second
 )
 
 // ErrClosed is returned to a waiter whose range had not arrived when the
@@ -53,6 +59,10 @@ type Item interface {
 
 	// HasRange returns true if the current ranges entirely include range
 	HasRange(r ranges.Range) bool
+
+	// RunStart returns the start of the present bytes which reach
+	// up to pos without a hole, or pos if there are none.
+	RunStart(pos int64) int64
 
 	// WriteAtNoOverwrite writes b to the file, but will not overwrite
 	// already present ranges.
@@ -98,6 +108,14 @@ type waiter struct {
 	since   time.Time // when its last byte arrived, or when it started to wait
 }
 
+// aheadLimiter is a source which asks for more than was read from it.
+type aheadLimiter interface {
+	// Limit ends asking ahead of the reads at offset
+	Limit(offset int64)
+	// Asked returns the end of what has been asked for
+	Asked() int64
+}
+
 // downloader represents a running download for part of a file.
 type downloader struct {
 	last time.Time // when the last byte arrived that it can write, protected by dls.mu
@@ -114,11 +132,13 @@ type downloader struct {
 
 	// Read write
 	mu        sync.Mutex
-	start     int64 // start offset
-	offset    int64 // current offset
-	maxOffset int64 // maximum offset we are reading to
+	start     int64     // start offset
+	offset    int64     // current offset
+	maxOffset int64     // maximum offset we are reading to
+	wanted    time.Time // when somebody last read here
 	tr        *accounting.Transfer
 	in        *accounting.Account // input we are reading from
+	ahead     aheadLimiter        // source if it reads ahead with several streams
 	skipped   int64               // number of bytes we have skipped sequentially
 	writeErr  error               // cache write error from dl.Write, protected by mu
 	_closed   bool                // set to true if downloader is closed
@@ -250,6 +270,7 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 		offset:    r.Pos,
 		maxOffset: r.End(),
 		started:   time.Now(),
+		wanted:    time.Now(),
 	}
 
 	err = dl.open(dl.offset)
@@ -382,6 +403,27 @@ func (dls *Downloaders) _closeWaiters(err error) {
 	dls.waiters = nil
 }
 
+// readAhead returns how much to read after r.
+//
+// It grows with the cached bytes that reach up to r without a hole, so that a
+// short look into a file, as of a media scanner, does not download the whole
+// --vfs-read-ahead. They outlive a downloader, so a pause changes nothing.
+func (dls *Downloaders) readAhead(r ranges.Range) int64 {
+	least := int64(0)
+	if dls.parallel() {
+		least = int64(fs.GetConfig(dls.ctx).BufferSize)
+	}
+	most := least + max(int64(dls.opt.ReadAhead), 0)
+	return min(most, max(least, readAheadFactor*(r.End()-dls.item.RunStart(r.Pos))))
+}
+
+// parallel reports whether the source is read with several streams. They buffer
+// in memory, so --buffer-size counts as read ahead instead of a buffer of its
+// own, which would go on reading after the wanted range.
+func (dls *Downloaders) parallel() bool {
+	return dls.opt.ChunkStreams > 1
+}
+
 // ensure a downloader is running for the range if required.  If one isn't found
 // then it starts it.
 //
@@ -393,9 +435,7 @@ func (dls *Downloaders) _ensureDownloader(r ranges.Range) (err error) {
 	window := int64(fs.GetConfig(dls.ctx).BufferSize)
 
 	// Increase the read range by the read ahead if set
-	if dls.opt.ReadAhead > 0 {
-		r.Size += int64(dls.opt.ReadAhead)
-	}
+	r.Size += dls.readAhead(r)
 
 	// We may be reopening a downloader after a failure here or
 	// doing a tentative prefetch so check to see that we haven't
@@ -656,6 +696,9 @@ func (dls *Downloaders) kickWaiters() (err error) {
 			dls.logError("restart download failed", err)
 		}
 	}
+	for _, dl := range dls.dls {
+		dl.makeRoom()
+	}
 	if terminal := dls._terminalErrorLocked(); terminal != nil {
 		return terminal
 	}
@@ -777,7 +820,14 @@ func (dl *downloader) open(offset int64) (err error) {
 		dl.cancel()
 		return fmt.Errorf("vfs reader: failed to open source file: %w", err)
 	}
-	dl.in = dl.tr.Account(dl.dls.ctx, in0).WithBuffer() // account and buffer the transfer
+	dl.in = dl.tr.Account(dl.dls.ctx, in0) // account the transfer
+	if ahead, ok := in0.(aheadLimiter); ok {
+		dl.ahead = ahead
+		ahead.Limit(dl.maxOffset)
+	}
+	if !dl.dls.parallel() {
+		dl.in.WithBuffer()
+	}
 
 	dl.offset = offset
 
@@ -886,9 +936,13 @@ func (dl *downloader) download() (n int64, err error) {
 func (dl *downloader) setRange(r ranges.Range) {
 	// defer log.Trace(dl.dls.src, "r=%v", r)("")
 	dl.mu.Lock()
+	dl.wanted = time.Now()
 	maxOffset := r.End()
 	if maxOffset > dl.maxOffset {
 		dl.maxOffset = maxOffset
+		if dl.ahead != nil {
+			dl.ahead.Limit(maxOffset)
+		}
 	}
 	dl.mu.Unlock()
 	// fs.Debugf(dl.dls.src, "kicking downloader with maxOffset %d", maxOffset)
@@ -896,6 +950,23 @@ func (dl *downloader) setRange(r ranges.Range) {
 	case dl.kick <- struct{}{}:
 	default:
 	}
+}
+
+// makeRoom ends the read ahead if nobody reads here any more, as after a jump:
+// on a full line it takes its share from a reader who waits. What the streams
+// have asked for already is kept, and the next read here goes on.
+func (dl *downloader) makeRoom() {
+	dl.mu.Lock()
+	defer dl.mu.Unlock()
+	if time.Since(dl.wanted) < makeRoomAfter {
+		return
+	}
+	end := dl.offset
+	if dl.ahead != nil {
+		end = max(end, dl.ahead.Asked())
+		dl.ahead.Limit(end)
+	}
+	dl.maxOffset = min(dl.maxOffset, end)
 }
 
 // get the current range this downloader is working on

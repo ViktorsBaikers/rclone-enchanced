@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/asyncreader"
@@ -28,6 +29,9 @@ type parallel struct {
 	nstreams  int        // number of streams to use
 	streams   []*stream  // the opened streams in offset order - the current one is first
 	closed    bool       // has Close been called?
+
+	limit atomic.Int64 // only a read may start a stream from here on, 0 for no limit
+	asked atomic.Int64 // endStream, for readers without mu
 }
 
 // stream holds the info about a single download
@@ -227,9 +231,15 @@ func (cr *parallel) _open() (err error) {
 	}
 
 	// Make sure cr.nstreams are running
+	limit := cr.limit.Load()
 	for i := len(cr.streams); i < cr.nstreams; i++ {
+		if i > 0 && limit > 0 && cr.endStream >= limit {
+			break
+		}
+		// End each stream on a multiple of the chunk size, as the server
+		// needs one more block for a range which starts elsewhere.
+		chunkSize := cr.chunkSize - cr.endStream%cr.chunkSize
 		// clip to length of file
-		chunkSize := cr.chunkSize
 		newEndStream := cr.endStream + chunkSize
 		if newEndStream > size {
 			chunkSize = size - cr.endStream
@@ -242,6 +252,7 @@ func (cr *parallel) _open() (err error) {
 		}
 		cr.streams = append(cr.streams, s)
 		cr.endStream = newEndStream
+		cr.asked.Store(newEndStream)
 
 		if cr.endStream >= size {
 			break
@@ -335,6 +346,18 @@ func (cr *parallel) Close() error {
 
 	// Close all the streams
 	return cr._popStreams()
+}
+
+// Limit stops the reader from starting streams at or after offset ahead of a
+// read which needs them. It may be called at any time.
+func (cr *parallel) Limit(offset int64) {
+	cr.limit.Store(offset)
+}
+
+// Asked returns the end of what has been asked for. It may be called at any
+// time, also while a read hangs.
+func (cr *parallel) Asked() int64 {
+	return cr.asked.Load()
 }
 
 // Seek the file - for details see io.Seeker
