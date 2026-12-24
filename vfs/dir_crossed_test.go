@@ -91,7 +91,7 @@ func TestDirOperationsRepeatCrossedRead(t *testing.T) {
 		run       func(v *VFS, d *Dir) error
 	}{
 		{"remove folder", "dir/sub", func(_ *VFS, d *Dir) error { return d.cachedDir("sub").Remove() }},
-		{"remove entry", "dir", func(_ *VFS, d *Dir) error { return d.RemoveName("old") }},
+		{"remove entry", "dir", func(_ *VFS, d *Dir) error { return d.RemoveName("old", false) }},
 		{"rename", "dir", func(_ *VFS, d *Dir) error { return d.Rename("old", "new", d) }},
 		{"create", "dir", func(_ *VFS, d *Dir) error { _, err := d.Create("new", 0); return err }},
 		{"mkdir", "dir", func(_ *VFS, d *Dir) error { _, err := d.Mkdir("new"); return err }},

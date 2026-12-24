@@ -424,7 +424,7 @@ func (fsys *FS) Unlink(filePath string) (errc int) {
 	if errc != 0 {
 		return errc
 	}
-	return translateError(parentDir.RemoveName(leaf))
+	return translateError(parentDir.RemoveName(leaf, false))
 }
 
 // Mkdir creates a directory.
@@ -445,7 +445,7 @@ func (fsys *FS) Rmdir(dirPath string) (errc int) {
 	if errc != 0 {
 		return errc
 	}
-	return translateError(parentDir.RemoveName(leaf))
+	return translateError(parentDir.RemoveName(leaf, true))
 }
 
 // Rename renames a file.
@@ -646,6 +646,10 @@ func translateError(err error) (errc int) {
 		return -fuse.EINVAL
 	case vfs.ELOOP:
 		return -fuse.ELOOP
+	case vfs.ENOTDIR:
+		return -fuse.ENOTDIR
+	case vfs.EISDIR:
+		return -fuse.EISDIR
 	}
 	fs.Errorf(nil, "IO error: %v", err)
 	return -fuse.EIO

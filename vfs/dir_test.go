@@ -561,8 +561,8 @@ func TestDirRemoveVirtuals(t *testing.T) {
 
 	// Remove the directory's contents and then the directory, before a
 	// listing has confirmed the contents are gone.
-	require.NoError(t, dir.RemoveName("file1"))
-	require.NoError(t, root.RemoveName("dir"))
+	require.NoError(t, dir.RemoveName("file1", false))
+	require.NoError(t, root.RemoveName("dir", true))
 
 	assert.False(t, root.ForgetAll(), "root holds virtual entries after rmdir")
 
@@ -594,8 +594,15 @@ func TestDirRemoveAll(t *testing.T) {
 func TestDirRemoveName(t *testing.T) {
 	r, vfs, dir, _ := dirCreate(t)
 
+	require.NoError(t, r.Fremote.Mkdir(context.Background(), "dir/sub"))
+	dir.ForgetAll()
+	require.Equal(t, ENOTDIR, dir.RemoveName("file1", true))
+	require.Equal(t, EISDIR, dir.RemoveName("sub", false))
+	checkListing(t, dir, []string{"file1,14,false", "sub,0,true"})
+	require.NoError(t, dir.RemoveName("sub", true))
+
 	before := time.Now()
-	err := dir.RemoveName("file1")
+	err := dir.RemoveName("file1", false)
 	require.NoError(t, err)
 	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 	checkListing(t, dir, []string(nil))
@@ -608,7 +615,7 @@ func TestDirRemoveName(t *testing.T) {
 
 	// read only check
 	vfs.Opt.ReadOnly = true
-	err = dir.RemoveName("potato")
+	err = dir.RemoveName("potato", false)
 	assert.Equal(t, EROFS, err)
 }
 

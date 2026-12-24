@@ -1381,9 +1381,10 @@ func (d *Dir) DirEntry() (entry fs.DirEntry) {
 }
 
 // RemoveName removes the entry with the given name from the receiver,
-// which must be a directory.  The entry to be removed may correspond
-// to a file (unlink) or to a directory (rmdir).
-func (d *Dir) RemoveName(name string) error {
+// which must be a directory.  The entry to be removed must be a directory
+// if isDir is set (rmdir), otherwise a file (unlink), as another client may
+// have replaced it by the other kind.
+func (d *Dir) RemoveName(name string, isDir bool) error {
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
 	}
@@ -1392,6 +1393,12 @@ func (d *Dir) RemoveName(name string) error {
 	if err != nil {
 		fs.Errorf(d, "Dir.Remove error: %v", err)
 		return err
+	}
+	switch {
+	case isDir && !node.IsDir():
+		return ENOTDIR
+	case !isDir && node.IsDir():
+		return EISDIR
 	}
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Remove failed to set modtime on parent dir: %v", err)

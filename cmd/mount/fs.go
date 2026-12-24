@@ -106,6 +106,10 @@ func translateError(err error) error {
 		return fuse.Errno(syscall.ELOOP)
 	case vfs.ESTALE:
 		return fuse.Errno(syscall.ESTALE)
+	case vfs.ENOTDIR:
+		return fuse.Errno(syscall.ENOTDIR)
+	case vfs.EISDIR:
+		return fuse.Errno(syscall.EISDIR)
 	}
 	fs.Errorf(nil, "IO error: %v", err)
 	return err
