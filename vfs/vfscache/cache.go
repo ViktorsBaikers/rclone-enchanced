@@ -365,16 +365,15 @@ func (c *Cache) finishSaves() error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), moveCheckTimeout)
+	defer cancel()
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue // of a cache for a directory of this remote
 		}
 		osPath := filepath.Join(c.metaTmp, entry.Name())
 		if strings.HasPrefix(entry.Name(), movePrefix) || strings.HasPrefix(entry.Name(), dirMovePrefix) {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), moveCheckTimeout)
-			err := c.finishMove(ctx, osPath)
-			cancel()
-			if err != nil {
+			if err := c.finishMove(ctx, osPath); err != nil {
 				fs.Errorf(c.fremote, "vfs cache: failed to finish an interrupted rename: %v", err)
 			}
 		} else if err := os.Remove(osPath); err != nil && !os.IsNotExist(err) {

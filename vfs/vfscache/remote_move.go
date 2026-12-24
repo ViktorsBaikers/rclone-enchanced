@@ -196,7 +196,8 @@ func (c *Cache) finishDirMove(record string, info Info) error {
 // one could go over the other.
 var errMoveUnknown = errors.New("rclone ended while the file was renamed and the remote does not tell whether that happened")
 
-// moveCheckTimeout limits how long a record can hold up the start.
+// moveCheckTimeout limits how long all records of moved files together can hold up
+// the start.
 var moveCheckTimeout = 10 * time.Second
 
 func moveUnknown(err error) error {
