@@ -114,5 +114,8 @@ func translateError(err error) error {
 		return fuse.Errno(syscall.EISDIR)
 	}
 	fs.Errorf(nil, "IO error: %v", err)
+	if fserrors.IsErrNoSpace(err) { // in the cache
+		return fuse.Errno(syscall.ENOSPC)
+	}
 	return err
 }
