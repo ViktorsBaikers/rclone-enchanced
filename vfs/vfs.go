@@ -192,7 +192,8 @@ type VFS struct {
 	pollMu           sync.Mutex
 	pollChan         chan time.Duration
 	namespace        *dirNamespace // only for backends with scoped notifications
-	inUse            atomic.Int32  // count of number of opens
+	refreshing       atomic.Pointer[treeRefresh]
+	inUse            atomic.Int32 // count of number of opens
 
 	dirReadWait func(time.Duration) // nil sleeps for real
 }

@@ -113,6 +113,36 @@ func TestRefreshCrossedByChange(t *testing.T) {
 	}
 }
 
+// While a refresh runs, a film opens without waiting for it, and a walk of the
+// tree does not ask for every folder itself.
+func TestReadersDuringRefresh(t *testing.T) {
+	const folders = 100
+	var rows []api.FileInfo
+	for i := range folders {
+		rows = append(rows, b3VFSRow(b3VFSResource(i), "", fmt.Sprintf("d%02d", i), "folder"),
+			b3VFSRow(b3VFSResource(1000+i), b3VFSResource(i), "film", "file"))
+	}
+	c := new(b3VFSCatalog)
+	c.replace(rows...)
+	f, streams := b3VFSBackend(t, "", c.serve)
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	b3VFSStart(t, streams).send(t, b3VFSReady("replay", 10))
+	gate, release := b3VFSGate(t, "", true)
+	c.gate = gate
+	result := make(chan error, 1)
+	go func() { result <- v.root.refreshTree() }()
+	b3VFSReceive(t, gate.entered)
+
+	b3VFSID(t, v, "d00/film", b3VFSResource(1000)) // the refresh hangs and this returns
+
+	time.AfterFunc(300*time.Millisecond, release)
+	for i := range folders {
+		b3VFSID(t, v, fmt.Sprintf("d%02d/film", i), b3VFSResource(1000+i))
+	}
+	require.NoError(t, b3VFSReceive(t, result))
+	require.Less(t, c.count(), folders/2, "requests")
+}
+
 // Several changes in a row, as when a season arrives, do not end a refresh, and
 // a folder that never stops changing does.
 func TestRefreshTries(t *testing.T) {

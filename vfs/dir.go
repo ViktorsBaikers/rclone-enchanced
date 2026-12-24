@@ -609,6 +609,10 @@ func (d *Dir) DelVirtual(leaf string) {
 func (d *Dir) _readDir() (err error) {
 	when := time.Now()
 	age, stale, epoch := d._readState(when)
+	if stale && d._waitForRefresh() {
+		when = time.Now()
+		age, stale, epoch = d._readState(when)
+	}
 	if !stale {
 		return nil
 	}

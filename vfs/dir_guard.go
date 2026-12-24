@@ -5,6 +5,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -228,8 +229,56 @@ func (vfs *VFS) waitForChanges() {
 	}
 }
 
+// A reader of a folder that a running refresh covers waits for it, or each of
+// thousands of folders is asked for twice. The first ones do not, so that a film
+// opens at once; a walk of the whole tree then waits longer with each folder.
+const (
+	refreshWaitFree  = 8                      // folders without a wait
+	refreshWaitStep  = 10 * time.Millisecond  // longer for each folder
+	refreshWaitMax   = 100 * time.Millisecond // for one folder, as a film may open beside the walk
+	refreshWaitLimit = 30 * time.Second       // after the start of the refresh nobody waits
+)
+
+// treeRefresh is a running refresh of the tree at path.
+type treeRefresh struct {
+	path    string
+	started time.Time
+	readers atomic.Int64 // folders somebody asked for
+	done    chan struct{}
+}
+
+// _waitForRefresh waits a short time for a refresh that covers d. It reports
+// whether it did. Call with d.mu held; it is released meanwhile.
+func (d *Dir) _waitForRefresh() bool {
+	r := d.vfs.refreshing.Load()
+	if r == nil || r.path != "" && d.path != r.path && !strings.HasPrefix(d.path, r.path+"/") || time.Since(r.started) > refreshWaitLimit {
+		return false
+	}
+	n := r.readers.Add(1) - refreshWaitFree
+	if n <= 0 {
+		return false
+	}
+	timer := time.NewTimer(min(time.Duration(n)*refreshWaitStep, refreshWaitMax))
+	defer timer.Stop()
+	d.mu.Unlock()
+	defer d.mu.Lock()
+	select {
+	case <-r.done:
+	case <-timer.C:
+	case <-d.vfs.ctx.Done():
+	}
+	return true
+}
+
 // refreshTree is refresh for the directory with everything below it.
 func (d *Dir) refreshTree() error {
+	if d.vfs.namespace != nil {
+		r := &treeRefresh{path: d.Path(), started: time.Now(), done: make(chan struct{})}
+		if d.vfs.refreshing.CompareAndSwap(nil, r) {
+			defer close(r.done)
+			defer d.vfs.refreshing.Store(nil)
+		}
+	}
 	return d.refresh(d.readDirTree)
 }
 
