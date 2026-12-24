@@ -1032,3 +1032,19 @@ func TestKillWhileTruncatingAndAppending(t *testing.T) {
 	}
 	assert.Greater(t, short, 1)
 }
+
+// A file that is removed while it is loaded again does not come back.
+func TestReloadOfRemovedFile(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("contents"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.addVirtual())
+	assert.Len(t, avInfos.get(), 1)
+	avInfos.reset()
+	c.Remove("f")
+	require.NoError(t, item.addVirtual()) // the open handle still has the data
+	assert.Empty(t, avInfos.get())
+	require.NoError(t, item.Close(nil))
+}

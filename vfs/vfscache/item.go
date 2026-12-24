@@ -1663,7 +1663,17 @@ func (item *Item) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// put the file into the directory listings
+	return item.addVirtual()
+}
+
+// addVirtual puts the file into the directory listings, unless it was removed.
+func (item *Item) addVirtual() error {
+	item.mu.Lock()
+	unlinked := item.unlinked
+	item.mu.Unlock()
+	if unlinked {
+		return nil
+	}
 	size, err := item.GetSize()
 	if err != nil {
 		return fmt.Errorf("reload: failed to read size: %w", err)
