@@ -1033,6 +1033,29 @@ func TestKillWhileTruncatingAndAppending(t *testing.T) {
 	assert.Greater(t, short, 1)
 }
 
+// countingFs counts the lookups.
+type countingFs struct {
+	fs.Fs
+	lookups atomic.Int32
+}
+
+func (f *countingFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	f.lookups.Add(1)
+	return f.Fs.NewObject(ctx, remote)
+}
+
+// After the time limit of the start the remote is not asked for the other records,
+// as each request would first wait in the pacer.
+func TestNoLookupsAfterTimeLimit(t *testing.T) {
+	remote := &countingFs{}
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { remote.Fs = f; return remote }, 24*time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.hasMoved(ctx, Info{MoveFrom: "A", MoveTo: "B"})
+	require.ErrorIs(t, err, errMoveUnknown)
+	assert.Zero(t, remote.lookups.Load())
+}
+
 // A file that is removed while it is loaded again does not come back.
 func TestReloadOfRemovedFile(t *testing.T) {
 	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)

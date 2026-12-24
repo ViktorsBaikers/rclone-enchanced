@@ -345,6 +345,9 @@ func (c *Cache) checkRemoteMove(ctx context.Context, record string, info Info) (
 // hasMoved reports whether the file of a record from RecordMove has its new name
 // on the remote. It moves the file if nothing has that name any more.
 func (c *Cache) hasMoved(ctx context.Context, info Info) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, moveUnknown(err) // the pacer would wait before the request fails
+	}
 	src, err := c.fremote.NewObject(ctx, info.MoveFrom)
 	if err == nil {
 		// The file with the new name is deleted before the move. Go on if that
