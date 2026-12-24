@@ -102,6 +102,7 @@ type Item struct {
 	owner             any          // the file of the first of these handles
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
+	savedRead         int64        // how much of the file was present at the last of them
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
 	syncErr           error        // the last failure to sync the data, for the next fsync of a program
@@ -554,6 +555,7 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 // call with the lock held
 func (item *Item) _noteSaved(synced bool) {
 	item.savedInfo, item.loadedInfo = nil, nil
+	item.savedRead = item.info.Rs.Size()
 	if synced && item.info.Dirty {
 		info := item.info
 		info.Rs = slices.Clone(info.Rs)
@@ -1467,6 +1469,21 @@ func (item *Item) closeAfterGrace() {
 	err := item._actualClose(nil, false)
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: close after grace period failed: %v", err)
+	}
+}
+
+// saveRead saves which parts of an open file are cached if that has changed
+// since the last save, so that a kill does not cost them. It does not sync: a
+// power cut costs at most another download, see _dropHoles, and readers wait for
+// the lock meanwhile. A file with changes has its own saves.
+func (item *Item) saveRead() {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.fd == nil || item.info.Rs.Size() == item.savedRead || item.info.Dirty || item._mustSync() {
+		return
+	}
+	if err := item._save(); err != nil {
+		fs.Errorf(item.name, "vfs cache: failed to save which parts are cached: %v", err)
 	}
 }
 

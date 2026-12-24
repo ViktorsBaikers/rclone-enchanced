@@ -865,6 +865,7 @@ func (c *Cache) Wait() {
 	c.mu.Unlock()
 	for _, item := range items {
 		item.endGrace()
+		item.saveRead()
 	}
 }
 
@@ -1890,13 +1891,17 @@ func (c *Cache) clean(kicked bool) {
 	// Stats
 	c.mu.Lock()
 	newItems, newUsed := len(c.item), fs.SizeSuffix(c.used)
-	totalInUse := 0
+	var inUse []*Item
 	for _, item := range c.item {
 		if item.inUse() {
-			totalInUse++
+			inUse = append(inUse, item)
 		}
 	}
 	c.mu.Unlock()
+	totalInUse := len(inUse)
+	for _, item := range inUse {
+		item.saveRead()
+	}
 	uploadsInProgress, uploadsQueued := c.writeback.Stats()
 
 	stats := fmt.Sprintf("objects %d (was %d) in use %d, to upload %d, uploading %d, total size %v (was %v)",

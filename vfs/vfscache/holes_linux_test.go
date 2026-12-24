@@ -3,7 +3,6 @@ package vfscache
 import (
 	"bytes"
 	"context"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -18,17 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
-
-// openedObject counts how often it is read.
-type openedObject struct {
-	fs.Object
-	opens *int
-}
-
-func (o openedObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	*o.opens++
-	return o.Object.Open(ctx, options...)
-}
 
 func punch(t *testing.T, osPath string, r ranges.Range) {
 	f, err := os.OpenFile(osPath, os.O_RDWR, 0)
