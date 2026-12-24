@@ -378,7 +378,7 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 	})
 	if err != nil {
 		fs.Debugf(o.fs, "upload session create failed: %s", logCause(err))
-		if sameKeyHasEnded(err) { // nothing was sent to that session, because its name was never known
+		if sameKeyHasEnded(err) { // this rclone has sent nothing to that session, because it never knew its name
 			if err := admission.restart(ctx, selected.key); err != nil {
 				return nil, err
 			}

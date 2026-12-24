@@ -95,7 +95,7 @@ terminal or undecodable outcomes do not select another session or re-resolve
 the parent, with three exceptions, in which the same frozen request gets a new
 key: TelDrive reports the session as aborted or expired while its destination is
 still available; the session has completed with other bytes than the source has
-now; or it ended before rclone received its ID, so that no part was sent to it.
+now; or it ended before this rclone received its ID and could send a part to it.
 An expired session is replaced only after TelDrive has confirmed its abort, so a
 completion that is still running either wins or is refused. Guarded uploads
 never replace a session. A compatible session found during initial resume is
