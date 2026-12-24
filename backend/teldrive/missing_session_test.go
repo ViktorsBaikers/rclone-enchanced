@@ -105,6 +105,7 @@ func TestMissingSessionChangedSource(t *testing.T) {
 	s.loseDone = func(int) bool { return true }
 	_, err := f.Put(ctx, bytes.NewReader(c.data), src)
 	require.Error(t, err)
+	s.trash(s.stored[0])
 	s.foreign(c.data).Name = "source"
 	old := c.data
 	c.change(4, "late")
