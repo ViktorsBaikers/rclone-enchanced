@@ -69,6 +69,7 @@ type wrapServer struct {
 	dones        int                          // completions
 	onGet        func(session int)            // runs before a session is read, without the lock
 	onPart       func(session, part int)      // runs after a part was received, without the lock
+	preferred    bool                         // sessions get the part size that the client asks for
 	requests     []string                     // method and path of each request
 }
 
@@ -260,7 +261,7 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		if guarded {
 			var request api.GuardedUploadCreateRequest
 			assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&request))
-			body = api.UploadCreateRequest{Name: request.Name, Size: request.Size, MimeType: request.MimeType, ModTime: request.ModTime, ConflictPolicy: "fail"}
+			body = api.UploadCreateRequest{Name: request.Name, Size: request.Size, MimeType: request.MimeType, ModTime: request.ModTime, ConflictPolicy: "fail", PreferredPartSize: request.PreferredPartSize}
 			if request.Destination.ParentID != nil {
 				body.ParentId = *request.Destination.ParentID
 			}
@@ -290,6 +291,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",
 			PartSize: tdhash.BlockSize, RequiresCompletionManifest: true, ExpiresAt: time.Now().Add(time.Hour),
 		}}
+		if s.preferred {
+			session.PartSize = body.PreferredPartSize
+		}
 		s.sessions[session.ID] = session
 		s.order = append(s.order, session.ID)
 		if s.loseNew != nil && s.loseNew(body.Name) {

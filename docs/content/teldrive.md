@@ -304,9 +304,17 @@ Properties:
 
 Upload chunk size.
 
-Files larger than this will be uploaded in multiple chunks. The chunk size
-is automatically aligned to the nearest 16 MiB multiple (the BLAKE3 tree
-hash block size) for optimal hashing performance.
+This is the largest chunk. Files larger than this will be uploaded in
+multiple chunks. The chunk size is automatically aligned to the nearest
+16 MiB multiple (the BLAKE3 tree hash block size) for optimal hashing
+performance.
+
+If more of the streams of --teldrive-upload-concurrency get work with
+smaller chunks, of at least 128 MiB, and the upload ends at least 10 %
+earlier, it uses those: with 16 streams 2 GiB go in 16 chunks of 128 MiB
+instead of 4 of 512 MiB. Several uploads at the same time share the streams.
+Files below --multi-thread-cutoff and those of unknown size are sent in
+chunks of the full size.
 
 Larger chunk sizes reduce the number of API calls. Uploads of unknown size
 use more memory with them: one chunk is buffered per concurrent upload stream.
@@ -413,8 +421,9 @@ Here are the Advanced options specific to teldrive (Tel Drive).
 Number of chunks to upload in parallel per file.
 
 Higher concurrency can speed up large file uploads at the cost of
-potential rate-limiting. For an upload of unknown size each concurrent
-stream also buffers one chunk in memory.
+potential rate-limiting: there is no gain above the number of bots. It also
+decides the size of the chunks, see --teldrive-chunk-size. For an upload of
+unknown size each concurrent stream also buffers one chunk in memory.
 
 
 Properties:

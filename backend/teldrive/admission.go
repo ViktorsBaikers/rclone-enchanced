@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/backend/teldrive/api"
+	"github.com/rclone/rclone/backend/teldrive/tdhash"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/filter"
@@ -92,6 +93,7 @@ type uploadAdmission struct {
 }
 
 type admissionSnapshot struct {
+	partSize     int64 // of a new request
 	version      uint64
 	key          string
 	request      *api.UploadCreateRequest
@@ -416,7 +418,8 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 		if request != nil && (request.Name != f.opt.Enc.FromStandardName(path.Base(effective)) ||
 			request.Size != sourceFingerprint.Size || !request.ModTime.Equal(sourceFingerprint.ModTime) ||
 			request.MimeType != sourceFingerprint.MIME || request.Encryption != f.opt.EncryptFiles ||
-			request.ConflictPolicy != "replace" || request.PreferredPartSize != int64(f.opt.ChunkSize)) {
+			request.ConflictPolicy != "replace" || request.PreferredPartSize <= 0 || request.PreferredPartSize > int64(f.opt.ChunkSize) ||
+			request.PreferredPartSize%tdhash.BlockSize != 0) {
 			return nil, errAdmissionConflict
 		}
 		digest := admissionDigest([]any{identity.remote, identity.source, identity.sourcePath, identity.requestedTarget, fingerprint})

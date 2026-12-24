@@ -1,6 +1,7 @@
 package teldrive
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -503,7 +504,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 		request := api.UploadCreateRequest{
 			ParentId: requestParentID(directoryID), Name: o.fs.opt.Enc.FromStandardName(leaf),
 			Size: src.Size(), MimeType: fs.MimeType(ctx, src), ModTime: src.ModTime(ctx),
-			Encryption: o.fs.opt.EncryptFiles, ConflictPolicy: "replace", PreferredPartSize: int64(o.fs.opt.ChunkSize),
+			Encryption: o.fs.opt.EncryptFiles, ConflictPolicy: "replace", PreferredPartSize: cmp.Or(selected.partSize, int64(o.fs.opt.ChunkSize)),
 		}
 		if err := admission.FreezeRequest(ctx, request); err != nil {
 			return nil, err
@@ -560,7 +561,7 @@ func (o *Object) prepareGuardedUpload(ctx context.Context, admission *uploadAdmi
 	payload := api.GuardedUploadCreateRequest{
 		Destination: intent.destination, Name: request.Name, Size: request.Size,
 		MimeType: request.MimeType, ModTime: request.ModTime, Encryption: &encryption,
-		PreferredPartSize: int64(o.fs.opt.ChunkSize),
+		PreferredPartSize: request.PreferredPartSize,
 	}
 	opts := rest.Opts{
 		Method: http.MethodPost, Path: "/api/v1/uploads/guarded",

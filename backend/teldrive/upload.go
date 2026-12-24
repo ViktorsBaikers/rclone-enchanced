@@ -202,7 +202,14 @@ func (w *objectChunkWriter) Abort(ctx context.Context) error {
 	return err
 }
 
-func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.ObjectInfo) (info *uploadInfo, err error) {
+// prepareUpload selects or creates the session of an upload that sends one part
+// after the other.
+func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.ObjectInfo) (*uploadInfo, error) {
+	return o.prepareStreams(ctx, remote, src, 1)
+}
+
+// prepareStreams is prepareUpload for up to streams parts at once.
+func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.ObjectInfo, streams int) (info *uploadInfo, err error) {
 	requestedRemote := remote
 	if intent, ok := admissionIntent(ctx); ok {
 		requestedRemote = intent.DestinationRemote
@@ -220,6 +227,9 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 	admission.addUser()
 	selected := admission.snapshot()
 	fresh := !selected.createSent
+	if selected.request == nil {
+		selected.partSize = o.fs.partSlots.reserve(admission, src.Size(), int64(o.fs.opt.ChunkSize), streams)
+	}
 	if o.fs.opt.GuardedUpload && admission.wrapped {
 		o.fs.noteUnguardedWrapper()
 	} else if o.fs.opt.GuardedUpload {
@@ -245,7 +255,7 @@ func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.Object
 		request := api.UploadCreateRequest{
 			ParentId: requestParentID(directoryID), Name: o.fs.opt.Enc.FromStandardName(leaf),
 			Size: selected.source.Size, MimeType: selected.source.MIME, ModTime: selected.source.ModTime,
-			Encryption: o.fs.opt.EncryptFiles, ConflictPolicy: "replace", PreferredPartSize: int64(o.fs.opt.ChunkSize),
+			Encryption: o.fs.opt.EncryptFiles, ConflictPolicy: "replace", PreferredPartSize: selected.partSize,
 		}
 		if existingParent && !admission.wrapped {
 			resumed, err := o.findResumableUpload(ctx, request, leaf, directoryID, admission)
@@ -742,6 +752,7 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 	if info == nil || info.uploadID == "" || partNo < 1 || size < 0 {
 		return nil, fmt.Errorf("invalid TelDrive upload part")
 	}
+	defer o.fs.partSlots.use(info.admission)()
 	path := fmt.Sprintf("/api/v1/uploads/%s/parts/%d", info.uploadID, partNo)
 	var guardHeaders map[string]string
 	if info.guarded != nil {
@@ -873,6 +884,7 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 		return nil, fmt.Errorf("invalid TelDrive upload session")
 	}
 	defer func() { o.fs.logUploadComplete(info, completed, err) }()
+	o.fs.partSlots.release(info.admission)
 	if info.guarded != nil {
 		return o.completeGuardedUpload(ctx, info)
 	}
