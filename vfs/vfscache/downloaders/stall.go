@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/asyncreader"
 )
 
 // feeds knows what arrives from the source for one downloader. The downloader
@@ -67,11 +68,12 @@ func onlyCancelled(err error) bool {
 	return false
 }
 
-// arrived returns when the last byte arrived that brings the downloader
-// closer to offset. Bytes behind a hole do not count.
+// arrived returns when the last byte arrived that the downloader can write
+// next, as it has written all up to offset. Bytes behind a hole do not count.
 func (fds *feeds) arrived(offset int64) (last time.Time) {
 	fds.mu.Lock()
 	defer fds.mu.Unlock()
+	written := offset
 	if fds.busy == 0 && !fds.bad && !fds.done {
 		return time.Now() // it waits for something else, as --bwlimit
 	}
@@ -84,6 +86,9 @@ func (fds *feeds) arrived(offset int64) (last time.Time) {
 		if f.last.After(last) {
 			last = f.last
 		}
+	}
+	if !fds.done && offset-written >= asyncreader.BufferSize {
+		return time.Now() // a whole block waits for the disk or --bwlimit
 	}
 	return last
 }
@@ -215,11 +220,17 @@ func (e *stallError) wait(dls *Downloaders) error {
 	return fmt.Errorf("%w, last error: %v", e, last.err)
 }
 
-// _failStalled ends the waiters for which no byte arrived for stallLimit,
-// together with the downloaders which should have served them.
+// _failStalled ends the waiters and the downloaders for which no byte arrived
+// for stallLimit. A younger waiter gets a new downloader in place of its own.
 //
 // Call with the mutex held
 func (dls *Downloaders) _failStalled() {
+	for _, dl := range dls.dls {
+		_, offset := dl.getRange()
+		if last := dl.feeds.arrived(offset); last.After(dl.last) {
+			dl.last = last
+		}
+	}
 	window := max(int64(fs.GetConfig(dls.ctx).BufferSize), minWindow)
 	waiters := dls.waiters[:0]
 	for _, w := range dls.waiters {
@@ -229,8 +240,8 @@ func (dls *Downloaders) _failStalled() {
 			// as in _ensureDownloader
 			if start, offset := dl.getRange(); missing >= start && missing < offset+window {
 				serving = append(serving, dl)
-				if last := dl.feeds.arrived(missing); last.After(w.since) {
-					w.since = last
+				if dl.last.After(w.since) {
+					w.since = dl.last
 				}
 			}
 		}
@@ -244,4 +255,9 @@ func (dls *Downloaders) _failStalled() {
 		w.errChan <- &stallError{since: w.since, ended: serving}
 	}
 	dls.waiters = waiters
+	for _, dl := range dls.dls {
+		if min(time.Since(dl.started), time.Since(dl.last)) >= stallLimit {
+			dl.cancel()
+		}
+	}
 }

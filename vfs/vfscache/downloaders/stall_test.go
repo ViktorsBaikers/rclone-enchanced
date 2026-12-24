@@ -338,3 +338,68 @@ func TestBandwidthLimitIsNoStall(t *testing.T) {
 		require.NoError(t, dls.Close(nil))
 	})
 }
+
+// Nor is one whose bytes are in memory and wait for --bwlimit or the disk,
+// although another request gets no answer.
+func TestSlowWriteBesideSilentRequestIsNoStall(t *testing.T) {
+	_ = pool.Global()
+	synctest.Test(t, func(t *testing.T) {
+		accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: 8 * 1024, Rx: 8 * 1024})
+		defer accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: -1, Rx: -1})
+		_, dls := newScripted(t, 64*mib, 4, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			if start >= 4*mib {
+				in = silence(ctx)
+			}
+			return io.NopCloser(in), nil
+		})
+		defer func() { require.NoError(t, dls.Close(nil)) }()
+		require.NoError(t, waitFor(t, download(dls, ranges.Range{Pos: 0, Size: 3 * mib}), time.Hour, "read"))
+	})
+}
+
+// A read ahead whose connection died while nobody read does not cost the next
+// reader an error.
+func TestSilentReadAheadIsReplaced(t *testing.T) {
+	_ = pool.Global()
+	for _, streams := range []int{0, 4} {
+		for _, pause := range []time.Duration{0, 10 * time.Second, 50 * time.Second, 5 * time.Minute, time.Hour} {
+			t.Run(fmt.Sprintf("%d streams/%v", streams, pause), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					start := time.Now()
+					_, dls := newScripted(t, 64*mib, streams, func(ctx context.Context, from int64, in io.Reader) (io.ReadCloser, error) {
+						if time.Since(start) < 5*time.Second {
+							in = io.MultiReader(io.LimitReader(in, max(0, 8*mib-from)), silence(ctx))
+						}
+						return io.NopCloser(in), nil
+					})
+					defer func() { require.NoError(t, dls.Close(nil)) }()
+					dls.opt.ReadAhead = 32 * mib
+					require.NoError(t, waitFor(t, download(dls, ranges.Range{Pos: 0, Size: mib}), time.Minute, "read"))
+					time.Sleep(6*time.Second + pause)
+					began := time.Now()
+					require.NoError(t, waitFor(t, download(dls, ranges.Range{Pos: 8 * mib, Size: mib}), time.Hour, "read after the pause"))
+					assert.LessOrEqual(t, time.Since(began), max(time.Second, stallLimit+backgroundKickerInterval-pause))
+				})
+			})
+		}
+	}
+}
+
+// A silent part before the one a reader waits for holds it up too, as the
+// downloader writes in order.
+func TestSilentPartBeforeTheReader(t *testing.T) {
+	_ = pool.Global()
+	synctest.Test(t, func(t *testing.T) {
+		_, dls := newScripted(t, 64*mib, 4, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			if start < 4*mib {
+				in = silence(ctx)
+			}
+			return io.NopCloser(slow(ctx, in)), nil
+		})
+		require.NoError(t, dls.EnsureDownloader(ranges.Range{Pos: 0, Size: mib}))
+		start := time.Now()
+		_ = waitFor(t, download(dls, ranges.Range{Pos: 4 * mib, Size: 64 * 1024}), time.Hour, "read")
+		assert.LessOrEqual(t, time.Since(start), stallLimit+backgroundKickerInterval)
+		require.NoError(t, dls.Close(nil))
+	})
+}

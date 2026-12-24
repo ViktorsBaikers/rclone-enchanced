@@ -116,14 +116,17 @@ type aheadLimiter interface {
 
 // downloader represents a running download for part of a file.
 type downloader struct {
+	last time.Time // when the last byte arrived that it can write, protected by dls.mu
+
 	// Write once
-	ctx    context.Context    // for reading the source
-	cancel context.CancelFunc // ends reading at once
-	feeds  feeds              // what arrives from the source
-	dls    *Downloaders       // parent structure
-	quit   chan struct{}      // close to quit the downloader
-	wg     sync.WaitGroup     // to keep track of downloader goroutine
-	kick   chan struct{}      // kick the downloader when needed
+	started time.Time
+	ctx     context.Context    // for reading the source
+	cancel  context.CancelFunc // ends reading at once
+	feeds   feeds              // what arrives from the source
+	dls     *Downloaders       // parent structure
+	quit    chan struct{}      // close to quit the downloader
+	wg      sync.WaitGroup     // to keep track of downloader goroutine
+	kick    chan struct{}      // kick the downloader when needed
 
 	// Read write
 	mu        sync.Mutex
@@ -231,6 +234,7 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 		start:     r.Pos,
 		offset:    r.Pos,
 		maxOffset: r.End(),
+		started:   time.Now(),
 		wanted:    time.Now(),
 	}
 
@@ -619,6 +623,7 @@ func (dls *Downloaders) kickWaiters() (err error) {
 	dls._dispatchWaiters()
 
 	if len(dls.waiters) == 0 {
+		dls._failStalled() // so that the next reader does not join a dead one
 		dls._resetErrorsLocked()
 		return nil
 	}
