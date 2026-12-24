@@ -20,11 +20,12 @@ import (
 type clockInfo struct {
 	os.FileInfo
 	ctime time.Time
+	dev   uint64
 }
 
 func (i clockInfo) Sys() any {
 	stat := *i.FileInfo.Sys().(*syscall.Stat_t)
-	stat.Ctim = syscall.NsecToTimespec(i.ctime.UnixNano())
+	stat.Ctim, stat.Dev = syscall.NsecToTimespec(i.ctime.UnixNano()), i.dev
 	return &stat
 }
 
@@ -33,7 +34,7 @@ func TestAdoptHash(t *testing.T) {
 	root := t.TempDir()
 	var stat unix.Statfs_t
 	require.NoError(t, unix.Statfs(root, &stat))
-	trusted := stat.Type == unix.EXT4_SUPER_MAGIC || stat.Type == unix.XFS_SUPER_MAGIC || stat.Type == unix.BTRFS_SUPER_MAGIC
+	trusted := stat.Type == unix.EXT4_SUPER_MAGIC || stat.Type == unix.XFS_SUPER_MAGIC
 	restore := func(name string) {
 		require.NoError(t, os.Chtimes(name, time.Unix(1000, 0), time.Unix(1000, 0)))
 	}
@@ -69,6 +70,14 @@ func TestAdoptHash(t *testing.T) {
 		{name: "never read", run: func(*testing.T, fs.Object, string) {}},
 		{name: "just written", fresh: true, run: func(_ *testing.T, o fs.Object, _ string) { read(o) }},
 		{name: "no check updated", opt: configmap.Simple{"no_check_updated": "true"}, run: func(_ *testing.T, o fs.Object, _ string) { read(o) }},
+		{name: "read again after a change", want: trusted, run: func(_ *testing.T, o fs.Object, name string) {
+			read(o)
+			write(name, "data")
+			read(o)
+			time.Sleep(2100 * time.Millisecond)
+			o.(*Object).ForgetReads()
+			read(o)
+		}},
 		{name: "changed after the read", run: func(_ *testing.T, o fs.Object, name string) {
 			read(o)
 			write(name, "DATA")
@@ -108,7 +117,7 @@ func TestAdoptHash(t *testing.T) {
 	for _, tc := range tests {
 		write(files(tc.name), "data")
 	}
-	time.Sleep(1100 * time.Millisecond)
+	time.Sleep(2100 * time.Millisecond)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			name := files(tc.name)
@@ -135,13 +144,18 @@ func TestAdoptHash(t *testing.T) {
 		})
 	}
 
-	t.Run("clock", func(t *testing.T) {
+	t.Run("clock and device", func(t *testing.T) {
 		fd, err := os.Open(files("never read"))
 		require.NoError(t, err)
 		defer func() { require.NoError(t, fd.Close()) }()
 		info, err := fd.Stat()
 		require.NoError(t, err)
 		assert.Equal(t, trusted, showsEveryChange(fd, info))
-		assert.False(t, showsEveryChange(fd, clockInfo{info, time.Now().Add(time.Hour)}), "set back")
+		device := info.Sys().(*syscall.Stat_t).Dev
+		old := time.Now().Add(-time.Hour)
+		assert.Equal(t, trusted, showsEveryChange(fd, clockInfo{info, old, device}))
+		assert.False(t, showsEveryChange(fd, clockInfo{info, time.Now().Add(time.Hour), device}), "set back")
+		assert.False(t, showsEveryChange(fd, clockInfo{info, time.Now().Add(-1500 * time.Millisecond), device}), "could be the same second")
+		assert.False(t, showsEveryChange(fd, clockInfo{info, old, unix.Mkdev(0, 40)}), "9p with the type of its server")
 	})
 }

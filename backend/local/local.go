@@ -1571,6 +1571,13 @@ func (o *Object) AdoptHash(ty hash.Type, value string, size int64) bool {
 	return true
 }
 
+// ForgetReads makes AdoptHash depend only on the reads of o that start after it.
+func (o *Object) ForgetReads() {
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	o.read, o.mixed = nil, false
+}
+
 // Returns a ReadCloser() object that contains the contents of a symbolic link
 func (o *Object) openTranslatedLink(offset, limit int64) (lrc io.ReadCloser, err error) {
 	// Read the link and return the destination  it as the contents of the object
