@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -485,8 +486,6 @@ type Server struct {
 // of fs and the Nodes and Handles it makes available.  It returns only
 // when the connection has been closed or an unexpected error occurs.
 func (s *Server) Serve(fs FS) error {
-	defer s.wg.Wait() // Wait for worker goroutines to complete before return
-
 	s.fs = fs
 	if dyn, ok := fs.(FSInodeGenerator); ok {
 		s.dynamicInode = dyn.GenerateInode
@@ -507,33 +506,75 @@ func (s *Server) Serve(fs FS) error {
 	})
 	s.handle = append(s.handle, nil)
 
-	// Goroutines that have served a request wait here for the next one: a new
-	// one would have to grow its stack again. There are never more than the
-	// kernel has sent requests at the same time.
-	idle := make(chan fuse.Request)
-	defer close(idle)
+	return s.serveRequests()
+}
 
-	for {
-		req, err := s.conn.ReadRequest()
-		if err != nil {
-			if err == io.EOF {
-				break
+// idleReaders is how many goroutines at most wait for the next request.
+const idleReaders = 4
+
+// serveRequests reads and serves requests until the connection is closed. Each
+// goroutine serves what it has read itself, as handing it to another one costs
+// more than a small request, and sees to it before that another one reads.
+// A goroutine whose read has failed ends, and the error is returned when the
+// others, which may still be reading, have ended too.
+func (s *Server) serveRequests() error {
+	var (
+		readers atomic.Int32          // goroutines which read or are about to
+		spare   = make(chan struct{}) // where goroutines wait which are not needed as readers
+		done    = make(chan struct{}) // closed when a read has failed
+		failed  error                 // why, unless it was the end; set before done is closed
+		once    sync.Once
+		work    func()
+	)
+	// The decision has to be one step: the others rely on a counted reader.
+	enoughReaders := func() bool {
+		for {
+			n := readers.Load()
+			if n >= idleReaders {
+				return true
 			}
-			return err
-		}
-
-		select {
-		case idle <- req:
-		default:
-			s.wg.Go(func() {
-				s.serve(req)
-				for req := range idle {
-					s.serve(req)
-				}
-			})
+			if readers.CompareAndSwap(n, n+1) {
+				return false
+			}
 		}
 	}
-	return nil
+	work = func() {
+		for {
+			req, err := s.conn.ReadRequest()
+			if err != nil {
+				readers.Add(-1)
+				once.Do(func() {
+					if err != io.EOF {
+						failed = err
+					}
+					close(done)
+				})
+				return
+			}
+			if readers.Add(-1) == 0 {
+				readers.Add(1)
+				select {
+				case spare <- struct{}{}:
+				default:
+					s.wg.Go(work)
+				}
+			}
+			s.serve(req)
+			if enoughReaders() {
+				// Not the end, as a new goroutine would have to grow its stack again.
+				select {
+				case <-spare: // which has counted this one
+				case <-done:
+					return
+				}
+			}
+		}
+	}
+	readers.Add(1)
+	work()
+	s.wg.Wait()
+	<-done
+	return failed
 }
 
 // Serve serves a FUSE connection with the default settings. See
