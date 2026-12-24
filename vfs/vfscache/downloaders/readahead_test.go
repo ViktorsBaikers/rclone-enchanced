@@ -253,7 +253,7 @@ func TestFullReadAheadMakesRoomSooner(t *testing.T) {
 			time.Sleep(makeRoomFullAfter - 1)
 			dl.makeRoom()
 			assert.Equal(t, full, dl.maxOffset, "a short pause")
-			time.Sleep(1)
+			time.Sleep(time.Nanosecond)
 			dl.makeRoom()
 			assert.Equal(t, test.makesRoom, dl.maxOffset < full, "%+v", test)
 			time.Sleep(makeRoomAfter)
