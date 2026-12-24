@@ -1,0 +1,190 @@
+package vfscache
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// slowCloseObject is an object whose downloads end only after gate is closed.
+type slowCloseObject struct {
+	fs.Object
+	gate chan struct{}
+}
+
+type slowCloser struct {
+	io.ReadCloser
+	gate chan struct{}
+}
+
+func (o slowCloseObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	in, err := o.Object.Open(ctx, options...)
+	return slowCloser{in, o.gate}, err
+}
+
+func (s slowCloser) Close() error {
+	<-s.gate
+	return s.ReadCloser.Close()
+}
+
+// newClosingItem makes an item whose close waits for its download until gate
+// is closed. closed is closed after that.
+func newClosingItem(t *testing.T, c *Cache, o fs.Object, gate chan struct{}) (item *Item, closed chan struct{}) {
+	item, _ = c.get(o.Remote())
+	require.NoError(t, item.Open(slowCloseObject{o, gate}))
+	_, err := item.ReadAt(make([]byte, 8), 0)
+	require.NoError(t, err)
+	closed = make(chan struct{})
+	go func() {
+		defer close(closed)
+		assert.NoError(t, item.Close(nil))
+	}()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.closing != nil
+	}, 5*time.Second, time.Millisecond)
+	return item, closed
+}
+
+// An item that is being closed saves its metadata at the end. If the cleaner
+// takes it out of the cache before that, it saves them over those of the next
+// item of the file, which may have unsent changes.
+func TestCleanWhileClosing(t *testing.T) {
+	for name, clean := range map[string]func(c *Cache){
+		"unused":     func(c *Cache) { c.purgeOverQuota() },
+		"over quota": func(c *Cache) { c.purgeClean() },
+		"old":        func(c *Cache) { c.purgeOld(time.Nanosecond) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+			ctx := context.Background()
+			r.WriteObject(ctx, "f", strings.Repeat("remote  ", 1<<18), time.Now().Add(-time.Hour))
+			o, err := r.Fremote.NewObject(ctx, "f")
+			require.NoError(t, err)
+			gate := make(chan struct{})
+			_, closed := newClosingItem(t, c, o, gate)
+			c.opt.CacheMaxSize = 1
+			c.updateUsed()
+			clean(c)
+
+			changed := make(chan struct{})
+			go func() { // it may have to wait for the close
+				defer close(changed)
+				item, _ := c.get("f")
+				if !assert.NoError(t, item.Open(o)) {
+					return
+				}
+				_, err := item.WriteAt([]byte("CHANGED!"), 0)
+				assert.NoError(t, err)
+				assert.NoError(t, item.Close(nil))
+			}()
+			select {
+			case <-changed:
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(gate)
+			<-closed
+			<-changed
+
+			var info Info
+			_, err = info.read(c.toOSPathMeta("f"))
+			require.NoError(t, err)
+			assert.True(t, info.Dirty, "the metadata of the unsent change was replaced")
+		})
+	}
+}
+
+// Closes that hang do not stop the cleaner from freeing the rest, and their
+// items are removed after they end.
+func TestCleanWithHangingCloses(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	ctx := context.Background()
+	gate := make(chan struct{})
+	var closed []chan struct{}
+	for i := range 20 {
+		name := fmt.Sprintf("f%d", i)
+		r.WriteObject(ctx, name, strings.Repeat("remote  ", 1<<10), time.Now().Add(-time.Hour))
+		o, err := r.Fremote.NewObject(ctx, name)
+		require.NoError(t, err)
+		if i < 10 {
+			_, done := newClosingItem(t, c, o, gate)
+			closed = append(closed, done)
+			continue
+		}
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(o))
+		_, err = item.ReadAt(make([]byte, 1<<13), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+	}
+	c.opt.CacheMaxSize = 1
+	c.clean(false)
+	assert.Equal(t, 10, c.Stats()["files"])
+	assert.Equal(t, false, c.Stats()["outOfSpace"])
+
+	close(gate)
+	for _, done := range closed {
+		<-done
+	}
+	c.clean(false)
+	assert.Equal(t, 0, c.Stats()["files"])
+	assert.Equal(t, int64(0), c.Stats()["bytesUsed"])
+}
+
+// After a reset the missing parts of a changed file come from the version it
+// was changed from too.
+func TestResetKeepsVersion(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	ctx := context.Background()
+	r.WriteObject(ctx, "f", strings.Repeat("A", 4<<20), time.Now().Add(-time.Hour))
+	o, err := r.Fremote.NewObject(ctx, "f")
+	require.NoError(t, err)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(o))
+	buf := make([]byte, 8)
+	_, err = item.ReadAt(buf, 0)
+	require.NoError(t, err)
+	result, _, err := item.Reset()
+	require.NoError(t, err)
+	require.Equal(t, ResetComplete, result)
+
+	_, err = item.WriteAt([]byte("CHANGED!"), 0)
+	require.NoError(t, err)
+	r.WriteObject(ctx, "f", strings.Repeat("B", 4<<20), time.Now())
+	_, err = item.ReadAt(buf, 3<<20)
+	assert.ErrorContains(t, err, "no longer has the version")
+	assert.NotEqual(t, "BBBBBBBB", string(buf))
+}
+
+// The resets after a full disk are repeated while other files come and go.
+func TestRetryFailedResetsWhileInUse(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 2000 {
+			c.get(fmt.Sprintf("f%d", i))
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		c.mu.Lock()
+		for i := range 100 {
+			c.errItems[fmt.Sprintf("failed%d", i)] = nil
+		}
+		c.mu.Unlock()
+		c.retryFailedResets()
+	}
+}

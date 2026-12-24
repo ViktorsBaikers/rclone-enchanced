@@ -1925,7 +1925,7 @@ func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed 
 	spaceFreed = 0
 	removed = false
 
-	if item.opens != 0 || item.info.Dirty || item.graceTimer != nil || item.admissionChanging {
+	if item.opens != 0 || item.info.Dirty || item.graceTimer != nil || item.closing != nil || item.admissionChanging {
 		return
 	}
 
@@ -1965,9 +1965,9 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 	}
 
 	// The item is not being used now.  Just remove it instead of resetting it.
-	// Items in their grace period are treated as in-use; the cache
-	// cleaner will pick them up on the next pass.
-	if item.opens == 0 && !item.info.Dirty && item.graceTimer == nil {
+	// Items in their grace period or being closed are treated as in-use;
+	// the cache cleaner will pick them up on the next pass.
+	if item.opens == 0 && !item.info.Dirty && item.graceTimer == nil && item.closing == nil {
 		spaceFreed = item.info.Rs.Size()
 		if item._remove("Removing old cache file not in use") {
 			fs.Errorf(item.name, "item removed when it was writing/uploaded")
@@ -1980,9 +1980,9 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 		return SkippedDirty, 0, nil
 	}
 
-	// Items in their grace period are treated as in-use; the cache
-	// cleaner will pick them up on the next pass.
-	if item.graceTimer != nil {
+	// Items in their grace period or being closed are treated as in-use;
+	// the cache cleaner will pick them up on the next pass.
+	if item.graceTimer != nil || item.closing != nil {
 		return SkippedGrace, 0, nil
 	}
 
@@ -2081,7 +2081,7 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 
 	// Create the downloaders
 	if item.o != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item.o)
+		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
 	}
 
 	/* The item will stay in the beingReset state if we get an error that prevents us from
