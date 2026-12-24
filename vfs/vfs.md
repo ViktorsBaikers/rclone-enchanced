@@ -189,7 +189,7 @@ When reading a file rclone will read up to `--buffer-size` plus
 `--vfs-read-ahead` bytes ahead.  The `--buffer-size` is buffered in memory
 whereas the `--vfs-read-ahead` is buffered on disk.  With
 `--vfs-read-chunk-streams` above 1 the streams buffer in memory, so both are
-buffered on disk.
+buffered on disk, and a long read has one chunk for each stream on top.
 
 The `--vfs-read-ahead` is not used at once. The read ahead grows to four times
 what has been read without a gap, so a program which only looks into a file does
