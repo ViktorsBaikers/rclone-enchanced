@@ -17,198 +17,32 @@ Paths are specified as `remote:path`.
 To use TelDrive, you need:
 
 - A running TelDrive server (self-hosted)
-- An API key for authentication
+- An API key for authentication, made in the web interface of the server
 
-## Filesystem behavior
+Use the newest rclone and TelDrive server together, and upgrade both at the
+same time. Uploads need a server that checks every part before it stores the
+file; with an older server they fail instead of storing unchecked data.
 
-TelDrive uses case-sensitive names, matching the normal behavior of Linux
-filesystems. For example, `Photo.jpg` and `photo.jpg` are distinct files in
-the same directory.
+## Files and folders
 
-Directory listings are delivered page by page. Failed multipart uploads can reuse
-compatible open TelDrive upload sessions. Destination, exact-case name, size,
-MIME type, modification time, encryption mode, conflict policy, and any expected
-hash select a candidate session; they do not prove source-byte equality.
+Names are case-sensitive, as on Linux: `Photo.jpg` and `photo.jpg` are two
+different files in the same directory.
 
-Before reusing a stored part, rclone reads the current bytes and compares their
-length and checksum with the stored proof. Equal bytes avoid another upload.
-Different bytes never reach completion: rclone aborts the session, so that
-TelDrive deletes its parts, and the next retry sends the whole file in a new
-session. If a completion of the old bytes has already stored the file, the new
-session replaces that file. rclone aborts nothing if the comparison itself
-fails, for example because of a read error, if the same command has sent a
-completion whose outcome is unknown, or for a guarded upload: these return an
-error and keep the session. Missing proof and legacy unaligned
-sessions cannot be safely resumed. Unknown-size uploads must prove actual EOF
-and visit every stored part before completion.
+Modification times are stored with a precision of one second, and MIME types
+are stored too. Moving and renaming files and directories, and copying files
+from one place in TelDrive to another, happens on the server without a
+download. If the server is interrupted during such a copy, it can take up to
+90 seconds until it accepts that copy again. Run the command again after that.
 
-Upgrade this backend and the TelDrive service together. Sessions must advertise
-`requiresCompletionManifest: true`; there is no fallback to older servers.
-Completion sends the exact plaintext size and current BLAKE3 root. Disabling
-`hash_enabled` changes advertised hashing, not the required upload proof.
-Servers that omit required part checksums cause uploads to fail closed.
+`rclone about` shows the space in use. TelDrive has no quota, so there is no
+total and no free space.
 
-For a true local source, completion also requires an independent fresh read
-matching the uploaded bytes and the initial source metadata. A detected change
-fails before completion, so Move cannot treat that attempt as a successful copy.
-This is not an atomic filesystem snapshot or compare-and-unlink guarantee:
-another writer can still change the source after final proof and before Move
-deletes it. Do not modify source files while moving them.
+A mount gets changes that are made elsewhere, for example in the web
+interface, from the server as they happen.
 
-An HTTP 409 response with the decoded code `upload_parent_unavailable` is
-fatal, including when the service cannot prove a legacy session's destination.
-That failed upload does not authorize source deletion or publication over the
-old destination. Other conflict codes retain their existing error policy.
-Interrupted error responses retain their transport cause for normal retry
-handling; undecodable responses are not treated as decoded parent failures.
+### Trash
 
-If the server is interrupted during a server-side copy, it can take up to 90
-seconds until it accepts that copy again. Run the command again after that.
-
-This decoded-error protection alone does not establish command-wide retry
-identity or guard discovery paths that can skip uploading an unchanged file.
-Those lifecycle boundaries require separate command-selection, discovery, and
-actual CLI verification; backend upload tests do not prove them.
-
-### Upload admission and retry lifetime
-
-The lifecycle candidate binds one original source and primary requested target
-before transforms, destination overrides, comparison substitution or stream
-wrapping. Ordinary Copy and all three CompareOrCopyDest callers (single-file,
-sync pair checker and source-only callback) carry that same intent. Neither an
-inverse transform nor a comparison filename reconstructs user intent.
-
-Logical identity and transport identity are separate. The original filesystem,
-root and source path select the attempt; the requested primary target remains
-unchanged when its effective spelling changes. A server copy still sends the
-actual comparison FileID. Manual uploads still freeze the actual body size,
-modtime, MIME type, geometry, encryption and destination request. Logical
-unknown size does not replace the measured buffered or spooled body size.
-
-One actual retrying CLI command retains this selection across low-level and
-outer retries, including fresh filesystem and object values. Its private key,
-frozen request and selected session are not user-supplied settings or authority.
-
-After selection, rclone retrieves that exact session in every state. A lost
-create acknowledgement repeats the same frozen request and key. Missing,
-terminal or undecodable outcomes do not select another session or re-resolve
-the parent, with three exceptions, in which the same frozen request gets a new
-key: TelDrive reports the session as aborted or expired while its destination is
-still available; the session has completed with other bytes than the source has
-now; or it ended before this rclone received its ID and could send a part to it.
-An expired session is replaced only after TelDrive has confirmed its abort, so a
-completion that is still running either wins or is refused. Guarded uploads
-never replace a session. A compatible session found during initial resume is
-selected before its exact authorized lookup and before reading parts. A legacy
-session with an unprovable destination is unavailable, including a genuinely
-old root upload; an automatic retry cannot turn it into new root intent.
-
-Completed upload replay still reads current source bytes, verifies stored part
-proof and EOF, and submits the original completion manifest with current result
-authorization. An ordinary same-key copy replay sends its frozen comparison
-FileID, payload and key; the service returns the original operation or currently
-authorized result without another remote copy. Changed logical source,
-comparison transport or frozen wire request conflicts rather than allocating a
-replacement. Carrier-bearing copy success also verifies full current original
-source/result bytes and the current result identity, not just metadata.
-
-Copy preserves original intent through server/manual fallback, Update,
-Put/PutUnchecked/PutStream, chunk writers and Rcat. A positively unadmitted
-ErrorCantCopy keeps its normal manual fallback. Once dispatch has admitted work,
-an unresolved or failed outcome stops fallback, including range and stream
-paths. A marked comparison failure cannot enqueue an upload, rename, ordered
-source deletion, FixCase or backup operation. Checking accounting retains the error.
-Ordinary unmarked comparison failures retain their existing useful fallback;
-NoCheckDest, CompareDest and CopyDest are not disabled or reinterpreted.
-
-Destination-role NewObject, paged ListP and recursive ListR reconcile both
-requested and effective targets before equality can skip work. Source reads
-remain source reads. Enumeration respects the selected source root and filters;
-an excluded or unrelated sibling is not blocked merely for sharing a directory.
-Missing, denied, mismatched or undecodable proof fails closed. So does a session
-that is live, or expired without a final state, if the command has sent it a
-completion whose outcome is unknown, or if a journal holds it. Otherwise the
-next pass of the command continues or replaces the session.
-A copy has no read-only exact-outcome route: discovery refuses an unknown copy
-outcome instead of sending an allocation-capable POST as a lookup. Restored
-size/modtime equality is never current byte proof or source-deletion permission.
-
-Directory creation and backend Move/DirMove refuse affected same-scope
-admissions before path or directory-cache preparation, destination deletion or
-move RPC. This includes a fresh-Fs directory shortcut after an earlier
-ErrorDirExists forced per-file Copy. Case-change temporary hops and backup
-moves keep the original primary carrier, not a temporary source identity.
-Unresolved create/copy and metadata-only completed results cannot authorize
-subtree movement. Unrelated subtrees, ordinary unadmitted moves and genuinely
-new explicit invocations remain useful. Restore never revives a losing attempt.
-
-The candidate VFS cache journals each explicit dirty generation, request key,
-frozen create body and selected upload before POST or part transfer. It replaces
-private metadata through a synced same-directory temporary file and rename.
-Retry, reopen, queue expiry, Reset and process restart retain that journal.
-Reset still skips dirty files. Only an actual new write/truncation/create or a
-changed-target user rename can rotate it, after the old writer is canceled.
-Replacing a session changes only the request key and the selected upload in it.
-Failed persistence or a stale writer cannot acknowledge the generation as clean.
-Successful cache writes persist their present ranges, sparse-zero ranges and logical size
-before returning, including later writes in the same unfrozen generation. A metadata-save
-failure returns a write error and keeps the item dirty; subsequent mutation first repairs
-that persistence failure.
-
-Legacy dirty entries without a trustworthy journal, invalid admission metadata
-and unknown legacy destinations remain dirty and unavailable; their bytes are
-retained. Do not delete the cache to retry, or use an older binary that ignores
-the journal as rollback. Forward recovery requires admission-aware code.
-This provides process-restart continuity, not power-loss or Windows execution proof.
-The optional journal does not become a requirement for unrelated backends.
-
-VFS writeback reaches direct operations.Copy; it does not gain comparison
-flags or a copy-DTO journal. Dirty-generation evidence outlives command and job
-identities. Keep both dirty bytes and metadata during forward recovery.
-
-An actual RC job owns its ephemeral admissions, independent of caller `_group`.
-Copied contexts preserve the original private job lookup, but HTTP and
-cancellation use the current context. Admission checks the actual job's live state before
-scope lookup and after finish-listener registration/readiness. A newer job finishing cannot
-exclude an older live job. Finish listeners prune exact scopes; completed or expired actual
-jobs cannot acquire replacement ownership. A new submitted job is new intent, except that
-recovered VFS evidence always wins. Marker-only jobless calls remain independent.
-No RC job restart persistence is added.
-
-Raw buffered/spooled Rcat owns one transient scope around its existing inner
-Retry, after a rewindable buffer or spool exists. Actual rcat uses
-cmd.Run(false) and Background, not CLI outer retries. Every retrying Put
-inherits the same scope, key and session; independent calls are distinct, and
-return/cancellation releases the scope and its indexes. Nonbuffered PutStream
-remains one-shot, and ordinary transient/manual stream transfers remain useful.
-No crash replay is promised after stdin or another raw stream disappears.
-
-An admission-aware Background Copy without a durable, job, command or inherited
-transient owner also owns one bounded transient lifetime for that call. Its
-post-failure checks run before release. Scope precedence is durable dirty
-generation, actual RC job, effective CLI command, inherited transient scope,
-then this one-call lifetime. An RC marker or caller `_group` alone is not a job.
-
-Channel allocation compensation retains orphaned or uncertain created channels
-instead of risking committed or foreign bytes. This does not disable legitimate
-explicit administrative Delete; current selection, references, reservations and
-physical deletion intents still govern that separate operation.
-
-This coordinated candidate has partial isolated runtime proof, not deployment approval.
-Missing genuine legacy provenance and open proof obligations still block acceptance.
-Source-authored fixtures alone cannot prove generated HTTP/SQL, actual CLI retries,
-durable cache restart, Windows execution or live recovery.
-There is no new setting, HTTP payload or public recovery API here.
-Keep write-back at 24h; no retry lifetime changes that policy.
-
-The provenance-free Go `fs.HashSetter`, local `Object.SetHash`, and wrapper
-`OverrideRemote.SetHash` APIs have been removed. External Go callers using these
-APIs must migrate; transfer digests are no longer injected into source caches.
-
-The file tree root is BLAKE3 over ordered 16 MiB block digests. For an empty
-file, the root is BLAKE3 of the empty digest sequence.
-
-Deleting a file or directory moves it to TelDrive trash. Use
+Deleting a file or directory moves it to the TelDrive trash. Use
 `rclone cleanup remote:` to permanently purge all top-level trashed entries
 under the configured remote root. Individual entries can be managed by ID:
 
@@ -218,15 +52,111 @@ rclone backend restore remote: FILE_ID
 rclone backend purge remote: FILE_ID
 ```
 
-### Option notes
+## Uploads
+
+A file larger than `--teldrive-chunk-size` is sent in several parts, up to
+`--teldrive-upload-concurrency` of them at the same time.
+
+### Interrupted uploads
+
+The server keeps the parts of an interrupted upload for 7 days, unless its
+`uploads.session-ttl` says otherwise. If you run the same command again, or if a
+mount starts again, rclone goes on with that upload when the path, the size,
+the modification time, the MIME type and the encryption setting are the same.
+
+Before it uses a stored part again, rclone reads that part of the source and
+compares its checksum. Equal parts are not sent again. If a part differs, the
+source has changed: rclone ends the old upload, and the next retry sends the
+whole file. A file that is not complete never appears in TelDrive.
+
+If the server no longer has the upload, the file is sent again from the start.
+
+### Moving files
+
+`rclone move` deletes a source file only after the server has confirmed the
+file with its size and checksum. For a local source rclone also makes sure that
+the file has not changed since its bytes were read. If it cannot tell, it
+reads the file once more and compares. A file that changed meanwhile is not
+deleted, and the command returns an error.
+
+Another program can still change the file in the moment between this check and
+the deletion. Do not write to files while you move them.
+
+### The folder was deleted meanwhile
+
+If somebody deletes the destination folder on the server while a file waits in
+the cache of a mount, the file cannot be sent any more. The log then says:
+
+```text
+the folder "backup" of this file was deleted on the server: restart rclone, then move the file to another folder of the mount, or write it again
+```
+
+The file stays in the cache until you do one of the two.
+
+### Checksums
+
+TelDrive uses its own checksum, `teldrive`: BLAKE3 of every 16 MiB block of the
+file, and then BLAKE3 of all these block checksums in order. For an empty file
+it is the BLAKE3 checksum of no data. `rclone check` and `--checksum` use it if
+the other side can calculate it, as a local disk can.
+
+## Mounting
+
+Use `--vfs-cache-mode writes` or `full` if programs write to the mount. A
+changed file is uploaded after it has been closed and not used for
+`--vfs-write-back`. Until then its only copy is in the cache directory:
+
+- Changed files, and what is known about their upload, stay in the cache over a
+  restart of rclone or of the computer. rclone goes on with them at the next
+  start with the same remote and cache directory.
+- Do not delete the cache directory to solve a problem with an upload.
+- Do not start an older rclone version while files wait in the cache. It does
+  not know the record of their uploads.
+
+### Changes kept in the VFS cache
+
+A changed file stays in the VFS cache until it is uploaded, whatever
+`--vfs-cache-max-age`, `--vfs-cache-max-size` and `--vfs-cache-min-free-space`
+say. If its metadata can not be read or does not match the data, as after a
+power cut, rclone can not tell which parts of the file are good. It then does
+not upload the data but renames it, and the mount shows the file from the
+remote, if there is one. The same happens to data without metadata if the
+remote does not have the file.
+
+Such data is never removed. Each start logs an error with its place:
+
+```text
+ERROR : dir/file.txt: vfs cache: data which may hold changes that were not uploaded is kept until you move or delete it: "<cache dir>/vfs/<remote>/dir/file.txt.#vfs-unreadable-meta-1798041194125866319"
+```
+
+To get the changes back:
+
+1. Copy the named file out of the cache directory. This works while rclone runs.
+2. Compare the copy with the file in the mount. Parts which were never
+   downloaded or did not reach the disk read as zeros, and the end can be
+   missing.
+3. If the copy is the version you want, copy it over the file in the mount.
+4. Delete the named file in the cache directory. The message is then gone at
+   the next start, and the space no longer counts against the cache size.
+
+Changed and new files are synced to the disk in the background, about a second
+after they were written or closed. A power cut costs at most the last second or
+so of writes.
+
+## Option notes
 
 - `page_size` accepts 1 to 2000 and defaults to 2000. A value below 1 uses
   100; a value above 2000, the server maximum, is reduced to 2000.
+- `hash_enabled = false` only hides the checksums from commands such as
+  `rclone check`. Uploads are still checked part by part and as a whole.
+- `channel_id` applies to new uploads only. Files that are already stored stay
+  in their channel and can be read as before.
 - `no_pool` is accepted for compatibility with the upstream TelDrive rclone
   build and has no effect.
 - `guarded_upload` is off by default and experimental. With
   `--vfs-write-back` greater than zero, a restart or a rename while a file
-  is pending leaves it held until an operator intervenes.
+  is pending leaves it held until you intervene, see
+  [Held files](#held-files-of-guarded-uploads).
 - `--max-connections` applies separately to metadata calls, file opens and
   upload parts.
 
@@ -591,61 +521,49 @@ Usage:
 
 <!-- autogenerated options stop -->
 
-## Offline quarantine of held cache state
+## Held files of guarded uploads
 
-A guarded write that conflicts with an authoritative change is held: its bytes stay readable from the mount, it never uploads, and the mount refuses `unlink`, `rename` and `rmdir` on it. Normal resolution is to fix the destination and let the guarded generation publish. When a held generation cannot be resolved that way, an operator may separate the whole dedicated cache root while the client is stopped.
+This section matters only if you have set `guarded_upload = true`.
 
-Quarantine is explicit, offline and one-shot. It runs only outside a live client, and it never deletes: it copies the held bytes and a witness manifest into a quarantine directory, verifies every copy against that manifest, then moves the cache data and metadata trees together in a single rename on the same filesystem.
+A guarded write that conflicts with a change on the server is held. Its bytes
+stay readable from the mount, it is not uploaded, and the mount refuses to
+delete, rename or remove it. Usually you solve the conflict at the destination,
+and the upload goes on.
 
-Preconditions, all checked before anything is written:
+If that is not possible, stop rclone and move the whole cache aside:
 
-- the cache root is a dedicated private directory owned by you, mode `0700`, holding exactly `vfs` and `vfsMeta`;
-- no client holds the cache root (a running client takes a shared lock on it, so quarantine refuses);
-- every held item has a complete byte proof, and the publication outcome is declared and matches the journal;
-- the quarantine target does not exist and lives on the same filesystem as the cache root.
-
-If any precondition fails, quarantine changes nothing and reports why. There is no discard path: after quarantine, the separated state is retained for inspection and any destruction is a separate, manual decision outside rclone.
-
-```text
-quarantine target = <same filesystem as the dedicated cache root>
-layout:
-  manifest.json          per-item path, generation, reason, admission key,
-                         session id, size, sha256, proven ranges,
-                         publication outcome, receipt if any
-  held/<remote path>     verified copy of each held generation
-  state/                 the original cache root, moved in one rename
+```console
+rclone quarantine --cache-root DIR --target DIR --publication absent
 ```
 
-## Changes kept in the VFS cache
+`--publication` says whether the server has stored the held files, `absent` or
+`committed`. The command compares it with the record in the cache and refuses if
+they differ.
 
-A changed file stays in the VFS cache until it is uploaded, whatever
-`--vfs-cache-max-age`, `--vfs-cache-max-size` and `--vfs-cache-min-free-space`
-say. If its metadata can not be read or does not match the data, as after a
-power cut, rclone can not tell which parts of the file are good. It then does
-not upload the data but renames it, and the mount shows the file from the
-remote, if there is one. The same happens to data without metadata if the
-remote does not have the file.
+The command never deletes anything. It copies the held files and a list of them
+to the target directory, compares every copy with the list, and then moves the
+cache there in one rename. It first checks that:
 
-Such data is never removed. Each start logs an error with its place:
+- the cache root is a private directory of yours with mode `0700` that holds
+  exactly `vfs` and `vfsMeta`;
+- no rclone uses the cache root;
+- the cache has all the bytes of every held file, and no other file waits for
+  its upload;
+- the target directory does not exist yet and is on the same file system as the
+  cache root.
+
+If one of these is not true, it changes nothing and says why. Afterwards the
+target directory holds:
 
 ```text
-ERROR : dir/file.txt: vfs cache: data which may hold changes that were not uploaded is kept until you move or delete it: "<cache dir>/vfs/<remote>/dir/file.txt.#vfs-unreadable-meta-1798041194125866319"
+manifest.json          per file: path, reason, upload session, size, SHA-256,
+                       and whether the server has stored it
+held/<remote path>     a copy of each held file
+state/                 the original cache root
 ```
 
-To get the changes back:
-
-1. Copy the named file out of the cache directory. This works while rclone runs.
-2. Compare the copy with the file in the mount. Parts which were never
-   downloaded or did not reach the disk read as zeros, and the end can be
-   missing.
-3. If the copy is the version you want, copy it over the file in the mount.
-4. Delete the named file in the cache directory. The message is then gone at
-   the next start, and the space no longer counts against the cache size.
-
-A changed file which already exists on the remote is synced to the disk, so a
-power cut costs at most the last second or so of writes. A new file is not
-synced: if the power goes within about half a minute after it was written, it
-can be lost or incomplete, as on a local disk.
+Take the files you need from `held/`. Delete the target directory yourself when
+you no longer need it.
 
 ## Limitations
 
