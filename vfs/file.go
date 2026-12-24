@@ -406,6 +406,29 @@ func (f *File) replacedObject(ctx context.Context, cachePath string) (fs.Object,
 	return o, nil
 }
 
+// findObject looks up the remote file if it was uploaded from the cache but the
+// directory entry has no object. Without one the cache would take it for a file
+// that was deleted on the remote.
+func (f *File) findObject() error {
+	f.mu.RLock()
+	o, gone, cache, name := f.o, f.gone, f.d.vfs.cache, f._cachePath()
+	f.mu.RUnlock()
+	if o != nil || gone {
+		return nil
+	}
+	if item := cache.Item(name); !item.WrittenBack() || item.IsDirty() || !item.Exists() {
+		return nil
+	}
+	o, err := f.d.vfs.f.NewObject(f.ctx, name)
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return ENOENT
+	} else if err != nil {
+		return fmt.Errorf("failed to look up the uploaded file: %w", err)
+	}
+	f.setObject(o)
+	return nil
+}
+
 // commitRename runs swap, which renames f in the cache, with mu held and makes f
 // the entry newName of destDir in the same step. So at any time each file has
 // the cache item of its path, and the name leads to the old file or to the new

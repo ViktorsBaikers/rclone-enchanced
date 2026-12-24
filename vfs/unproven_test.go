@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -152,6 +153,63 @@ func TestUnprovenCachedDataWithoutRemote(t *testing.T) {
 	_ = h.Close()
 	f.hook = nil
 	assert.Equal(t, "0123456789", mustRead(t, v, "f"))
+}
+
+// An uploaded file whose directory entry has no object is not one that was
+// deleted on the remote.
+func TestUploadedFileWithoutObject(t *testing.T) {
+	ctx := context.Background()
+	for _, flags := range []int{os.O_RDONLY, os.O_WRONLY | os.O_APPEND, os.O_WRONLY | os.O_APPEND | os.O_CREATE, os.O_RDWR} {
+		t.Run(decodeOpenFlags(flags), func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			mustWrite(t, v, "f", os.O_WRONLY|os.O_CREATE, "0123456789")
+			uploadNow(t, v)
+			node, err := v.Stat("f")
+			require.NoError(t, err)
+			file := node.(*File)
+			forgetObject := func() {
+				file.mu.Lock()
+				file.o = nil
+				file.mu.Unlock()
+			}
+			forgetObject()
+			away := errors.New("server is away")
+			f.hook = func(ctx context.Context, op, remote string) error {
+				if op == "lookup" {
+					return away
+				}
+				return nil
+			}
+			_, err = v.OpenFile("f", flags, 0666)
+			assert.ErrorIs(t, err, away)
+			f.hook = nil
+			h, err := v.OpenFile("f", flags, 0666)
+			require.NoError(t, err)
+			want := "0123456789"
+			if flags != os.O_RDONLY {
+				_, err = h.WriteString("END")
+				require.NoError(t, err)
+				if flags&os.O_APPEND != 0 {
+					want += "END"
+				} else {
+					want = "END3456789"
+				}
+			}
+			require.NoError(t, h.Close())
+			assert.Equal(t, want, mustRead(t, v, "f"))
+			uploadNow(t, v)
+			assert.Equal(t, want, getRemote(t, r, "f"))
+
+			if flags == os.O_RDONLY {
+				forgetObject()
+				o, err := r.Fremote.NewObject(ctx, "f")
+				require.NoError(t, err)
+				require.NoError(t, o.Remove(ctx))
+				_, err = v.OpenFile("f", flags, 0)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
 }
 
 // The cached version of a file does not become that of a newer one on the
