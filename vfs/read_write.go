@@ -300,11 +300,11 @@ func (fh *RWFileHandle) _readAt(b []byte, off int64, release bool) (n int, err e
 	if fh.writeOnly() {
 		return n, EBADF
 	}
-	if off >= fh._size() {
-		return n, io.EOF
-	}
 	if err = fh.openPending(); err != nil {
 		return n, err
+	}
+	if off >= fh._size() { // only after the open, as the cache may have had another version
+		return n, io.EOF
 	}
 	if release {
 		// Do the writing with fh.mu unlocked

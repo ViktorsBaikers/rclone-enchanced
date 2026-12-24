@@ -1691,6 +1691,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 			// OK
 		}
 	} else {
+		if err := item._dropUnproven(o); err != nil {
+			return err
+		}
 		remoteFingerprint := fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint)
 		fs.Debugf(item.name, "vfs cache: checking remote fingerprint %q against cached fingerprint %q", remoteFingerprint, item.info.Fingerprint)
 		if item.info.Fingerprint != "" {
@@ -1722,12 +1725,36 @@ func (item *Item) _checkObject(o fs.Object) error {
 	}
 	item.o = o
 
-	err := item._truncateToCurrentSize()
+	var err error
+	if o != nil && o.Size() >= 0 && !item.info.Dirty && item.opens == 0 {
+		err = item._truncate(o.Size()) // the data file can have another size
+	} else {
+		err = item._truncateToCurrentSize()
+	}
 	if err != nil {
 		return fmt.Errorf("vfs cache item: open truncate failed: %w", err)
 	}
 
 	return nil
+}
+
+// _dropUnproven makes an item without unsent changes forget its data unless that
+// is known to be of a version of the remote file. rclone 1.76.1 can leave an empty
+// data file without a fingerprint for a file which it uploaded.
+//
+// Call with the lock held.
+func (item *Item) _dropUnproven(o fs.Object) error {
+	if item.info.Dirty || item.opens != 0 {
+		return nil
+	}
+	fi, err := item._stat()
+	if err != nil || item.info.Fingerprint != "" && (o.Size() < 0 || fi.Size() == o.Size()) {
+		return nil
+	}
+	fs.Infof(item.name, "vfs cache: not using %d bytes of cached data which may not be those of the remote file", fi.Size())
+	item._removeMeta("the data is not proven") // first, or a kill could leave it for the new size
+	item.info.clean()
+	return item._truncate(0) // in place, as it is still open in the grace period
 }
 
 // WrittenBack checks to see if the item has been written back or not

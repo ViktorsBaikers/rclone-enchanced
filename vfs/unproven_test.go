@@ -1,15 +1,158 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/lib/ranges"
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// cachePaths returns the data file and the metadata file of name in the cache.
+func cachePaths(t *testing.T, name string) (data, meta string) {
+	t.Helper()
+	found := map[string]string{}
+	for _, dir := range []string{"vfs", "vfsMeta"} {
+		require.NoError(t, filepath.Walk(filepath.Join(config.GetCacheDir(), dir), func(path string, fi os.FileInfo, err error) error {
+			if err == nil && !fi.IsDir() && filepath.Base(path) == name {
+				found[dir] = path
+			}
+			return err
+		}))
+		require.Contains(t, found, dir)
+	}
+	return found["vfs"], found["vfsMeta"]
+}
+
+// editCached makes the cache of name have data and metadata changed by edit.
+func editCached(t *testing.T, name string, data []byte, edit func(info *vfscache.Info)) {
+	t.Helper()
+	dataPath, metaPath := cachePaths(t, name)
+	var info vfscache.Info
+	body, err := os.ReadFile(metaPath)
+	require.NoError(t, err)
+	require.NoError(t, json.NewDecoder(bytes.NewReader(body)).Decode(&info))
+	edit(&info)
+	body, err = json.Marshal(info)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(metaPath, body, 0o600))
+	require.NoError(t, os.WriteFile(dataPath, data, 0o600))
+}
+
+// A cached file without unsent changes is only used if its data is proven to be
+// that of the file on the remote. rclone 1.76.1 can leave one of 0 bytes and
+// without a fingerprint.
+func TestUnprovenCachedData(t *testing.T) {
+	remote := bytes.Repeat([]byte("remote 0123456789"), 300)
+	wrong := bytes.Repeat([]byte("?"), 2*len(remote))
+	size := int64(len(remote))
+	for _, shape := range []struct {
+		name   string
+		data   []byte
+		ranges int64 // the cached part
+		proven bool  // with the fingerprint of the remote file
+	}{
+		{name: "empty"},
+		{name: "empty, fingerprint", proven: true},
+		{name: "part", data: wrong[:1000]},
+		{name: "part, ranges", data: wrong[:1000], ranges: 1000},
+		{name: "part, ranges, fingerprint", data: remote[:1000], ranges: 1000, proven: true},
+		{name: "whole, ranges", data: wrong[:size], ranges: size},
+		{name: "longer, ranges", data: wrong, ranges: 2 * size},
+		{name: "longer, ranges, fingerprint", data: append(remote[:size:size], wrong[:9]...), ranges: size + 9, proven: true},
+	} {
+		for _, op := range []string{"read", "append", "change", "truncate", "rename", "rename and append", "modtime"} {
+			t.Run(shape.name+"/"+op, func(t *testing.T) {
+				r, _, v := newHookVFS(t)
+				putRemote(t, r, "f", string(remote))
+				assert.Equal(t, string(remote), mustRead(t, v, "f"))
+				v.Shutdown()
+				editCached(t, "f", shape.data, func(info *vfscache.Info) {
+					require.NotEmpty(t, info.Fingerprint)
+					if !shape.proven {
+						info.Fingerprint = ""
+					}
+					info.Size, info.Rs = int64(len(shape.data)), nil
+					if shape.ranges > 0 {
+						info.Rs.Insert(ranges.Range{Size: shape.ranges})
+					}
+				})
+				v = restartVFS(t, v)
+
+				name, want := "f", string(remote)
+				fi, err := v.Stat(name)
+				require.NoError(t, err)
+				assert.Equal(t, size, fi.Size())
+				switch op {
+				case "rename", "rename and append":
+					name = "g"
+					require.NoError(t, v.Rename("f", name))
+				case "modtime":
+					require.NoError(t, v.Chtimes(name, time.Now(), time.Now().Add(-time.Minute)))
+				}
+				switch op {
+				case "append", "rename and append":
+					mustWrite(t, v, name, os.O_WRONLY|os.O_APPEND, "END")
+					want += "END"
+				case "change":
+					h, err := v.OpenFile(name, os.O_RDWR, 0)
+					require.NoError(t, err)
+					_, err = h.WriteAt([]byte("CHANGED"), 2000)
+					require.NoError(t, err)
+					require.NoError(t, h.Close())
+					want = want[:2000] + "CHANGED" + want[2007:]
+				case "truncate":
+					mustWrite(t, v, name, os.O_WRONLY|os.O_TRUNC, "new")
+					want = "new"
+				}
+				assert.Equal(t, want, mustRead(t, v, name))
+				uploadNow(t, v)
+				assert.Equal(t, want, getRemote(t, r, name))
+				v = restartVFS(t, v)
+				assert.Equal(t, want, mustRead(t, v, name))
+			})
+		}
+	}
+}
+
+// Without the remote such a file gives an error, not zeros or nothing.
+func TestUnprovenCachedDataWithoutRemote(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "f", "0123456789")
+	assert.Equal(t, "0123456789", mustRead(t, v, "f"))
+	v.Shutdown()
+	data, meta := cachePaths(t, "f")
+	require.NoError(t, os.WriteFile(data, nil, 0600))
+	require.NoError(t, os.WriteFile(meta, []byte(`{}`), 0600))
+	v = restartVFS(t, v)
+	_, err := v.Stat("f")
+	require.NoError(t, err)
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "open" || op == "lookup" {
+			return fs.ErrorPermissionDenied
+		}
+		return nil
+	}
+	h, err := v.OpenFile("f", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	n, err := h.Read(make([]byte, 10))
+	assert.Zero(t, n)
+	assert.ErrorIs(t, err, fs.ErrorPermissionDenied)
+	_ = h.Close()
+	f.hook = nil
+	assert.Equal(t, "0123456789", mustRead(t, v, "f"))
+}
 
 // The cached version of a file does not become that of a newer one on the
 // remote when that is renamed.
@@ -35,4 +178,18 @@ func TestRenameOfFileChangedOnRemote(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A file that is empty on the remote is empty here too.
+func TestEmptyFileWithoutFingerprint(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	putRemote(t, r, "f", "")
+	assert.Empty(t, mustRead(t, v, "f"))
+	v.Shutdown()
+	editCached(t, "f", nil, func(info *vfscache.Info) { info.Fingerprint = "" })
+	v = restartVFS(t, v)
+	assert.Empty(t, mustRead(t, v, "f"))
+	mustWrite(t, v, "f", os.O_WRONLY|os.O_APPEND, "END")
+	uploadNow(t, v)
+	assert.Equal(t, "END", getRemote(t, r, "f"))
 }
