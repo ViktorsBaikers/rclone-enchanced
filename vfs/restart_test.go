@@ -138,6 +138,9 @@ func (o *hookObject) Open(ctx context.Context, options ...fs.OpenOption) (io.Rea
 func newHookVFS(t *testing.T) (*fstest.Run, *hookFs, *VFS) {
 	r := fstest.NewRun(t)
 	f := newHookFs(r.Fremote)
+	previous := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir())) // the tests look at all of it
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(previous)) })
 	opt := vfscommon.Opt
 	opt.CacheMode, opt.WriteBack, opt.CachePollInterval = vfscommon.CacheModeFull, fs.Duration(24*time.Hour), 0
 	v := New(context.Background(), f, &opt)

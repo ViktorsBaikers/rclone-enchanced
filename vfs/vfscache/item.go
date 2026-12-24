@@ -2261,7 +2261,7 @@ func (item *Item) _setModTime(modTime time.Time) {
 func (item *Item) setModTime(modTime time.Time) {
 	// defer log.Trace(item.name, "modTime=%v", modTime)("")
 	item.mu.Lock()
-	item._setObject(item.o)
+	item._setObject(item.o, false)
 	item._setModTime(modTime)
 	item.info.ModTime = modTime
 	err := item._save()
@@ -2570,7 +2570,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		return errUnlinked
 	}
 	if name == newName {
-		item._setObject(newObj)
+		item._setObject(newObj, true)
 		item.mu.Unlock()
 		return commit(func() error { return nil })
 	}
@@ -2594,7 +2594,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen, oldMayReplace := item.admissionErr, item.admissionFrozen, item.mayReplace
 	overwrites = overwrites || newObj == nil && item._replacesRemote() // moved with its folder
-	item._setObject(newObj)
+	item._setObject(newObj, true)
 	if item.info.Dirty {
 		item._newUploadGeneration()
 		item.mayReplace = item.mayReplace || overwrites
