@@ -155,7 +155,9 @@ func TestCreateWhileRemoving(t *testing.T) {
 		require.NoError(t, v.Rename("t", "f"))
 		wg.Wait()
 		if _, err := v.Stat("f"); os.IsNotExist(err) {
-			writeString(t, v, "f", version(i)) // the new file was removed
+			// The new file was removed. Written in place, it would be empty for a moment.
+			writeString(t, v, "t", version(i))
+			require.NoError(t, v.Rename("t", "f"))
 		}
 		last = i
 	})
