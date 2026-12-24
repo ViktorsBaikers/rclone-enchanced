@@ -51,7 +51,7 @@ func TestConflictAfterShutdownIsNotSaved(t *testing.T) {
 	meta, err := os.ReadFile(next.toOSPathMeta("f"))
 	require.NoError(t, err)
 	close(late.gate)
-	<-stored
+	require.Error(t, <-stored)
 	after, err := os.ReadFile(next.toOSPathMeta("f"))
 	require.NoError(t, err)
 	assert.Equal(t, string(meta), string(after))
