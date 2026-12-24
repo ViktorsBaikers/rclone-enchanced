@@ -41,8 +41,8 @@ const (
 	// limits of --buffer-size and --vfs-read-ahead
 	readAheadFactor = 4
 	// A downloader nobody has read from for this long makes room for a reader
-	// who waits elsewhere in the file
-	makeRoomAfter = time.Second
+	// who waits elsewhere in the file. Players pause for seconds between bursts.
+	makeRoomAfter = 5 * time.Second
 )
 
 // ErrClosed is returned to a waiter whose range had not arrived when the

@@ -196,7 +196,8 @@ The `--vfs-read-ahead` is not used at once. The read ahead grows to four times
 what has been read without a gap, so a program which only looks into a file does
 not download all of it. This holds for any number of streams, also 0 and 1. A
 pause directly after a jump therefore collects less than one after some seconds
-of reading.
+of reading. While another reader waits for data elsewhere in the same file, a
+place which has not been read from for 5 seconds gets no more read ahead.
 
 When using this mode it is recommended that `--buffer-size` is not set
 too large and `--vfs-read-ahead` is set large if required.

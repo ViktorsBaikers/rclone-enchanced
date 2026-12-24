@@ -152,7 +152,7 @@ func TestAbandonedReadAheadMakesRoom(t *testing.T) {
 				item, dls := newScripted(t, 128*mib, streams, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
 					if start >= jump {
 						select {
-						case <-time.After(15 * time.Second):
+						case <-time.After(20 * time.Second):
 						case <-ctx.Done():
 						}
 						return io.NopCloser(in), ctx.Err()
@@ -183,7 +183,7 @@ func TestAbandonedReadAheadMakesRoom(t *testing.T) {
 				require.NoError(t, dls.Download(old))
 				jumped := download(dls, ranges.Range{Pos: jump, Size: 4096})
 
-				time.Sleep(2 * time.Second)
+				time.Sleep(makeRoomAfter + time.Second)
 				before, more := asked(), int64(4*mib) // it only stops with a chunk in hand
 				if streams <= 1 {
 					more = int64(fs.GetConfig(t.Context()).BufferSize) // it still fills up
@@ -204,6 +204,35 @@ func TestAbandonedReadAheadMakesRoom(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A player reads in bursts. Its pauses must not cost it the read ahead, which it
+// needs when the line breaks, only because somebody else reads the same film.
+func TestPauseOfAPlayerIsNotAbandoned(t *testing.T) {
+	const jump, burst = 200 * mib, 24 * mib
+	_ = pool.Global()
+	synctest.Test(t, func(t *testing.T) {
+		item, dls := newScripted(t, 256*mib, 4, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			if start >= jump {
+				return io.NopCloser(slow(ctx, in)), nil
+			}
+			return io.NopCloser(readerFunc(func(p []byte) (int, error) { // 4 MiB/s
+				time.Sleep(time.Second / 64)
+				return in.Read(p[:min(len(p), 64*1024)])
+			})), nil
+		})
+		dls.opt.ReadAhead = 64 * mib
+		other := download(dls, ranges.Range{Pos: jump, Size: 256 * 1024}) // takes 64 s
+		var inHand int64
+		for pos := int64(0); pos < 4*burst; pos += burst {
+			require.NoError(t, dls.Download(ranges.Range{Pos: pos, Size: burst}))
+			time.Sleep(4 * time.Second)
+			inHand = item.FindMissing(ranges.Range{Pos: pos + burst, Size: 96 * mib}).Pos - pos - burst
+		}
+		assert.GreaterOrEqual(t, inHand, int64(80*mib))
+		require.NoError(t, <-other)
+		require.NoError(t, dls.Close(nil))
+	})
 }
 
 // A download which is held back for a reader elsewhere gets no bytes for as long
@@ -285,7 +314,7 @@ func TestHeldBackIsNotSilent(t *testing.T) {
 
 			p.silent.Store(true) // from now on nothing arrives
 			began = time.Now()
-			require.Error(t, p.dls.Download(ranges.Range{Pos: p.back.Pos + 48*mib, Size: 64 * 1024}))
+			require.Error(t, p.dls.Download(ranges.Range{Pos: p.back.Pos + 24*mib, Size: 64 * 1024}))
 			assert.GreaterOrEqual(t, time.Since(began), stallLimit-time.Second)
 			assert.LessOrEqual(t, time.Since(began), stallLimit+backgroundKickerInterval)
 			require.NoError(t, <-p.jumped)
