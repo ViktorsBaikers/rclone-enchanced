@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/rclone/rclone/fs"
@@ -178,6 +179,61 @@ func TestFileSetModTimeKeepsCache(t *testing.T) {
 	require.NoError(t, item.Open(file.getObject()))
 	defer func() { require.NoError(t, item.Close(nil)) }()
 	assert.True(t, item.HasRange(whole), "touch discarded the cached data")
+}
+
+// With --no-modtime a file has the time of its directory on the remote. What
+// the VFS does in the directory changes the time of the directory, not the time
+// of the files in it.
+func TestFileNoModTime(t *testing.T) {
+	ctx := context.Background()
+	opt := vfscommon.Opt
+	opt.NoModTime = true
+	r, vfs := newTestVFSOpt(t, &opt)
+	if r.Fremote.Features().DirSetModTime == nil {
+		t.Skip("can't set the time of a directory")
+	}
+	for _, name := range []string{"file1", "gone", "moved"} {
+		r.WriteObject(ctx, "dir/"+name, name, t2)
+	}
+	_, err := operations.SetDirModTime(ctx, r.Fremote, nil, "dir", t1)
+	require.NoError(t, err)
+
+	check := func(name string, dirChanged bool) {
+		t.Helper()
+		file, err := vfs.Stat(name)
+		require.NoError(t, err)
+		fstest.AssertTimeEqualWithPrecision(t, name, t1, file.ModTime(), r.Fremote.Precision())
+		assert.Equal(t, dirChanged, time.Since(file.(*File).Dir().ModTime()) < time.Hour)
+	}
+	check("dir/file1", false)
+
+	for _, change := range []func() error{
+		func() error { return vfs.WriteFile("dir/new", []byte("new"), 0777) },
+		func() error { return vfs.Mkdir("dir/sub", 0777) },
+		func() error { return vfs.Rename("dir/moved", "dir/moved2") },
+		func() error {
+			dir, err := vfs.Stat("dir")
+			require.NoError(t, err)
+			return dir.(*Dir).RemoveName("gone")
+		},
+		func() error { return vfs.Chtimes("dir", t3, time.Now()) },
+	} {
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		_, err = operations.SetDirModTime(ctx, r.Fremote, nil, "dir", t1)
+		require.NoError(t, err)
+		root.ForgetAll()
+		check("dir/file1", false)
+		require.NoError(t, change())
+		check("dir/file1", true)
+	}
+	check("dir/new", true)
+
+	_, err = operations.SetDirModTime(ctx, r.Fremote, nil, "dir", t1)
+	require.NoError(t, err)
+	require.NoError(t, vfs.Rename("dir", "dir2"))
+	check("dir2/file1", false)
+	check("dir2/moved2", false)
 }
 
 func fileCheckContents(t *testing.T, file *File) {
