@@ -93,7 +93,7 @@ type Item struct {
 	renames           int          // number of renames, which replace the downloaders
 	unlinked          bool         // the name was removed or taken by another item
 	stale             bool         // unlinked because the remote object was replaced
-	mayReplace        bool         // dirty and renamed or from an earlier run, so it can replace a remote file unknown here
+	mayReplace        bool         // dirty and renamed, sent before or from an earlier run, so it can replace a remote file unknown here
 	completing        bool         // opened by the upload to fetch missing ranges
 	pause             *Pause       // this has set admissionChanging
 	handles           int          // file handles that hold the item, opened or not
@@ -1236,6 +1236,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		ci.NameTransform = nil
 	}
 	o, name := item.o, item.name
+	item.mayReplace = true // also if this fails or is canceled, the file can be on the remote
 	unlockMutexForCall(&item.mu, func() {
 		o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
 	})

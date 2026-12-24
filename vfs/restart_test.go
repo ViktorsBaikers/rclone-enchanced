@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -765,6 +766,45 @@ func TestChangeAfterDirRename(t *testing.T) {
 				assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 				uploadNow(t, v)
 				assert.Equal(t, "old+new", getRemote(t, r, "b/g"))
+			}
+		})
+	}
+}
+
+// An upload can reach the remote although it fails or is cancelled. When the
+// file is then removed or renamed, that goes for the copy on the remote too.
+func TestChangeAfterUploadWithLostAnswer(t *testing.T) {
+	for _, act := range []string{"remove", "rename"} {
+		t.Run(act, func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			mustWrite(t, v, "f", os.O_CREATE|os.O_WRONLY, "contents")
+			tried := make(chan struct{})
+			var once sync.Once
+			f.hook = func(ctx context.Context, op, remote string) error {
+				if op == "put" {
+					once.Do(func() {
+						putRemote(t, r, "f", "contents")
+						close(tried)
+					})
+					return errors.New("no answer")
+				}
+				return nil
+			}
+			queue := v.cache.Queue()["queue"].([]writeback.QueueInfo)
+			require.Len(t, queue, 1)
+			require.NoError(t, v.cache.QueueSetExpiry(queue[0].ID, time.Now(), 0))
+			<-tried
+			if act == "remove" {
+				require.NoError(t, v.Remove("f"))
+			} else {
+				require.NoError(t, v.Rename("f", "g"))
+			}
+			f.hook = nil
+			_, err := r.Fremote.NewObject(context.Background(), "f")
+			assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+			uploadNow(t, v)
+			if act == "rename" {
+				assert.Equal(t, "contents", getRemote(t, r, "g"))
 			}
 		})
 	}
