@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -17,16 +18,17 @@ import (
 )
 
 // inFilm runs fn with a film of 128 MiB and --vfs-read-ahead 32M. asked returns
-// how many requests came since its last call, and how many of them at most
+// the starts of the requests since its last call, and how many of them at most
 // waited for an answer at the same time.
-func inFilm(t *testing.T, streams int, fn func(item *testItem, dls *Downloaders, asked func() (requests, together int))) {
+func inFilm(t *testing.T, streams int, fn func(item *testItem, dls *Downloaders, asked func() (starts []int64, together int))) {
 	_ = pool.Global() // the shared pool must not belong to a test bubble
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
-		var requests, waiting, together int
-		item, dls := newScripted(t, 128*mib, streams, func(_ context.Context, _ int64, in io.Reader) (io.ReadCloser, error) {
+		var starts []int64
+		var waiting, together int
+		item, dls := newScripted(t, 128*mib, streams, func(_ context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
 			mu.Lock()
-			requests++
+			starts = append(starts, start)
 			waiting++
 			together = max(together, waiting)
 			mu.Unlock()
@@ -37,11 +39,11 @@ func inFilm(t *testing.T, streams int, fn func(item *testItem, dls *Downloaders,
 			return io.NopCloser(in), nil
 		})
 		dls.opt.ReadAhead = 32 * mib
-		fn(item, dls, func() (int, int) {
+		fn(item, dls, func() ([]int64, int) {
 			mu.Lock()
 			defer mu.Unlock()
-			defer func() { requests, together = 0, 0 }()
-			return requests, together
+			defer func() { starts, together = nil, 0 }()
+			return starts, together
 		})
 		require.NoError(t, dls.Close(nil))
 	})
@@ -57,7 +59,7 @@ func TestReadAheadGrowsWithTheRead(t *testing.T) {
 	buffer := int64(fs.GetConfig(context.Background()).BufferSize)
 	for _, streams := range []int{0, 4} {
 		t.Run(fmt.Sprintf("%d streams", streams), func(t *testing.T) {
-			inFilm(t, streams, func(item *testItem, dls *Downloaders, asked func() (int, int)) {
+			inFilm(t, streams, func(item *testItem, dls *Downloaders, asked func() ([]int64, int)) {
 				read := func(from, to int64) {
 					for pos := from; pos < to; pos += 128 * 1024 {
 						require.NoError(t, dls.Download(ranges.Range{Pos: pos, Size: 128 * 1024}))
@@ -65,13 +67,17 @@ func TestReadAheadGrowsWithTheRead(t *testing.T) {
 				}
 				const look = 5*mib + 100
 				read(look, look+128*1024)
-				full, short := int64(32*mib), 6*mib+buffer
+				full := int64(32 * mib)
 				if streams > 1 {
-					full, short = full+buffer, short-buffer
-					requests, _ := asked()
-					assert.LessOrEqual(t, requests, 2, "requests for a short look")
+					full += buffer
 				}
-				assert.LessOrEqual(t, item.ahead(look), short, "a short look")
+				assert.LessOrEqual(t, item.ahead(look), buffer+6*mib, "a short look")
+				assert.GreaterOrEqual(t, item.ahead(look), buffer, "a short look")
+				starts, _ := asked()
+				assert.EqualValues(t, look, slices.Min(starts), "a request starts where the reader waits")
+				if streams > 1 {
+					assert.LessOrEqual(t, len(starts), 5, "requests for a short look")
+				}
 
 				read(look, look+14*mib)
 				assert.GreaterOrEqual(t, item.ahead(look+14*mib), full, "a long read")
@@ -89,7 +95,7 @@ func TestReadAheadGrowsWithTheRead(t *testing.T) {
 // Without --vfs-read-ahead the buffer is what lies between a film and a slow source.
 func TestBufferSizeIsReadAheadForParallelStreams(t *testing.T) {
 	buffer := int64(fs.GetConfig(context.Background()).BufferSize)
-	inFilm(t, 4, func(item *testItem, dls *Downloaders, _ func() (int, int)) {
+	inFilm(t, 4, func(item *testItem, dls *Downloaders, _ func() ([]int64, int)) {
 		dls.opt.ReadAhead = 0
 		for pos := int64(0); pos < 16*mib; pos += 128 * 1024 {
 			require.NoError(t, dls.Download(ranges.Range{Pos: pos, Size: 128 * 1024}))

@@ -36,10 +36,9 @@ const (
 	// If a downloader is within this range or --buffer-size
 	// whichever is the larger, we will reuse the downloader
 	minWindow = 1024 * 1024
-	// Read ahead this many times what was read without a break, and at least
-	// minReadAhead, both up to --vfs-read-ahead.
+	// Read ahead this many times what was read without a break, within the
+	// limits of --buffer-size and --vfs-read-ahead
 	readAheadFactor = 4
-	minReadAhead    = 4 * 1024 * 1024
 )
 
 // ErrClosed is returned to a waiter whose range had not arrived when the
@@ -358,11 +357,12 @@ func (dls *Downloaders) _closeWaiters(err error) {
 // short look into a file, as of a media scanner, does not download the whole
 // --vfs-read-ahead. They outlive a downloader, so a pause changes nothing.
 func (dls *Downloaders) readAhead(r ranges.Range) int64 {
-	most := max(int64(dls.opt.ReadAhead), 0)
+	least := int64(0)
 	if dls.parallel() {
-		most += int64(fs.GetConfig(dls.ctx).BufferSize)
+		least = int64(fs.GetConfig(dls.ctx).BufferSize)
 	}
-	return min(most, max(minReadAhead, readAheadFactor*(r.End()-dls.item.RunStart(r.Pos))))
+	most := least + max(int64(dls.opt.ReadAhead), 0)
+	return min(most, max(least, readAheadFactor*(r.End()-dls.item.RunStart(r.Pos))))
 }
 
 // parallel reports whether the source is read with several streams. They buffer
