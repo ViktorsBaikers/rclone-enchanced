@@ -26,3 +26,8 @@ func dataID(osPath string) (id string, err error) {
 	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
 	return fmt.Sprint(number, size, info.LastWriteTime.Nanoseconds()), nil
 }
+
+// sizeOnDisk returns the size of the file, as its holes are not known here.
+func sizeOnDisk(fi os.FileInfo) int64 {
+	return fi.Size()
+}
