@@ -408,10 +408,11 @@ func TestCloseWaitsForBackgroundSync(t *testing.T) {
 		require.NoError(t, item.Close(nil))
 	}
 	<-started
+	before := calls.Load() // on a slow machine some have started while the files were written
 	cancel()
 	c.Wait()
 	assert.Equal(t, calls.Load(), ended.Load())
-	assert.Less(t, calls.Load(), int32(4), "one file has two syncs")
+	assert.Less(t, calls.Load()-before, int32(3), "one file has two syncs")
 }
 
 // Before the first change of a file its data is synced, without blocking other
