@@ -328,6 +328,11 @@ func (item *Item) load() (exists bool, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	exists, err = item.info.read(item.c.toOSPathMeta(item.name)) // No locking in Cache
+	if end, ok := item._sourceEnd(); ok && err == nil && item.info.Run == "" && item.info.Size < end && !item.c.guarded() {
+		// rclone 1.76.1 cuts the file and then saves its size, but not that it was cut.
+		size := item.info.Size
+		item.info.SourceEnd = &size
+	}
 	item.info.Run = ""
 	return exists, err
 }

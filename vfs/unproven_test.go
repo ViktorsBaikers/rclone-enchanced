@@ -238,6 +238,82 @@ func TestRenameOfFileChangedOnRemote(t *testing.T) {
 	}
 }
 
+// rclone 1.76.1 saves the metadata of a file that is written again when it is cut,
+// and then only when it is closed. A kill in between leaves the size after the cut,
+// so nothing after that is from the file on the remote.
+func TestKilledWhileRewriting(t *testing.T) {
+	for _, tt := range []struct {
+		name, data string
+		saved      int64
+		want       string
+	}{
+		{name: "cut to nothing", data: "short", want: "short"},
+		{name: "longer than before", data: "longer contents", want: "longer contents"},
+		{name: "cut to a part", data: "\x00\x00\x00ABC", saved: 3, want: "012ABC"},
+		{name: "changed inside", data: "\x00\x00\x00ABC\x00\x00\x00\x00", saved: 10, want: "0123456789"}, // it does not say what was written
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _, v := newHookVFS(t)
+			putRemote(t, r, "f", "0123456789")
+			mustRead(t, v, "f")
+			v.Shutdown()
+			editCached(t, "f", []byte(tt.data), func(info *vfscache.Info) {
+				require.Nil(t, info.SourceEnd)
+				info.Dirty, info.Size, info.Rs, info.Run = true, tt.saved, nil, ""
+			})
+
+			v = restartVFS(t, v)
+			assert.Equal(t, tt.want, mustRead(t, v, "f"))
+			uploadNow(t, v)
+			assert.Equal(t, tt.want, getRemote(t, r, "f"))
+		})
+	}
+}
+
+// Data that is only in the cache stays, whatever its metadata and the remote say.
+func TestUnsentDataIsNotUnproven(t *testing.T) {
+	const old, changed = "0123456789", "changed here"
+	for _, tt := range []struct {
+		name     string
+		contents string // of the changed file
+		isNew    bool   // the remote has no such file
+		unknown  bool   // the metadata has no ranges, as after a kill
+	}{
+		{name: "new file", contents: changed, isNew: true},
+		{name: "new file, no ranges", contents: changed, isNew: true, unknown: true},
+		{name: "new empty file", isNew: true},
+		{name: "changed file", contents: changed},
+		{name: "emptied file"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			if !tt.isNew {
+				putRemote(t, r, "f", old)
+				mustRead(t, v, "f")
+			}
+			mustWrite(t, v, "f", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, tt.contents)
+			v.Shutdown()
+			editCached(t, "f", []byte(tt.contents), func(info *vfscache.Info) {
+				require.True(t, info.Dirty)
+				info.SourceEnd, info.Run = nil, "" // 1.76.1 has none
+				if tt.unknown {
+					info.Rs, info.Size = nil, 0
+				}
+			})
+
+			f.hook = func(ctx context.Context, op, remote string) error { return errors.New("server is away") }
+			v = restartVFS(t, v)
+			f.hook = nil
+			assert.Equal(t, tt.contents, mustRead(t, v, "f"))
+			require.NoError(t, v.Rename("f", "g"))
+			assert.Equal(t, tt.contents, mustRead(t, v, "g"))
+			uploadNow(t, v)
+			assert.Equal(t, tt.contents, getRemote(t, r, "g"))
+			assert.Equal(t, tt.contents, mustRead(t, restartVFS(t, v), "g"))
+		})
+	}
+}
+
 // A file that is empty on the remote is empty here too.
 func TestEmptyFileWithoutFingerprint(t *testing.T) {
 	r, _, v := newHookVFS(t)
