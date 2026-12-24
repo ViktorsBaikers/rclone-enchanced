@@ -20,6 +20,7 @@ type feeds struct {
 	mu   sync.Mutex // leaf lock, also for each feed
 	list []*feed
 	busy int  // calls which wait for the source
+	bad  bool // the last call failed, so the next one is due
 	done bool // the downloader has ended
 }
 
@@ -39,10 +40,12 @@ func (fds *feeds) call(dls *Downloaders, fn func() error) error {
 	fds.busy++
 	fds.mu.Unlock()
 	err := fn()
+	bad := err != nil && err != io.EOF
 	fds.mu.Lock()
 	fds.busy--
+	fds.bad = bad
 	fds.mu.Unlock()
-	if err != nil && err != io.EOF && !onlyCancelled(err) {
+	if bad && !onlyCancelled(err) {
 		dls.sourceErr.Store(&sourceError{err: err, at: time.Now()})
 	}
 	return err
@@ -69,7 +72,7 @@ func onlyCancelled(err error) bool {
 func (fds *feeds) arrived(offset int64) (last time.Time) {
 	fds.mu.Lock()
 	defer fds.mu.Unlock()
-	if fds.busy == 0 && !fds.done {
+	if fds.busy == 0 && !fds.bad && !fds.done {
 		return time.Now() // it waits for something else, as --bwlimit
 	}
 	slices.SortFunc(fds.list, func(a, b *feed) int { return cmp.Compare(a.start, b.start) })
