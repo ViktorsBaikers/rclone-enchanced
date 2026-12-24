@@ -1071,3 +1071,43 @@ func TestReloadOfRemovedFile(t *testing.T) {
 	assert.Empty(t, avInfos.get())
 	require.NoError(t, item.Close(nil))
 }
+
+// Cleaning the cache does not remove what is written to a file at that moment.
+func TestCleanWhileWriting(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	for i := range 5000 { // with a long queue its lock is held longer
+		c.writeback.Add(0, fmt.Sprintf("queued%d", i), 1, true, func(context.Context) error { return nil })
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(stop)
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				c.writeback.Queue()
+			}
+		}
+	})
+	for i := range 100 {
+		item, _ := c.get(fmt.Sprintf("f%d", i))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			item.RemoveNotInUse(0, false)
+		}()
+		time.Sleep(time.Duration(i) * time.Microsecond)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("contents"), 0)
+		require.NoError(t, err)
+		<-done
+		require.NoError(t, item.Close(nil))
+		require.True(t, item.IsDirty(), "file %d", i)
+		body, err := os.ReadFile(c.toOSPath(item.name))
+		require.NoError(t, err)
+		require.Equal(t, "contents", string(body))
+	}
+}

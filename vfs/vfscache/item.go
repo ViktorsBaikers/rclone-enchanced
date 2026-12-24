@@ -1833,10 +1833,13 @@ func (item *Item) _removeMeta(reason string) {
 //
 // call with lock held
 func (item *Item) _remove(reason string) (wasWriting bool) {
-	// Cancel writeback, if any
-	item.mu.Unlock()
-	wasWriting = item.c.writeback.Remove(item.writeBackID)
-	item.mu.Lock()
+	// Cancel writeback, if any. A clean item has none, and without the lock a
+	// program could write to it, and its changes would go.
+	if item.info.Dirty {
+		item.mu.Unlock()
+		wasWriting = item.c.writeback.Remove(item.writeBackID)
+		item.mu.Lock()
+	}
 	item.info.clean()
 	item._removeFile(reason)
 	item._removeMeta(reason)
