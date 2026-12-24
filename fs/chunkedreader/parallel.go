@@ -31,6 +31,7 @@ type parallel struct {
 	closed    bool       // has Close been called?
 
 	limit atomic.Int64 // only a read may start a stream from here on, 0 for no limit
+	asked atomic.Int64 // endStream, for readers without mu
 }
 
 // stream holds the info about a single download
@@ -251,6 +252,7 @@ func (cr *parallel) _open() (err error) {
 		}
 		cr.streams = append(cr.streams, s)
 		cr.endStream = newEndStream
+		cr.asked.Store(newEndStream)
 
 		if cr.endStream >= size {
 			break
@@ -350,6 +352,12 @@ func (cr *parallel) Close() error {
 // read which needs them. It may be called at any time.
 func (cr *parallel) Limit(offset int64) {
 	cr.limit.Store(offset)
+}
+
+// Asked returns the end of what has been asked for. It may be called at any
+// time, also while a read hangs.
+func (cr *parallel) Asked() int64 {
+	return cr.asked.Load()
 }
 
 // Seek the file - for details see io.Seeker

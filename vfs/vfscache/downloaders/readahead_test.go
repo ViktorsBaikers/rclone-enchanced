@@ -104,3 +104,70 @@ func TestBufferSizeIsReadAheadForParallelStreams(t *testing.T) {
 		assert.LessOrEqual(t, item.ahead(16*mib), buffer+4*mib)
 	})
 }
+
+// After a jump the download of the old place must not keep its share of a full
+// line from the reader who waits at the new one.
+func TestAbandonedReadAheadMakesRoom(t *testing.T) {
+	const jump = 64 * mib
+	for _, streams := range []int{0, 4} {
+		t.Run(fmt.Sprintf("%d streams", streams), func(t *testing.T) {
+			_ = pool.Global()
+			synctest.Test(t, func(t *testing.T) {
+				var mu sync.Mutex
+				var end int64 // of what was asked for or, with one stream, arrived at the old place
+				item, dls := newScripted(t, 128*mib, streams, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+					if start >= jump {
+						select {
+						case <-time.After(15 * time.Second):
+						case <-ctx.Done():
+						}
+						return io.NopCloser(in), ctx.Err()
+					}
+					if streams > 1 {
+						mu.Lock()
+						end = max(end, start+4*mib)
+						mu.Unlock()
+					}
+					return io.NopCloser(readerFunc(func(p []byte) (int, error) { // 1 MiB/s
+						n, err := in.Read(p[:min(len(p), 64*1024)])
+						time.Sleep(time.Second / 16)
+						if streams <= 1 {
+							mu.Lock()
+							end += int64(n)
+							mu.Unlock()
+						}
+						return n, err
+					})), nil
+				})
+				dls.opt.ReadAhead = 56 * mib
+				asked := func() int64 {
+					mu.Lock()
+					defer mu.Unlock()
+					return end
+				}
+				old := ranges.Range{Pos: 0, Size: 15 * mib}
+				require.NoError(t, dls.Download(old))
+				jumped := download(dls, ranges.Range{Pos: jump, Size: 4096})
+
+				time.Sleep(2 * time.Second)
+				before, more := asked(), int64(4*mib) // it only stops with a chunk in hand
+				if streams <= 1 {
+					more = int64(fs.GetConfig(t.Context()).BufferSize) // it still fills up
+				}
+				require.Less(t, before+more, int64(56*mib), "the test needs read ahead that is left")
+				time.Sleep(10 * time.Second)
+				assert.LessOrEqual(t, asked(), before+more, "asked for more at the old place while a reader waits")
+				if streams > 1 {
+					assert.True(t, item.HasRange(ranges.Range{Pos: 0, Size: before}), "what was asked for is kept")
+				}
+
+				// Its reader comes back, while the other one still waits.
+				before = asked()
+				require.NoError(t, dls.Download(ranges.Range{Pos: before, Size: 4096}))
+				assert.Greater(t, asked(), before)
+				require.NoError(t, <-jumped)
+				require.NoError(t, dls.Close(nil))
+			})
+		})
+	}
+}
