@@ -507,6 +507,12 @@ func (s *Server) Serve(fs FS) error {
 	})
 	s.handle = append(s.handle, nil)
 
+	// Goroutines that have served a request wait here for the next one: a new
+	// one would have to grow its stack again. There are never more than the
+	// kernel has sent requests at the same time.
+	idle := make(chan fuse.Request)
+	defer close(idle)
+
 	for {
 		req, err := s.conn.ReadRequest()
 		if err != nil {
@@ -516,11 +522,16 @@ func (s *Server) Serve(fs FS) error {
 			return err
 		}
 
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.serve(req)
-		}()
+		select {
+		case idle <- req:
+		default:
+			s.wg.Go(func() {
+				s.serve(req)
+				for req := range idle {
+					s.serve(req)
+				}
+			})
+		}
 	}
 	return nil
 }
