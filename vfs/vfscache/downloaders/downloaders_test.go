@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 
 // TestMain drives the tests
 func TestMain(m *testing.M) {
+	fs.SetLogger(countingLogger{slog.Default().Handler()}) // once, as goroutines of earlier tests may still log
 	fstest.TestMain(m)
 }
 

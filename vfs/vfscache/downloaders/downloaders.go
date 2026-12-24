@@ -228,9 +228,10 @@ func (dls *Downloaders) _contentLost(offset int64, err error) {
 }
 
 // logError logs err, but only for debugging if the content of the file is lost:
-// _contentLost has logged that, and each read of the file fails with it.
+// _contentLost has logged that, and each read of the file fails with it. Nor is
+// it an error that a download ends because we stop.
 func (dls *Downloaders) logError(what string, err error) {
-	if errors.Is(err, fs.ErrorContentLost) {
+	if errors.Is(err, fs.ErrorContentLost) || dls.ctx.Err() != nil && onlyCancelled(err) {
 		fs.Debugf(dls.src, "vfs cache: %s: %v", what, err)
 	} else {
 		fs.Errorf(dls.src, "vfs cache: %s: %v", what, err)

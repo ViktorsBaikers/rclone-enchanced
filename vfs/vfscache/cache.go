@@ -85,6 +85,8 @@ type Cache struct {
 	kick          chan struct{}      // channel for kicking clear to start
 	preservedUsed int64              // bytes held by kept-aside unreadable-metadata data files
 	preservedNote bool               // the quota note about preserved data was logged
+	cleaned       [5]int64           // what the last log line of clean said, only for clean
+	cleanedAt     time.Time          // and when
 
 	moving map[string]bool // names of running moves, true for an old one that is free already, protected by mu
 	moved  *sync.Cond      // signals the end of a move, uses mu
@@ -1881,7 +1883,11 @@ func (c *Cache) clean(kicked bool) {
 
 	stats := fmt.Sprintf("objects %d (was %d) in use %d, to upload %d, uploading %d, total size %v (was %v)",
 		newItems, oldItems, totalInUse, uploadsQueued, uploadsInProgress, newUsed, oldUsed)
-	fs.Infof(c.fremote, "vfs cache: cleaned: %s", stats)
+	cleaned := [...]int64{int64(newItems), int64(totalInUse), int64(uploadsQueued), int64(uploadsInProgress), int64(newUsed)}
+	if cleaned != c.cleaned || time.Since(c.cleanedAt) >= time.Hour {
+		c.cleaned, c.cleanedAt = cleaned, time.Now()
+		fs.Infof(c.fremote, "vfs cache: cleaned: %s", stats)
+	}
 	if err = systemd.UpdateStatus(fmt.Sprintf("[%s] vfs cache: %s", time.Now().Format("15:04"), stats)); err != nil {
 		fs.Errorf(c.fremote, "vfs cache: updating systemd status with current stats failed: %s", err)
 	}

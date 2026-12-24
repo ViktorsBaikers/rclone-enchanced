@@ -843,3 +843,27 @@ func TestCacheQueueSetExpiry(t *testing.T) {
 	err := c.QueueSetExpiry(123123, time.Now(), 0)
 	assert.Equal(t, writeback.ErrorIDNotFound, err)
 }
+
+// The cleaner runs each minute. It says something only if there is news, and once
+// an hour that it is alive.
+func TestCacheCleanedIsLoggedForNews(t *testing.T) {
+	_, c := newTestCache(t)
+	log := captureLog(t, slog.LevelInfo)
+	cleaned := func() int {
+		c.clean(false)
+		return log.count("vfs cache: cleaned: ")
+	}
+	assert.Equal(t, 1, cleaned(), "at the start")
+	assert.Equal(t, 1, cleaned(), "nothing new")
+
+	potato := c.Item("potato")
+	itemWrite(t, potato, "hello")
+	assert.Equal(t, 2, cleaned(), "a new file")
+	assert.Equal(t, 2, cleaned(), "nothing new")
+	require.NoError(t, potato.Truncate(3))
+	assert.Equal(t, 3, cleaned(), "another size")
+
+	c.cleanedAt = c.cleanedAt.Add(-time.Hour)
+	assert.Equal(t, 4, cleaned(), "an hour later")
+	assert.Equal(t, 4, cleaned(), "nothing new")
+}

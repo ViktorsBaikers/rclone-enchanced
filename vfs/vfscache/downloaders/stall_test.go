@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -402,4 +403,46 @@ func TestSilentPartBeforeTheReader(t *testing.T) {
 		assert.LessOrEqual(t, time.Since(start), stallLimit+backgroundKickerInterval)
 		require.NoError(t, dls.Close(nil))
 	})
+}
+
+// errorLines counts the lines which were logged as an error.
+var errorLines atomic.Int32
+
+type countingLogger struct{ slog.Handler }
+
+func (l countingLogger) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelError {
+		errorLines.Add(1)
+	}
+	return l.Handler.Handle(ctx, r)
+}
+
+// Stopping while a file is loading is no error, a source that fails is one.
+func TestStopIsNoErrorInTheLog(t *testing.T) {
+	_ = pool.Global()
+	for _, streams := range []int{0, 4} {
+		for _, stop := range []string{"context", "close"} {
+			for _, sourceErr := range []error{nil, errors.New("boom")} {
+				t.Run(fmt.Sprintf("%d streams/%s/%v", streams, stop, sourceErr), func(t *testing.T) {
+					errorLines.Swap(0)
+					synctest.Test(t, func(t *testing.T) {
+						_, dls := newScripted(t, 64*mib, streams, func(ctx context.Context, _ int64, _ io.Reader) (io.ReadCloser, error) {
+							if sourceErr != nil {
+								return nil, sourceErr
+							}
+							return io.NopCloser(silence(ctx)), nil
+						})
+						read := download(dls, ranges.Range{Pos: 0, Size: mib})
+						time.Sleep(time.Second)
+						if stop == "context" {
+							dls.cancel() // as that of the cache does
+						}
+						require.NoError(t, dls.Close(nil))
+						require.Error(t, <-read)
+					})
+					assert.Equal(t, sourceErr != nil, errorLines.Load() > 0)
+				})
+			}
+		}
+	}
 }
