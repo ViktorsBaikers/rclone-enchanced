@@ -41,6 +41,7 @@ func (s *wrapServer) plain(ctx context.Context, root string, guarded bool) *Fs {
 	s.t.Helper()
 	f, err := NewFs(ctx, "plain", root, configmap.Simple{
 		"api_key": s.key, "api_host": s.url, "guarded_upload": strconv.FormatBool(guarded), "chunk_size": "16M", "hash_enabled": "true",
+		"upload_concurrency": "4", // the default, which NewFs does not know
 	})
 	require.NoError(s.t, err)
 	return f.(*Fs)

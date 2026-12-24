@@ -986,30 +986,31 @@ func (info *uploadInfo) verifyLocalSource(ctx context.Context, manifest *api.Upl
 func proveSource(ctx context.Context, source, current fs.Object, manifest *api.UploadCompleteRequest) (int64, string, error) {
 	local, isLocal := source.(interface {
 		AdoptHash(ty hash.Type, value string, size int64) bool
+		ForgetReads()
 	})
-	if isLocal && local.AdoptHash(telDriveHash, manifest.Hash.Value, manifest.Size) {
-		return manifest.Size, manifest.Hash.Value, nil
-	}
-	if !isLocal {
-		in, err := current.Open(ctx)
-		if err != nil {
-			return 0, "", err
+	if isLocal {
+		if local.AdoptHash(telDriveHash, manifest.Hash.Value, manifest.Size) {
+			return manifest.Size, manifest.Hash.Value, nil
 		}
-		h := tdhash.New()
-		size, err := io.Copy(h, readers.NewContextReader(ctx, in))
-		return size, hex.EncodeToString(h.Sum(nil)), errors.Join(err, in.Close())
+		local.ForgetReads()
+		current = source
 	}
-	// Read through source, which keeps the hash for the check after the copy.
-	in, err := source.Open(ctx, &fs.HashesOption{Hashes: hash.NewHashSet(telDriveHash)})
+	in, err := current.Open(ctx)
 	if err != nil {
 		return 0, "", err
 	}
-	size, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, readers.NewContextReader(ctx, in), make([]byte, 1<<20))
+	h := tdhash.New()
+	size, err := io.CopyBuffer(h, readers.NewContextReader(ctx, in), make([]byte, 1<<20))
 	if err = errors.Join(err, in.Close()); err != nil {
 		return 0, "", err
 	}
-	value, err := source.Hash(ctx, telDriveHash)
-	return size, value, err
+	value := hex.EncodeToString(h.Sum(nil))
+	if isLocal {
+		// Only a hash that shows every later change may answer the check after the
+		// copy, which decides whether a move deletes the source.
+		local.AdoptHash(telDriveHash, value, size)
+	}
+	return size, value, nil
 }
 
 func verifyAdmissionUploadSource(ctx context.Context, source fs.Object, manifest *api.UploadCompleteRequest) error {

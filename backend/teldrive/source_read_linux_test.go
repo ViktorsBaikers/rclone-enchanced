@@ -25,6 +25,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// settled is the age of a file whose next change can not repeat its ctime.
+const settled = 2100 * time.Millisecond
+
 // sourceReads returns how often this process read size bytes from files since
 // the call, without the size bytes that the test server read from the network.
 func sourceReads(t *testing.T, size int) func() float64 {
@@ -40,15 +43,16 @@ func sourceReads(t *testing.T, size int) func() float64 {
 }
 
 // readOnce is how often an upload reads a file in dir that nobody changes: only
-// some file systems show every change.
+// some file systems show every change. On the others the upload reads the file
+// again before it completes, and rclone does so after that.
 func readOnce(t *testing.T, dir string) float64 {
 	var stat unix.Statfs_t
 	require.NoError(t, unix.Statfs(dir, &stat))
 	switch stat.Type {
-	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC:
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC:
 		return 1
 	}
-	return 2
+	return 3
 }
 
 func uploadSource(ctx context.Context, t *testing.T, settle bool) (dir string, src fs.Object, data []byte) {
@@ -57,17 +61,19 @@ func uploadSource(ctx context.Context, t *testing.T, settle bool) (dir string, s
 	require.NoError(t, err)
 	src = wrapSource(ctx, t, data)
 	if settle {
-		time.Sleep(1100 * time.Millisecond)
+		time.Sleep(settled)
 	}
 	return src.Fs().Root(), src, data
 }
 
 // An upload reads a local file once if the file system shows that nobody
-// changed it, and once more if it can not.
+// changed it. A file that is too young for that is read again before the upload
+// completes, and rclone reads it a third time if it is still too young then.
 func TestUploadReadsSourceOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		fresh bool
+		slow  bool // the upload takes longer than the file is young
 		setup func(ci *fs.ConfigInfo, f *Fs)
 	}{
 		{name: "parts in parallel", setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff = 1 }},
@@ -75,6 +81,7 @@ func TestUploadReadsSourceOnce(t *testing.T) {
 		{name: "encrypted", setup: func(ci *fs.ConfigInfo, f *Fs) { ci.MultiThreadCutoff, f.opt.EncryptFiles = 1, true }},
 		{name: "ignore checksum", setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff, ci.IgnoreChecksum = 1, true }},
 		{name: "just written", fresh: true, setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff = 1 }},
+		{name: "just written, slow", fresh: true, slow: true, setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff = 1 }},
 	} {
 		for _, move := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{true: "/move", false: "/copy"}[move], func(t *testing.T) {
@@ -83,8 +90,12 @@ func TestUploadReadsSourceOnce(t *testing.T) {
 				tc.setup(fs.GetConfig(ctx), f)
 				dir, src, data := uploadSource(ctx, t, !tc.fresh)
 				want := readOnce(t, dir)
-				if tc.fresh {
-					want = 2
+				switch {
+				case tc.slow:
+					want = min(want+1, 3)
+					s.onPart = func(_, _ int) { time.Sleep(settled) }
+				case tc.fresh:
+					want = 3
 				}
 				reads := sourceReads(t, len(data))
 				var err error
@@ -162,7 +173,7 @@ func TestUploadRefusesChangedSource(t *testing.T) {
 						}
 						times(t, name)
 						if settle {
-							time.Sleep(1100 * time.Millisecond)
+							time.Sleep(settled)
 						}
 						local, err := fs.NewFs(ctx, dir)
 						require.NoError(t, err)
@@ -187,6 +198,77 @@ func TestUploadRefusesChangedSource(t *testing.T) {
 	}
 }
 
+// A file that changes when the server has it, but before the move deletes it, is
+// not deleted. A write through an old mapping changes none of its times: with one
+// stream nobody sees it, because rclone keeps the hash that it makes on the way.
+func TestMoveKeepsLateChange(t *testing.T) {
+	for _, tc := range []string{"old mapping", "old mapping, just written", "old mapping, tmpfs", "write", "write, times restored"} {
+		for _, streams := range []int{0, 4} {
+			if streams == 0 && strings.HasPrefix(tc, "old mapping") {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/streams=%d", tc, streams), func(t *testing.T) {
+				ctx, s := wrapContext(t), newWrapServer(t)
+				fs.GetConfig(ctx).MultiThreadCutoff, fs.GetConfig(ctx).MultiThreadStreams = 1, streams
+				f := s.plain(ctx, "", false)
+				dir := t.TempDir()
+				if strings.HasSuffix(tc, "tmpfs") {
+					var err error
+					dir, err = os.MkdirTemp("/dev/shm", "rclone-test")
+					if err != nil {
+						t.Skip(err)
+					}
+					t.Cleanup(func() { assert.NoError(t, os.RemoveAll(dir)) })
+				}
+				name := filepath.Join(dir, "source")
+				require.NoError(t, os.WriteFile(name, bytes.Repeat([]byte("a"), 3*tdhash.BlockSize+5), 0o600))
+				fd, err := os.OpenFile(name, os.O_RDWR, 0)
+				require.NoError(t, err)
+				restore := func() { assert.NoError(t, os.Chtimes(name, time.Unix(1000, 0), time.Unix(1000, 0))) }
+				change := func() {
+					fd, err := os.OpenFile(name, os.O_WRONLY, 0)
+					if !assert.NoError(t, err) {
+						return
+					}
+					_, err = fd.WriteAt([]byte("X"), 3*tdhash.BlockSize)
+					assert.NoError(t, err)
+					assert.NoError(t, fd.Close())
+				}
+				switch {
+				case strings.HasPrefix(tc, "old mapping"):
+					mapped, err := unix.Mmap(int(fd.Fd()), 3*tdhash.BlockSize, 5, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+					require.NoError(t, err)
+					defer func() { assert.NoError(t, unix.Munmap(mapped)) }()
+					mapped[1] = 'b' // the page is dirty now, so the next write does not move the time
+					change = func() { mapped[0] = 'X' }
+				case strings.HasSuffix(tc, "restored"):
+					write := change
+					change = func() {
+						write()
+						restore()
+					}
+				}
+				require.NoError(t, fd.Close())
+				restore()
+				if !strings.HasSuffix(tc, "just written") {
+					time.Sleep(settled)
+				}
+				local, err := fs.NewFs(ctx, dir)
+				require.NoError(t, err)
+				src, err := local.NewObject(ctx, "source")
+				require.NoError(t, err)
+				s.onDone = change
+				_, err = operations.Move(ctx, f, nil, "film", src)
+				assert.Error(t, err)
+				assert.Equal(t, 1, s.dones)
+				now, err := os.ReadFile(name)
+				require.NoError(t, err, "the change is lost with the source")
+				assert.Equal(t, byte('X'), now[3*tdhash.BlockSize])
+			})
+		}
+	}
+}
+
 // The parts an earlier process sent prove nothing about the file now: their
 // bytes are read again by the upload that uses them, and count as its reads.
 func TestResumedUploadReadsWholeSource(t *testing.T) {
@@ -205,7 +287,7 @@ func TestResumedUploadReadsWholeSource(t *testing.T) {
 				data = append([]byte("CHANGED"), data[7:]...)
 				require.NoError(t, os.WriteFile(name, data, 0o600))
 				require.NoError(t, os.Chtimes(name, time.Unix(1000, 0), time.Unix(1000, 0)))
-				time.Sleep(1100 * time.Millisecond)
+				time.Sleep(settled)
 			}
 
 			ctx = wrapContext(t) // another process

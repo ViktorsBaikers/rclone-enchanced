@@ -67,6 +67,7 @@ type wrapServer struct {
 	loseNew      func(name string) bool       // session created, but the client gets only 503
 	dropDone     func(session int) bool       // completion not applied, and the client gets only 504
 	dones        int                          // completions
+	onDone       func()                       // runs before the answer to a completion
 	onGet        func(session int)            // runs before a session is read, without the lock
 	onPart       func(session, part int)      // runs after a part was received, without the lock
 	preferred    bool                         // sessions get the part size that the client asks for
@@ -391,6 +392,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 					Result: api.GuardedFileEntry{FileInfo: *s.files[session.FileId]},
 				}
 			}
+		}
+		if s.onDone != nil {
+			s.onDone()
 		}
 		if s.loseDone != nil && s.loseDone(number) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
