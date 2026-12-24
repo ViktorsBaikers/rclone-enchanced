@@ -38,10 +38,19 @@ jobs:
         run: go build ./...
 
       - name: Vet
-        run: go vet ./backend/teldrive/... ./vfs/... ./lib/dircache/... ./cmd/quarantine/...
+        run: |
+          go vet ./backend/teldrive/... ./vfs/... ./lib/dircache/... ./cmd/quarantine/... ./cmd/mount ./cmd/mountlib
+          go -C cmd/mount/bazil vet ./...
 
       - name: Test
         run: go test -count=1 ./vfs/... ./backend/teldrive/... ./lib/dircache/... ./cmd/quarantine/...
 
       - name: Race test
         run: go test -race -count=1 -timeout 30m ./vfs/... ./backend/teldrive/...
+
+      # The tests skip without FUSE, which would hide that nothing was tested.
+      - name: Mount test
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq fuse3
+          test -w /dev/fuse
+          go test -race -count=1 -timeout 10m ./cmd/mount ./cmd/mountlib

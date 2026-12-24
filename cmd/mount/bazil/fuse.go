@@ -1997,7 +1997,8 @@ type readBuffer [outHeaderSize + maxWrite]byte
 var readBuffers = sync.Pool{New: func() any { return new(readBuffer) }}
 
 // NewResponse returns a response with empty Data that has room for r.Size
-// bytes, which Respond can send without a copy.
+// bytes, which Respond can send without a copy. That room holds old data of other
+// reads: Data must not become longer than what was written to it.
 func (r *ReadRequest) NewResponse() *ReadResponse {
 	if r.Size > maxWrite {
 		return &ReadResponse{Data: make([]byte, 0, r.Size)}
