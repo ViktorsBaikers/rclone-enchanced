@@ -79,6 +79,7 @@ type Item struct {
 	graceTimer        *time.Timer              // timer for delayed close after grace period
 	closing           chan struct{}            // non-nil while a grace-period close is tearing the handle down, closed when done
 	fetching          sync.WaitGroup           // uploads which fetch missing parts, none starts after the cancel of the cache
+	shrinking         bool                     // Truncate has begun, the file still has its old end
 	admissionChanging bool                     // old writer is being canceled before new intent
 	admissionErr      error                    // retain uncertain metadata instead of deleting data
 	admissionUnsaved  bool                     // retry only failed journal saves before admission
@@ -806,6 +807,8 @@ func (item *Item) Truncate(size int64) (err error) {
 	shrink := size < oldSize && !item.guardActive
 	if shrink {
 		item.info.Size = size
+		item.shrinking = true
+		defer func() { item.shrinking = false }()
 	}
 	begin := false
 	if size != oldSize || item.o == nil {
@@ -872,6 +875,9 @@ func (item *Item) _stat() (fi os.FileInfo, err error) {
 //
 // Call with mutex held
 func (item *Item) _getSize() (size int64, err error) {
+	if item.shrinking {
+		return item.info.Size, nil // the file still has to be cut
+	}
 	fi, err := item._stat()
 	if err != nil {
 		if os.IsNotExist(err) && item.o != nil {
@@ -1746,6 +1752,9 @@ func (item *Item) addVirtual() error {
 //
 // call with lock held
 func (item *Item) _checkObject(o fs.Object) error {
+	if item.shrinking {
+		return nil // a local change, whose size is already in info
+	}
 	if o == nil {
 		if item.info.Fingerprint != "" {
 			// no remote object && local object
@@ -1797,6 +1806,8 @@ func (item *Item) _checkObject(o fs.Object) error {
 	var err error
 	if o != nil && o.Size() >= 0 && !item.info.Dirty && item.opens == 0 {
 		err = item._truncate(o.Size()) // the data file can have another size
+	} else if item.fd != nil {
+		_, err = item._getSize() // to truncate would cut off what a WriteAt adds right now
 	} else {
 		err = item._truncateToCurrentSize()
 	}
@@ -2437,11 +2448,15 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 	defer item.mu.Unlock()
 
 	for {
+		size := item.info.Size
 		err = item._ensure(off, int64(len(b)))
 		if err != nil {
 			return 0, err
 		}
-		if !item.admissionChanging || item.o == nil || item.o.Size() == item.info.Size {
+		if item.info.Size > size && off+int64(len(b)) > size {
+			continue // the range was looked up for a shorter file
+		}
+		if !item.admissionChanging || item.info.Dirty || item.o == nil || item.o.Size() == item.info.Size {
 			break
 		}
 		// A Truncate which has begun is no change of the object, and the range

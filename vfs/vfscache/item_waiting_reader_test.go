@@ -58,6 +58,25 @@ func newGatedCache(t *testing.T) (*fstest.Run, *Cache, *gatedFs) {
 	return r, c, f
 }
 
+// whileBusy calls also again and again until act has returned.
+func whileBusy(t *testing.T, act, also func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				also()
+			}
+		}
+	})
+	act()
+	close(done)
+	wg.Wait()
+}
+
 // A reader which waits for a range while the downloaders are closed or the
 // item loses its file gets the right bytes or an error, never the hole of the
 // sparse cache file.
@@ -85,6 +104,21 @@ func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
 		}, false},
 		{"truncate_meanwhile", func(t *testing.T, c *Cache, item *Item) {
 			require.NoError(t, item.Truncate(off+100))
+		}, false},
+		{"truncate_and_stat", func(t *testing.T, c *Cache, item *Item) {
+			whileBusy(t, func() { require.NoError(t, item.Truncate(off+100)) }, func() {
+				_, err := item.GetSize()
+				assert.NoError(t, err)
+			})
+		}, false},
+		{"truncate_and_open", func(t *testing.T, c *Cache, item *Item) {
+			o, err := c.fremote.NewObject(context.Background(), "file.bin")
+			require.NoError(t, err)
+			whileBusy(t, func() { require.NoError(t, item.Truncate(off+100)) }, func() {
+				if assert.NoError(t, item.Open(o)) {
+					assert.NoError(t, item.Close(nil))
+				}
+			})
 		}, false},
 		{"reset", func(t *testing.T, c *Cache, item *Item) {
 			rr, _, err := item.Reset()
@@ -126,7 +160,7 @@ func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
 				test.act(t, c, item)
 			}()
 			wait := 100 * time.Millisecond
-			if test.name == "truncate_meanwhile" {
+			if strings.HasPrefix(test.name, "truncate_") {
 				wait = time.Millisecond // the file is not cut yet when the reader wakes up
 			}
 			select {
@@ -191,4 +225,29 @@ func TestItemCloseWithHangingSource(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Nil(t, item.downloaders)
+}
+
+// A rename waits for the remote with the uploads paused. An edited file is read
+// from the cache meanwhile.
+func TestItemReadDoesNotWaitForPausedUploads(t *testing.T) {
+	r, c, f := newGatedCache(t)
+	close(f.gate)
+	r.WriteObject(context.Background(), "file.bin", "contents", time.Now())
+	item, _ := c.get("file.bin")
+	obj, err := c.fremote.NewObject(context.Background(), "file.bin")
+	require.NoError(t, err)
+	require.NoError(t, item.Open(obj))
+	_, err = item.WriteAt([]byte("more"), 8)
+	require.NoError(t, err)
+	pause := c.PauseUploads("file.bin")
+	resume := time.AfterFunc(5*time.Second, pause.Resume)
+	start, buf := time.Now(), make([]byte, 12)
+	n, err := item.ReadAt(buf, 0)
+	assert.Less(t, time.Since(start), 3*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, "contentsmore", string(buf[:n]))
+	if resume.Stop() {
+		pause.Resume()
+	}
+	require.NoError(t, item.Close(nil))
 }

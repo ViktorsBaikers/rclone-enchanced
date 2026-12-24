@@ -132,7 +132,7 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 			reason = short.Error()
 		}
 		if lookupErr == nil && !isShort {
-			fs.Errorf(item.name, "vfs cache: %s, as after a power cut, serving the remote object; kept the cached data, most probably a copy of parts of it, as %q: delete it, unless you changed the file shortly before", reason, filepath.Base(kept))
+			fs.Errorf(item.name, "vfs cache: %s, as after a power cut, serving the remote object; kept the cached data, most probably a copy of parts of it, as %q: delete it, unless the file can have changes that were not uploaded yet (they wait for --vfs-write-back)", reason, filepath.Base(kept))
 		} else if lookupErr == nil {
 			fs.Errorf(item.name, "vfs cache: %s, serving the remote object; kept the cached data, which may hold unsent changes, as %q", reason, filepath.Base(kept))
 		} else {
