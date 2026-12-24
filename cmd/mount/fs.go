@@ -23,6 +23,8 @@ type FS struct {
 	f      fs.Fs
 	opt    *mountlib.Options
 	server *fusefs.Server
+
+	openFiles openFiles
 }
 
 // Check interface satisfied
