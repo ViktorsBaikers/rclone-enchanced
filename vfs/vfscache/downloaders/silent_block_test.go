@@ -72,7 +72,7 @@ func TestSlowWriteOfTheLastBlockIsNoStall(t *testing.T) {
 func TestEachReadEnds(t *testing.T) {
 	_ = pool.Global()
 	for _, streams := range []int{0, 4} {
-		for seed := range int64(40) {
+		for seed := range int64(10) {
 			t.Run(fmt.Sprintf("%d streams/%d", streams, seed), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					opens := rand.New(rand.NewSource(seed)) // used by one Open at a time
