@@ -3,10 +3,12 @@ package vfs
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/require"
@@ -206,4 +208,31 @@ func TestDirOwnRemovalCrossesListing(t *testing.T) {
 	require.NoError(t, node.Remove())
 	require.NoError(t, f.notify(fs.ChangeScope{Parents: []string{"dir"}, RemovedID: "id of dir/a", RemovedPath: "dir/a"}))
 	require.False(t, v.namespace._joinable(&dirRead{path: "dir", epoch: epoch}, "dir"))
+}
+
+// A removal can be without an event, because another client was faster. When
+// that client restores the file and removes it again, this is not our removal.
+func TestDirRemovalWithoutEventIsForgotten(t *testing.T) {
+	v, f := newRemovalVFS(t)
+	ctx := t.Context()
+	names := func() (names []string) {
+		infos, err := v.ReadDir("dir")
+		require.NoError(t, err)
+		for _, info := range infos {
+			names = append(names, info.Name())
+		}
+		return names
+	}
+	node, err := v.Stat("dir/a")
+	require.NoError(t, err)
+	require.NoError(t, node.Remove())
+
+	o, err := f.Put(ctx, strings.NewReader("x"), object.NewStaticObjectInfo("dir/a", time.Now(), 1, true, nil, nil))
+	require.NoError(t, err)
+	require.NoError(t, f.notify(fs.ChangeScope{Parents: []string{"dir"}}))
+	require.Equal(t, []string{"a", "b", "sub"}, names())
+
+	require.NoError(t, o.Remove(ctx))
+	require.NoError(t, f.notify(fs.ChangeScope{Parents: []string{"dir"}, RemovedID: "id of dir/a", RemovedPath: "dir/a"}))
+	require.Equal(t, []string{"b", "sub"}, names())
 }

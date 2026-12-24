@@ -96,6 +96,12 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 		// The listing which lost the entry already is still right.
 		if own.path == "" || own.path != scope.RemovedPath || n.listed[parent] != own.dir {
 			delete(n.listed, parent)
+			// A removal without an event of its own must not match a later one.
+			for id, r := range n.removing {
+				if vfscommon.FindParent(r.path) == parent {
+					delete(n.removing, id)
+				}
+			}
 		}
 	}
 	for _, subtree := range scope.Subtrees {
@@ -158,6 +164,10 @@ const maxDirReadRetries = 3
 // dirReadRetryBase is the delay before the first repeated read; it doubles.
 const dirReadRetryBase = 100 * time.Millisecond
 
+// dirReadRetryLimit ends the repetition: a remote that needed longer has
+// repeated the read itself, and the kernel keeps the directory locked.
+const dirReadRetryLimit = 3 * time.Second
+
 // dirReadInvalidated reports whether a pure directory read crossed a namespace
 // event and may be repeated against a fresh epoch.
 func dirReadInvalidated(err error) bool {
@@ -166,8 +176,8 @@ func dirReadInvalidated(err error) bool {
 
 // retryDirRead reports whether a read that failed with err is to be repeated,
 // after waiting for it. attempt counts from 1. Call without Dir.mu held.
-func (vfs *VFS) retryDirRead(attempt int, err error) bool {
-	if !dirReadInvalidated(err) || attempt >= maxDirReadRetries {
+func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
+	if !dirReadInvalidated(err) || attempt >= maxDirReadRetries || time.Since(start) > dirReadRetryLimit {
 		return false
 	}
 	delay := dirReadRetryBase << (attempt - 1)
@@ -186,13 +196,14 @@ func (vfs *VFS) retryDirRead(attempt int, err error) bool {
 // event at most maxDirReadRetries times in all. Call with d.mu held; it is
 // released during a delay, never after a successful read.
 func (d *Dir) _readDirRetry() error {
+	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		err := d._readDir()
 		if err == nil {
 			return nil
 		}
 		d.mu.Unlock()
-		again := d.vfs.retryDirRead(attempt, err)
+		again := d.vfs.retryDirRead(attempt, start, err)
 		d.mu.Lock()
 		if !again {
 			return err

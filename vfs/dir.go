@@ -1022,9 +1022,10 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 //
 // A read of the directory crossed by a namespace event is repeated.
 func (d *Dir) stat(leaf string) (node Node, err error) {
+	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		node, err = d.statOnce(leaf)
-		if !d.vfs.retryDirRead(attempt, err) {
+		if !d.vfs.retryDirRead(attempt, start, err) {
 			return node, err
 		}
 	}
