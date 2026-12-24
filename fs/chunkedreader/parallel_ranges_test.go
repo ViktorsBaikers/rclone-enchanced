@@ -53,9 +53,7 @@ func TestParallelRangesStartOnChunks(t *testing.T) {
 		{"start", 0, [][2]int64{{0, chunk}, {chunk, 2 * chunk}, {2 * chunk, 3 * chunk}, {3 * chunk, 4 * chunk}, {4 * chunk, 5 * chunk}, {5 * chunk, size}}},
 		{"on a chunk", 3 * chunk, [][2]int64{{3 * chunk, 4 * chunk}, {4 * chunk, 5 * chunk}, {5 * chunk, size}}},
 		{"early in a chunk", 3*chunk + kib, [][2]int64{{3*chunk + kib, 4 * chunk}, {4 * chunk, 5 * chunk}, {5 * chunk, size}}},
-		{"half a chunk left", 3*chunk + chunk/2, [][2]int64{{3*chunk + chunk/2, 4 * chunk}, {4 * chunk, 5 * chunk}, {5 * chunk, size}}},
-		{"late in a chunk", 3*chunk + chunk/2 + 1, [][2]int64{{3*chunk + chunk/2 + 1, 5 * chunk}, {5 * chunk, size}}},
-		{"late in the last whole chunk", 5*chunk - 1, [][2]int64{{5*chunk - 1, size}}},
+		{"late in a chunk", 4*chunk - 1, [][2]int64{{4*chunk - 1, 4 * chunk}, {4 * chunk, 5 * chunk}, {5 * chunk, size}}},
 		{"in the rest", size - 1, [][2]int64{{size - 1, size}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

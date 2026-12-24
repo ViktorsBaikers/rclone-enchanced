@@ -231,9 +231,6 @@ func (cr *parallel) _open() (err error) {
 		// End each stream on a multiple of the chunk size, as the server
 		// needs one more block for a range which starts elsewhere.
 		chunkSize := cr.chunkSize - cr.endStream%cr.chunkSize
-		if chunkSize < cr.chunkSize/2 {
-			chunkSize += cr.chunkSize
-		}
 		// clip to length of file
 		newEndStream := cr.endStream + chunkSize
 		if newEndStream > size {
