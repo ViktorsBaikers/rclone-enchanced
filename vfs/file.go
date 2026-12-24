@@ -895,6 +895,7 @@ func (f *File) Remove() (err error) {
 	if o == nil && d.vfs.cache != nil {
 		o, err = f.replacedObject(f.ctx, f._cachePath())
 	}
+	removed := d.vfs.namespace.removes(f.d, f._path(), o)
 	// The changes are the only copy, so they go last.
 	if o != nil {
 		err = o.Remove(f.ctx)
@@ -916,7 +917,9 @@ func (f *File) Remove() (err error) {
 	// Remove the item from the directory listing
 	// called with File.mu released when there is no error removing the underlying file
 	if err == nil {
-		d.delNode(leaf, f)
+		removed(d.delNode(leaf, f))
+	} else {
+		removed(false)
 	}
 	return err
 }

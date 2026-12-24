@@ -21,6 +21,15 @@ type dirNamespace struct {
 	listed  map[string]uint64    // path -> inode of the published listing
 	all     uint64               // epoch of the last change that covers every directory
 	changed map[string]dirChange // path -> last changes, bounded
+
+	removing map[string]ownRemoval // ID -> entries this VFS removes, until their event
+}
+
+// ownRemoval is the entry at path which the VFS removes from the directory
+// with the inode dir.
+type ownRemoval struct {
+	path string
+	dir  uint64
 }
 
 // dirChange holds the epochs of the last change of one directory's entries and
@@ -77,11 +86,17 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 	if scope.All {
 		n.all = n.epoch
 		clear(n.listed)
+		clear(n.removing) // their events may be lost
 		return nil
 	}
+	own := n.removing[scope.RemovedID]
+	delete(n.removing, scope.RemovedID)
 	for _, parent := range scope.Parents {
 		n._record(parent, false)
-		delete(n.listed, parent)
+		// The listing which lost the entry already is still right.
+		if own.path == "" || own.path != scope.RemovedPath || n.listed[parent] != own.dir {
+			delete(n.listed, parent)
+		}
 	}
 	for _, subtree := range scope.Subtrees {
 		n._record(subtree, true)
@@ -97,6 +112,34 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 		}
 	}
 	return nil
+}
+
+// removes notes that the VFS is about to remove entry at path from d. Call done
+// afterwards; gone reports whether d lost the entry.
+func (n *dirNamespace) removes(d *Dir, path string, entry fs.DirEntry) (done func(gone bool)) {
+	ider, ok := entry.(fs.IDer)
+	if n == nil || d == nil || !ok || ider.ID() == "" {
+		return func(bool) {}
+	}
+	id := ider.ID()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.removing == nil || len(n.removing) >= dirChangeLimit {
+		n.removing = make(map[string]ownRemoval)
+	}
+	n.removing[id] = ownRemoval{path, d.inode}
+	return func(gone bool) {
+		if gone {
+			return
+		}
+		n.mu.Lock()
+		_, waiting := n.removing[id]
+		delete(n.removing, id)
+		n.mu.Unlock()
+		if !waiting { // the event did not make d stale
+			_ = n.invalidate(fs.ChangeScope{Parents: []string{vfscommon.FindParent(path)}})
+		}
+	}
 }
 
 type dirRead struct {
