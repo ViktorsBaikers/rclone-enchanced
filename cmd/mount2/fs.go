@@ -116,6 +116,8 @@ func translateError(err error) syscall.Errno {
 		return 0
 	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
 		return syscall.ENOENT
+	case fs.ErrorContentLost: // the file is there, so not ENOENT
+		return syscall.EIO
 	case vfs.EEXIST, fs.ErrorDirExists:
 		return syscall.EEXIST
 	case vfs.EPERM, fs.ErrorPermissionDenied:

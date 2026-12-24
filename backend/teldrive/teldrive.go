@@ -283,10 +283,22 @@ type Object struct {
 	guardedResult *api.GuardedFileEntry
 	guardedEpoch  uint64 // namespace epoch captured before the completing request
 
-	mu        sync.Mutex // protects hash and hashKnown; never held during a request
+	mu        sync.Mutex // protects hash, hashKnown and lost; never held during a request
 	hash      string     // BLAKE3 tree hash from server
 	hashKnown bool       // the server has said whether there is a hash; "" then means none
+	lost      map[int64]lostBlock
 }
+
+// lostBlock is a part of a file whose content is gone from Telegram. A request
+// for it fails with err, without the server until the given time.
+type lostBlock struct {
+	id    string
+	err   error
+	until time.Time
+}
+
+// lostBlockTime is long, as the answer of the server is final.
+const lostBlockTime = 10 * time.Minute
 
 // clone returns a copy of o with its own mutex.
 func (o *Object) clone() *Object {
@@ -355,7 +367,9 @@ func (e *apiError) Unwrap() error {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		statusErr = fs.ErrorPermissionDenied
 	case http.StatusNotFound, http.StatusGone:
-		if !e.foreignMissing() {
+		if e.Code == "content_unavailable" {
+			statusErr = fs.ErrorContentLost // the file itself is still there
+		} else if !e.foreignMissing() {
 			statusErr = fs.ErrorObjectNotFound
 		}
 	case http.StatusPreconditionFailed:
@@ -2042,6 +2056,19 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 			requestRange = value
 		}
 	}
+	// Each part in Telegram starts at a multiple of the block size, so one is
+	// lost as a whole. A player asks for it with each read.
+	var start int64
+	if r, err := fs.ParseRangeOption(requestRange); err == nil {
+		start, _ = r.Decode(size)
+	}
+	block := start / tdhash.BlockSize
+	o.mu.Lock()
+	lost := o.lost[block]
+	o.mu.Unlock()
+	if lost.id == id && time.Now().Before(lost.until) {
+		return nil, lost.err
+	}
 	// The server's content ETag is the quoted content hash; generation ETags
 	// of hash-less files also move on metadata edits, so those stay unbound.
 	var expected string
@@ -2068,6 +2095,14 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	})
 
 	if err != nil {
+		if errors.Is(err, fs.ErrorContentLost) {
+			o.mu.Lock()
+			if o.lost == nil {
+				o.lost = make(map[int64]lostBlock)
+			}
+			o.lost[block] = lostBlock{id, err, time.Now().Add(lostBlockTime)}
+			o.mu.Unlock()
+		}
 		return nil, err
 	}
 	if err := checkContentVersion(resp, expected, requestRange); err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -80,6 +81,7 @@ type Downloaders struct {
 	retryTimer *time.Timer
 	retryReady bool
 	closing    bool
+	lostLogged bool // has logged that the content of the file is lost
 }
 
 // waiter is a range we are waiting for and a channel to signal when
@@ -132,7 +134,7 @@ func New(ctx context.Context, item Item, opt *vfscommon.Options, remote string, 
 			case <-ticker.C:
 				err := dls.kickWaiters()
 				if err != nil {
-					fs.Errorf(dls.src, "vfs cache: failed to kick waiters: %v", err)
+					dls.logError("failed to kick waiters", err)
 				}
 			case <-ctx.Done():
 				return
@@ -169,6 +171,34 @@ func (dls *Downloaders) _countErrors(n int64, err error) {
 	}
 }
 
+// _contentLost fails the waiters for the byte at offset. The error says nothing
+// about other parts of the file, so it does not count for their waiters.
+//
+// call with lock held
+func (dls *Downloaders) _contentLost(offset int64, err error) {
+	if !dls.lostLogged {
+		dls.lostLogged = true
+		fs.Errorf(dls.src, "vfs cache: %v", err)
+	}
+	dls.waiters = slices.DeleteFunc(dls.waiters, func(w waiter) bool {
+		lost := w.r.Pos <= offset && offset < w.r.End()
+		if lost {
+			w.errChan <- err
+		}
+		return lost
+	})
+}
+
+// logError logs err, but only for debugging if the content of the file is lost:
+// _contentLost has logged that, and each read of the file fails with it.
+func (dls *Downloaders) logError(what string, err error) {
+	if errors.Is(err, fs.ErrorContentLost) {
+		fs.Debugf(dls.src, "vfs cache: %s: %v", what, err)
+	} else {
+		fs.Errorf(dls.src, "vfs cache: %s: %v", what, err)
+	}
+}
+
 func (dls *Downloaders) countErrors(n int64, err error) {
 	dls.mu.Lock()
 	dls._countErrors(n, err)
@@ -180,6 +210,11 @@ func (dls *Downloaders) countErrors(n int64, err error) {
 func (dls *Downloaders) countErrorsFor(dl *downloader, n int64, err error) {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
+	if errors.Is(err, fs.ErrorContentLost) {
+		_, offset := dl.getRange()
+		dls._contentLost(offset, err) // is true for each downloader
+		return
+	}
 	for _, active := range dls.dls {
 		if active == dl {
 			dls._countErrors(n, err)
@@ -216,11 +251,11 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 		_ = dl.close(err)
 		dl.dls.countErrorsFor(dl, n, err)
 		if err != nil {
-			fs.Errorf(dl.dls.src, "vfs cache: failed to download: %v", err)
+			dl.dls.logError("failed to download", err)
 		}
 		err = dl.dls.kickWaiters()
 		if err != nil {
-			fs.Errorf(dl.dls.src, "vfs cache: failed to kick waiters: %v", err)
+			dl.dls.logError("failed to kick waiters", err)
 		}
 	})
 
@@ -468,6 +503,7 @@ func isPermanentDownloadError(err error) bool {
 		return false
 	}
 	return errors.Is(err, fs.ErrorObjectNotFound) ||
+		errors.Is(err, fs.ErrorContentLost) ||
 		errors.Is(err, fs.ErrorPermissionDenied) ||
 		errors.Is(err, fs.ErrorDirNotFound) ||
 		errors.Is(err, fs.ErrorIsFile) ||
@@ -497,7 +533,7 @@ func (dls *Downloaders) _scheduleRetryLocked() {
 		dls.retryReady = true
 		dls.mu.Unlock()
 		if err := dls.kickWaiters(); err != nil {
-			fs.Errorf(dls.src, "vfs cache: retry kick waiters failed: %v", err)
+			dls.logError("retry kick waiters failed", err)
 		}
 	})
 }
@@ -525,7 +561,7 @@ func (dls *Downloaders) _terminalErrorLocked() error {
 		return nil
 	}
 	if isPermanentDownloadError(lastErr) {
-		fs.Errorf(dls.src, "vfs cache: permanent download error: %v", lastErr)
+		dls.logError("permanent download error", lastErr)
 		dls._closeWaiters(lastErr)
 		dls._resetErrorsLocked()
 		return lastErr
@@ -587,7 +623,7 @@ func (dls *Downloaders) kickWaiters() (err error) {
 		if err != nil {
 			ensureFailed = true
 			// Failures here will be retried by background kicker
-			fs.Errorf(dls.src, "vfs cache: restart download failed: %v", err)
+			dls.logError("restart download failed", err)
 		}
 	}
 	if terminal := dls._terminalErrorLocked(); terminal != nil {
@@ -622,7 +658,7 @@ func (dl *downloader) Write(p []byte) (n int, err error) {
 			return
 		}
 		if waitErr := dl.dls.kickWaiters(); waitErr != nil {
-			fs.Errorf(dl.dls.src, "vfs cache: download write: failed to kick waiters: %v", waitErr)
+			dl.dls.logError("download write: failed to kick waiters", waitErr)
 		}
 	}()
 

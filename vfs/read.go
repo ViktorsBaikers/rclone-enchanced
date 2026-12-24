@@ -35,6 +35,8 @@ type ReadFileHandle struct {
 	noSeek      bool
 	sizeUnknown bool // set if size of source is not known
 	opened      bool
+	lost        bool // set if the last read failed because the content is lost
+	lostLogged  bool // has logged that
 }
 
 // Check interfaces
@@ -252,11 +254,25 @@ func waitSequential(what string, remote string, cond *sync.Cond, maxWait time.Du
 	}
 }
 
+// logLost reports whether err says that the content of the file is lost, and
+// logs that once.
+func (fh *ReadFileHandle) logLost(err error) bool {
+	if !errors.Is(err, fs.ErrorContentLost) {
+		return false
+	}
+	if !fh.lostLogged {
+		fh.lostLogged = true
+		fs.Errorf(fh.remote, "ReadFileHandle.Read error: %v", err)
+	}
+	return true
+}
+
 // Implementation of ReadAt - call with lock held
 func (fh *ReadFileHandle) readAt(p []byte, off int64) (n int, err error) {
 	// defer log.Trace(fh.remote, "p[%d], off=%d", len(p), off)("n=%d, err=%v", &n, &err)
 	err = fh.openPending() // FIXME pending open could be more efficient in the presence of seek (and retries)
 	if err != nil {
+		fh.logLost(err)
 		return 0, err
 	}
 	// fs.Debugf(fh.remote, "ReadFileHandle.Read size %d offset %d", reqSize, off)
@@ -275,7 +291,8 @@ func (fh *ReadFileHandle) readAt(p []byte, off int64) (n int, err error) {
 	var newOffset int64
 	retries := 0
 	reqSize := len(p)
-	doReopen := false
+	doReopen := fh.lost // or it would read from the end of a broken stream
+	doSeek = doSeek || doReopen
 	lowLevelRetries := fs.GetConfig(fh.file.ctx).LowLevelRetries
 	for {
 		if doSeek {
@@ -313,7 +330,7 @@ func (fh *ReadFileHandle) readAt(p []byte, off int64) (n int, err error) {
 				break
 			}
 		}
-		if retries >= lowLevelRetries {
+		if retries >= lowLevelRetries || errors.Is(err, fs.ErrorContentLost) {
 			break
 		}
 		retries++
@@ -321,7 +338,9 @@ func (fh *ReadFileHandle) readAt(p []byte, off int64) (n int, err error) {
 		doSeek = true
 		doReopen = true
 	}
-	if err != nil {
+	if fh.lost = fh.logLost(err); fh.lost {
+		// logged
+	} else if err != nil {
 		fs.Errorf(fh.remote, "ReadFileHandle.Read error: %v", err)
 	} else {
 		fh.offset = newOffset

@@ -4,8 +4,13 @@ package mount2
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"syscall"
 	"testing"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/stretchr/testify/assert"
 )
 
 // TestDirStreamSeekdir checks that Seekdir repositions the snapshot directory
@@ -42,4 +47,10 @@ func TestDirStreamSeekdir(t *testing.T) {
 			t.Errorf("Seekdir(%d): HasNext() = %v, want %v", tc.off, got, tc.wantNext)
 		}
 	}
+}
+
+// A listed file whose content is lost is not a missing one.
+func TestTranslateContentLost(t *testing.T) {
+	assert.Equal(t, syscall.EIO, translateError(fmt.Errorf("read: %w", fs.ErrorContentLost)))
+	assert.Equal(t, syscall.ENOENT, translateError(fmt.Errorf("read: %w", fs.ErrorObjectNotFound)))
 }

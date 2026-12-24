@@ -4,8 +4,10 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -67,4 +69,10 @@ func TestRenameInvalidates(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // it is sent in the background
 	require.NoError(t, d.Rename(ctx, &fuse.RenameRequest{OldName: "dir", NewName: "dir2"}, d))
 	assert.Contains(t, <-sent, `"dir2"`)
+}
+
+// A listed file whose content is lost is not a missing one.
+func TestTranslateContentLost(t *testing.T) {
+	assert.Equal(t, fuse.Errno(syscall.EIO), translateError(fmt.Errorf("read: %w", fs.ErrorContentLost)))
+	assert.Equal(t, fuse.Errno(syscall.ENOENT), translateError(fmt.Errorf("read: %w", fs.ErrorObjectNotFound)))
 }

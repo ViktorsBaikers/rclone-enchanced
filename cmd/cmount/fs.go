@@ -624,6 +624,8 @@ func translateError(err error) (errc int) {
 		return 0
 	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
 		return -fuse.ENOENT
+	case fs.ErrorContentLost: // the file is there, so not ENOENT
+		return -fuse.EIO
 	case vfs.EEXIST, fs.ErrorDirExists:
 		return -fuse.EEXIST
 	case vfs.EPERM, fs.ErrorPermissionDenied:

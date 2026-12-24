@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,7 @@ type wrapServer struct {
 	failCopy     func(n int) string           // fails the n-th copy that runs: "failed", "running", "running, first answer lost", or "" for none
 	copyRuns     int                          // copies that ran
 	conflictCode string                       // of a refused copy, "conflict" if empty
+	lost         func(block int64) bool       // the content in this block of each file is gone
 	refuseLookup func() bool                  // lookups of one name get 403
 	server       copyServer                   // how it repeats a stored failure
 	refuse       func(name string) int        // status that refuses a new upload, 0 for none
@@ -171,6 +173,12 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		if file == nil {
 			apiErrorReply(w, http.StatusNotFound, "not_found")
+			return
+		}
+		var start int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start)
+		if s.lost != nil && s.lost(start/tdhash.BlockSize) {
+			apiErrorReply(w, http.StatusGone, "content_unavailable")
 			return
 		}
 		w.Header().Set("Etag", `"`+file.Hash.Value+`"`)

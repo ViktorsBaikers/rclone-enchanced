@@ -82,6 +82,8 @@ func translateError(err error) error {
 		return nil
 	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
 		return fuse.Errno(syscall.ENOENT)
+	case fs.ErrorContentLost: // the file is there, so not ENOENT
+		return fuse.Errno(syscall.EIO)
 	case vfs.EEXIST, fs.ErrorDirExists:
 		return fuse.Errno(syscall.EEXIST)
 	case vfs.EPERM, fs.ErrorPermissionDenied:
