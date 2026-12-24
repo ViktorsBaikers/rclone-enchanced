@@ -431,6 +431,43 @@ func writeBackOfFileInUse(t *testing.T, restored bool) {
 	}
 }
 
+// A program sets the time of a file while the mount uploads it. The file still
+// arrives, with that time, also if rclone ends in between.
+func TestWriteBackOfTouchedFile(t *testing.T) {
+	for _, restarts := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restarts=%t", restarts), func(t *testing.T) {
+			s := newWrapServer(t)
+			sending := make(chan struct{})
+			goOn := sync.OnceFunc(func() { close(sending) })
+			touched := make(chan struct{})
+			s.onPart = func(_, _ int) {
+				goOn()
+				<-touched
+			}
+			v, restart := writeBackMount(t, s, func() {})
+			s.loseDone, s.dropDone = nil, nil
+			data := bytes.Repeat([]byte("film"), tdhash.BlockSize/2)
+			require.NoError(t, v.WriteFile("film", data, 0o600))
+			<-sending
+			want := time.Unix(2000, 0)
+			require.NoError(t, v.Chtimes("film", want, want))
+			close(touched)
+			if restarts {
+				v = restart()
+			}
+			s.eventually("film", data)
+			require.Eventually(t, func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return s.at("film").ModTime.Equal(want)
+			}, 5*time.Second, 20*time.Millisecond)
+			fi, err := v.Stat("film")
+			require.NoError(t, err)
+			assert.Equal(t, want.Unix(), fi.ModTime().Unix())
+		})
+	}
+}
+
 // One file is written again at random moments with the same size and time, by a
 // mount that restarts, on a server that loses requests and answers. Whatever
 // happens, the last content arrives, after the older ones, and replaces them.

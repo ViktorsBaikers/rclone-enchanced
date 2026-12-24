@@ -2385,12 +2385,20 @@ func (item *Item) setModTime(modTime time.Time) {
 	// defer log.Trace(item.name, "modTime=%v", modTime)("")
 	item.mu.Lock()
 	item._setObject(item.o, false)
-	item._setModTime(modTime)
+	if state, ok := item._admissionStateLocked(); ok && state.RequestKey != "" && item.info.Dirty && !item.guardActive {
+		// The upload that has begun names the old time, and every further
+		// attempt would be refused as one of another file.
+		item._newUploadGeneration()
+		if item.storeCancel != nil {
+			item.storeCancel()
+		}
+	}
 	item.info.ModTime = modTime
-	err := item._save()
+	err := item._save() // before the file, so that a kill leaves no old upload with the new time
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: setModTime: failed to save item info: %v", err)
 	}
+	item._setModTime(modTime)
 	item.mu.Unlock()
 }
 
