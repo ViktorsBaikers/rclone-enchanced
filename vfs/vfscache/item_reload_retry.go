@@ -155,6 +155,14 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {
 		return nil
 	}
+	if err := item.c.ctx.Err(); err != nil {
+		return err // endGrace does not wait any more
+	}
+	item.fetching.Add(1)
+	defer func() {
+		item.completing = false
+		item.fetching.Done()
+	}()
 	if item._trustAgain(ctx) && item._presentFrom(item.o) {
 		return nil
 	}
@@ -176,7 +184,6 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 		item.mu.Unlock()
 		err = errors.Join(err, item.Close(nil))
 	})
-	item.completing = false
 	if obj != nil && err == nil && item._presentFrom(obj) {
 		return nil
 	}

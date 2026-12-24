@@ -78,6 +78,7 @@ type Item struct {
 	beingReset        bool                     // cache cleaner is resetting the cache file, access not allowed
 	graceTimer        *time.Timer              // timer for delayed close after grace period
 	closing           chan struct{}            // non-nil while a grace-period close is tearing the handle down, closed when done
+	fetching          sync.WaitGroup           // uploads which fetch missing parts, none starts after the cancel of the cache
 	admissionChanging bool                     // old writer is being canceled before new intent
 	admissionErr      error                    // retain uncertain metadata instead of deleting data
 	admissionUnsaved  bool                     // retry only failed journal saves before admission
@@ -1439,17 +1440,17 @@ func (item *Item) closeAfterGrace() {
 	}
 }
 
-// endGrace closes an item in its grace period now. Later it would write its
-// metadata over that of the next cache in the same directory.
+// endGrace closes an item in its grace period now, and waits for uploads which
+// fetch missing parts. Later they would write their metadata over that of the
+// next cache in the same directory. The cache has to be canceled.
 func (item *Item) endGrace() {
-	item.closeAfterGrace()
-	item.mu.Lock()
-	closing := item.closing
-	item.mu.Unlock()
-	if closing != nil {
-		<-closing
-		item.mu.Lock() // the timer closes the item and saves it with the lock held
-		defer item.mu.Unlock()
+	item.closeAfterGrace() // it takes the lock, so every upload that did not see the cancel is counted
+	item.fetching.Wait()
+	item.mu.Lock() // a close and an upload save with the lock held
+	defer item.mu.Unlock()
+	for item.closing != nil {
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
 	}
 }
 
