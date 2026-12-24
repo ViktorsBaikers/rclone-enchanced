@@ -406,13 +406,13 @@ func TestUnreadHandleOfReplacedFile(t *testing.T) {
 			if act == "replaced and uploaded" {
 				uploadNow(t, v)
 			}
+			fi, err := fh.Stat()
+			require.NoError(t, err)
+			assert.EqualValues(t, len(old), fi.Size())
 			body, err := io.ReadAll(fh)
 			if act == "replaced" {
 				require.NoError(t, err)
 				assert.Equal(t, old, string(body))
-				fi, err := fh.Stat()
-				require.NoError(t, err)
-				assert.EqualValues(t, len(old), fi.Size())
 			} else {
 				require.Error(t, err)
 				assert.Empty(t, body)

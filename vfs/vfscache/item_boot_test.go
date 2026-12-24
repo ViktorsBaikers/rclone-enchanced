@@ -178,3 +178,91 @@ func TestStartDoesNotSync(t *testing.T) {
 	assert.Equal(t, bootID(), diskInfo(t, again, "d/f3").Boot)
 	require.NoError(t, item.Close(nil))
 }
+
+// Cached parts are fetched again for a change only if the machine was restarted
+// since, not after each restart of rclone.
+func TestChangeKeepsCacheAfterRestart(t *testing.T) {
+	for _, machine := range []bool{false, true} {
+		_, c, obj := cacheAfterRestart(t, machine, len(original))
+		item, _ := c.get("f")
+		require.NoError(t, item.Open(obj))
+		_, err := item.WriteAt([]byte("n"), 500)
+		require.NoError(t, err)
+		item.mu.Lock()
+		assert.Equal(t, !machine, item._present())
+		assert.Equal(t, machine, len(item.info.Distrusted) != 0)
+		item.mu.Unlock()
+		require.NoError(t, item.Close(nil))
+	}
+}
+
+// The parts from before a restart of the machine are used after all if the file
+// has gone from the remote when it is uploaded.
+func TestUploadTrustsCacheIfSourceIsGone(t *testing.T) {
+	r, c, obj := cacheAfterRestart(t, true, len(original))
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(obj))
+	_, err := item.WriteAt([]byte("n"), 500)
+	require.NoError(t, err)
+	item.mu.Lock()
+	require.False(t, item._present())
+	item.o = nil // as after another restart
+	item.mu.Unlock()
+	require.NoError(t, obj.Remove(context.Background()))
+	require.NoError(t, item.store(context.Background(), nil))
+	assert.Equal(t, original[:500]+"n"+original[501:], readRemote(t, r, "f"))
+	require.NoError(t, item.Close(nil))
+}
+
+// The changes of a file that was removed are not uploaded, though a handle still
+// has them, and neither are those of a new file with the name in its place.
+func TestRemovedFileIsNotUploaded(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	item := c.HandleItem("f", t, true)
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("contents"), 0)
+	require.NoError(t, err)
+	c.Remove("f")
+	successor, _ := c.get("f")
+	require.NoError(t, successor.Open(nil))
+	_, err = successor.WriteAt([]byte("half of"), 0)
+	require.NoError(t, err)
+	stored := false
+	require.NoError(t, item.store(context.Background(), func(fs.Object) { stored = true }))
+	assert.False(t, stored)
+	assert.Empty(t, readRemote(t, r, "f"))
+	require.NoError(t, item.Close(nil))
+	c.ReleaseHandle(item)
+	require.NoError(t, successor.Close(nil))
+}
+
+// Nobody gets an item for the old name of a file before its metadata has moved,
+// or that would be taken for the metadata of a new file.
+func TestOldNameWaitsForMove(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	item, _ := c.get("old")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("contents"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	got := make(chan *Item, 1)
+	require.NoError(t, c.RenameCaptured("old", "new", nil, nil, nil, func(swap func() error) error {
+		if err := swap(); err != nil {
+			return err
+		}
+		go func() {
+			item, _ := c.get("old")
+			got <- item
+		}()
+		select {
+		case item := <-got:
+			t.Error("the old name was free too early")
+			got <- item
+		case <-time.After(50 * time.Millisecond):
+		}
+		return nil
+	}))
+	assert.False(t, (<-got).IsDirty())
+	assert.True(t, item.IsDirty())
+	assert.Equal(t, "new", item.GetName())
+}
