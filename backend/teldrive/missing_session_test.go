@@ -45,49 +45,41 @@ func TestMissingSession(t *testing.T) {
 		{name: "other encryption", sent: 1, remove: func(s *wrapServer, c *changedSource) { s.foreign(c.data).Encryption = true }},
 	} {
 		for _, streams := range []int{0, 4} {
-			for _, journal := range []bool{false, true} {
-				name := tc.name + map[int]string{0: "/one stream", 4: "/parallel"}[streams] + map[bool]string{true: "/journal"}[journal]
-				t.Run(name, func(t *testing.T) {
-					ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
-					fs.GetConfig(ctx).MultiThreadStreams, fs.GetConfig(ctx).MultiThreadCutoff = streams, 1
-					if journal {
-						ctx = fs.WithUploadAdmissionStore(ctx, &reformattingJournal{b2AdmissionJournal{state: fs.UploadAdmissionState{Generation: uuid.NewString()}}})
-					}
-					f := s.plain(ctx, "", false)
-					move := func() error {
-						transfer := operations.Move
-						if journal { // a mount keeps its copy
-							transfer = operations.Copy
-						}
-						_, err := transfer(ctx, f, nil, "film", c.object(ctx))
-						return err
-					}
-					s.loseDone = func(int) bool { return true }
-					require.Error(t, move())
-					require.Len(t, s.stored, 1)
-					s.loseDone = nil
-					parts := s.requested("PUT ")
-					tc.remove(s, c)
-					err := move()
-					assert.Len(t, s.order, tc.sent)
-					_, statErr := os.Stat(c.name)
-					if !tc.ok {
-						var conflict interface{ UploadConflict() bool }
-						require.ErrorAs(t, err, &conflict)
-						require.NoError(t, statErr, "the source is gone")
-						assert.Equal(t, parts, s.requested("PUT "))
-						assert.Equal(t, s.stored[1], s.at("film").Id)
-						return
-					}
-					require.NoError(t, err)
-					assert.Equal(t, journal, statErr == nil, "%v", statErr)
-					assert.Equal(t, parts*tc.sent, s.requested("PUT "))
-					assert.Len(t, s.stored, 2)
-					requireWrapped(ctx, t, f, map[string][]byte{"film": c.data})
-				})
-			}
+			t.Run(tc.name+map[int]string{0: "/one stream", 4: "/parallel"}[streams], func(t *testing.T) {
+				ctx, s, c := journalContext(t), newWrapServer(t), newChangedSource(t)
+				fs.GetConfig(ctx).MultiThreadStreams, fs.GetConfig(ctx).MultiThreadCutoff = streams, 1
+				f := s.plain(ctx, "", false)
+				send := func() error {
+					_, err := operations.Copy(ctx, f, nil, "film", c.object(ctx))
+					return err
+				}
+				s.loseDone = func(int) bool { return true }
+				require.Error(t, send())
+				require.Len(t, s.stored, 1)
+				s.loseDone = nil
+				parts := s.requested("PUT ")
+				tc.remove(s, c)
+				err := send()
+				assert.Len(t, s.order, tc.sent)
+				if !tc.ok {
+					var conflict interface{ UploadConflict() bool }
+					require.ErrorAs(t, err, &conflict)
+					assert.Equal(t, parts, s.requested("PUT "))
+					assert.Equal(t, s.stored[1], s.at("film").Id)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, parts*tc.sent, s.requested("PUT "))
+				assert.Len(t, s.stored, 2)
+				requireWrapped(ctx, t, f, map[string][]byte{"film": c.data})
+			})
 		}
 	}
+}
+
+// journalContext is the context of a write-back: its journal keeps the session.
+func journalContext(t *testing.T) context.Context {
+	return fs.WithUploadAdmissionStore(wrapContext(t), &reformattingJournal{b2AdmissionJournal{state: fs.UploadAdmissionState{Generation: uuid.NewString()}}})
 }
 
 // foreign replaces the file with one from another client.
@@ -100,7 +92,7 @@ func (s *wrapServer) foreign(data []byte) *api.FileInfo {
 // The source is proven again after its bytes were compared with the file at the
 // destination: a change in between keeps it from being deleted.
 func TestMissingSessionChangedSource(t *testing.T) {
-	ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
+	ctx, s, c := journalContext(t), newWrapServer(t), newChangedSource(t)
 	f, src := s.plain(ctx, "", false), c.object(ctx)
 	s.loseDone = func(int) bool { return true }
 	_, err := f.Put(ctx, bytes.NewReader(c.data), src)
@@ -126,7 +118,7 @@ func TestMissingSessionOtherAnswers(t *testing.T) {
 		"other status": func(w http.ResponseWriter) { apiErrorReply(w, http.StatusForbidden, "not_found") },
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
+			ctx, s, c := journalContext(t), newWrapServer(t), newChangedSource(t)
 			f := s.plain(ctx, "", false)
 			c.interrupted(ctx, s, f)
 			s.sessions[s.order[0]].State, s.onMissing = "missing", answer
@@ -136,25 +128,13 @@ func TestMissingSessionOtherAnswers(t *testing.T) {
 		})
 	}
 	t.Run("parts", func(t *testing.T) {
-		ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
+		ctx, s, c := journalContext(t), newWrapServer(t), newChangedSource(t)
 		f := s.plain(ctx, "", false)
 		c.interrupted(ctx, s, f)
 		s.failGet = "parts missing"
 		require.Error(t, c.upload(ctx, f))
 		assert.Len(t, s.order, 1)
 	})
-}
-
-// The next pass of a command also sends the file again.
-func TestRetryPassAfterMissingSession(t *testing.T) {
-	ctx, s, c := wrapContext(t), newWrapServer(t), newChangedSource(t)
-	f, src := s.plain(ctx, "", false), c.object(ctx).Fs().(fs.Fs)
-	s.loseDone = func(int) bool { return true }
-	require.Error(t, retryPass(ctx, f, src))
-	s.loseDone = nil
-	delete(s.files, s.stored[0])
-	require.NoError(t, retryPass(ctx, f, src))
-	requireWrapped(ctx, t, f, map[string][]byte{"source": c.data})
 }
 
 // The write-back of a mount sends the file in the end, although its journal

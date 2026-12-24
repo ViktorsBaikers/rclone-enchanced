@@ -356,7 +356,9 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			return info, nil
 		}
 		switch {
-		case errors.Is(err, errSessionMissing):
+		case admission.store != nil && errors.Is(err, errSessionMissing):
+			// A command holds the file until it ends; the journal of a mount would
+			// hold it for ever.
 			info, err := o.presentUpload(ctx, selected.uploadID, *request, leaf, directoryID)
 			if err != nil {
 				return nil, err

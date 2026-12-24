@@ -1216,9 +1216,6 @@ func (f *Fs) reconcileAdmissionEntry(ctx context.Context, entry *uploadAdmission
 	if entry.store == nil && !entry.completing() && sessionHasEnded(err) {
 		return false, nil // a completion that still runs can win against the expiry
 	}
-	if entry.store == nil && errors.Is(err, errSessionMissing) {
-		return false, nil // no completion runs without a session, and its file is not there
-	}
 	if err != nil {
 		return true, err
 	}
