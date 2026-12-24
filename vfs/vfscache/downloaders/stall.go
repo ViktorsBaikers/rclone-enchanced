@@ -25,7 +25,7 @@ type feeds struct {
 	bad  bool // the last call failed, so the next one is due
 	done bool // the downloader has ended
 
-	reading atomic.Bool // the downloader itself waits in a watched source
+	writing atomic.Bool // the downloader has read bytes of a watched source and writes them
 }
 
 // watched is the source of a downloader without a buffer of its own, whose
@@ -37,9 +37,10 @@ type watched struct {
 
 // Read reads from the source
 func (w watched) Read(p []byte) (int, error) {
-	w.fds.reading.Store(true)
-	defer w.fds.reading.Store(false)
-	return w.ReadCloser.Read(p)
+	w.fds.writing.Store(false)
+	n, err := w.ReadCloser.Read(p)
+	w.fds.writing.Store(err == nil || err == io.EOF)
+	return n, err
 }
 
 // feed is one reader of the source.
@@ -108,7 +109,7 @@ func (fds *feeds) arrived(offset int64, parallel bool) (last time.Time) {
 	// downloader knows. With one, a whole block is ready for it.
 	elsewhere := offset-written >= asyncreader.BufferSize
 	if parallel {
-		elsewhere = !fds.reading.Load()
+		elsewhere = fds.writing.Load()
 	}
 	if !fds.done && elsewhere {
 		return time.Now() // it waits for the disk or --bwlimit
