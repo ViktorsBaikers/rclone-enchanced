@@ -231,3 +231,43 @@ func TestWriteBackHeldRename(t *testing.T) {
 		}
 	}
 }
+
+// The folder of a file is deleted on the server, together with the file, before
+// the mount knew that it was stored. The error names the folder. The file is
+// not sent, also if the folder is made again, until it is moved or written.
+func TestWriteBackFolderGone(t *testing.T) {
+	own := []byte("own data")
+	for name, act := range map[string]func(v *vfs.VFS) (remote string, data []byte, err error){
+		"move": func(v *vfs.VFS) (string, []byte, error) {
+			return "film", own, v.Rename("dir/film", "film")
+		},
+		"write": func(v *vfs.VFS) (string, []byte, error) {
+			return "dir/film", []byte("again"), v.WriteFile("dir/film", []byte("again"), 0o600)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put("dir", 0, nil)
+			logged := captureLogs(t)
+			v, restart := writeBackMount(t, s, func() { s.trash(s.at("dir").Id) })
+			require.NoError(t, v.WriteFile("dir/film", own, 0o600))
+			failed := func() bool {
+				return strings.Contains(strings.Join(logged(), "\n"), `the folder "dir" of this file was deleted on the server`)
+			}
+			require.Eventually(t, failed, 20*time.Second, 20*time.Millisecond)
+			s.put("dir", 0, nil)
+			logged = captureLogs(t)
+			v = restart()
+			require.Eventually(t, failed, 20*time.Second, 20*time.Millisecond)
+			got, err := v.ReadFile("dir/film")
+			require.NoError(t, err)
+			assert.Equal(t, own, got)
+			s.mu.Lock()
+			assert.Nil(t, s.at("dir/film"))
+			s.mu.Unlock()
+			remote, data, err := act(v)
+			require.NoError(t, err)
+			s.eventually(remote, data)
+		})
+	}
+}

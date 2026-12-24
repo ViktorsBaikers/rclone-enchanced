@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -361,7 +362,7 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			// hold it for ever.
 			info, err := o.presentUpload(ctx, selected.uploadID, *request, leaf, directoryID)
 			if err != nil {
-				return nil, err
+				return nil, o.folderGone(admission, remote, "not_found", err)
 			}
 			if info != nil {
 				info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
@@ -375,7 +376,7 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 				return nil, err
 			}
 		default:
-			return nil, err
+			return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
 		}
 		selected, fresh = admission.snapshot(), true
 	}
@@ -407,7 +408,7 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 		if fresh && refusedOutright(err, attempts) {
 			admission.finish(false)
 		}
-		return nil, err
+		return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
 	}
 	if err := admission.SelectUploadID(ctx, session.ID); err != nil {
 		return nil, err
@@ -429,6 +430,17 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 		fs.Debugf(o.fs, "upload session created: session %s, state %s, size %d, part size %d, parts %d", info.uploadID, session.State, info.expectedSize, info.chunkSize, info.totalChunks)
 	}
 	return info, err
+}
+
+// folderGone names the folder of remote in err if err has the code that says it
+// is deleted. The journal of a mount keeps the id of that folder, so the file is
+// not sent to a new one of the same name either.
+func (o *Object) folderGone(admission *uploadAdmission, remote, code string, err error) error {
+	if status := (*apiError)(nil); admission.store == nil || !errors.As(err, &status) || status.Code != code {
+		return err
+	}
+	return fmt.Errorf("the folder %q of this file was deleted on the server: move the file to another folder of the mount, or write it again: %w",
+		path.Dir(path.Join(o.fs.root, remote)), err)
 }
 
 // presentUpload returns the upload for a session that is missing and whose
