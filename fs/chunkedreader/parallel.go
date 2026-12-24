@@ -34,6 +34,7 @@ type parallel struct {
 type stream struct {
 	cr        *parallel       // parent reader
 	ctx       context.Context // ctx to cancel if needed
+	wait      context.Context // ctx, also ended by the end of the producer
 	cancel    func()          // cancel the stream
 	rc        io.ReadCloser   // reader that it is reading from, may be nil
 	offset    int64           // where the stream is reading from
@@ -48,12 +49,14 @@ type stream struct {
 // Start a stream reading (offset, offset+size)
 func (cr *parallel) newStream(ctx context.Context, offset, size int64) (s *stream, err error) {
 	ctx, cancel := context.WithCancel(ctx)
+	wait, finished := context.WithCancel(ctx)
 
 	// Create the stream
 	rw := multipart.NewRW()
 	s = &stream{
 		cr:     cr,
 		ctx:    ctx,
+		wait:   wait,
 		cancel: cancel,
 		offset: offset,
 		size:   size,
@@ -63,7 +66,10 @@ func (cr *parallel) newStream(ctx context.Context, offset, size int64) (s *strea
 	s.name = fmt.Sprintf("stream(%d,%d,%p)", s.offset, s.size, s)
 
 	// Start the background read into the buffer
-	go s.readFrom(ctx)
+	go func() {
+		defer finished()
+		s.readFrom(ctx)
+	}()
 
 	// Return the stream to the caller
 	return s, nil
@@ -145,7 +151,7 @@ func (s *stream) waitForData(end int64) error {
 			return io.ErrUnexpectedEOF
 		default:
 		}
-		s.rw.WaitWrite(s.ctx)
+		s.rw.WaitWrite(s.wait)
 	}
 	return nil
 }

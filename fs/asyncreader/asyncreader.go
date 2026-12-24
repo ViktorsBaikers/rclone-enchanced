@@ -31,6 +31,7 @@ type AsyncReader struct {
 	ready   chan *buffer   // Buffers ready to be handed to the reader
 	token   chan struct{}  // Tokens which allow a buffer to be taken
 	exit    chan struct{}  // Closes when finished
+	stop    sync.Once      // closes exit
 	buffers int            // Number of buffers
 	err     error          // If an error has occurred it is here
 	cur     *buffer        // Current buffer being served
@@ -269,14 +270,8 @@ func (a *AsyncReader) SkipBytes(skip int) (ok bool) {
 // This does not wait for Read/WriteTo to complete so can be called
 // concurrently to those.
 func (a *AsyncReader) StopBuffering() {
-	select {
-	case <-a.exit:
-		// Do nothing if reader routine already exited
-		return
-	default:
-	}
 	// Close and wait for go routine
-	close(a.exit)
+	a.stop.Do(func() { close(a.exit) })
 	<-a.exited
 }
 

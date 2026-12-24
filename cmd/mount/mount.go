@@ -25,6 +25,10 @@ func mountOptions(VFS *vfs.VFS, device string, opt *mountlib.Options) (options [
 		fuse.MaxReadahead(uint32(opt.MaxReadAhead)),
 		fuse.Subtype("rclone"),
 		fuse.FSName(device),
+		// With the default of 12 a few slow reads stop all others, also
+		// those of cached files. The kernel lowers it to its own limit.
+		fuse.MaxBackground(mountlib.MaxBackground),
+		fuse.CongestionThreshold(mountlib.MaxBackground * 3 / 4),
 
 		// Options from benchmarking in the fuse module
 		//fuse.MaxReadahead(64 * 1024 * 1024),

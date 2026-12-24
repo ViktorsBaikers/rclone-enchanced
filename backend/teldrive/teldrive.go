@@ -266,7 +266,7 @@ type Fs struct {
 
 	// Separate pacers, so a slow or throttled metadata call cannot stall
 	// reads or part uploads. --max-connections applies to each pacer.
-	openPacer *fs.Pacer // Rate limiter for content opens
+	openPacer *fs.Pacer // Split for each content open: only connections and the rate of repeats are shared
 	partPacer *fs.Pacer // Rate limiter for upload part bodies and their origin probe
 }
 
@@ -2090,7 +2090,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		fs.Debugf(o.fs, "open range: file %s, range %q, status %d, cause %s", id, requestRange, status, logCause(err))
 	}()
 
-	err = o.fs.openPacer.CallRetryAfter(ctx, func() (bool, error) {
+	err = o.fs.openPacer.Split(id).CallRetryAfter(ctx, func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)
 		return shouldRetry(ctx, resp, err)
 	})

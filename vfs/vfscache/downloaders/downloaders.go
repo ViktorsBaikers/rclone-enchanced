@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -30,6 +31,9 @@ const (
 	retryMaxDelay  = 2 * time.Second
 	// how long Close waits for a source that hangs before cancelling it
 	closeTimeout = 5 * time.Second
+	// how long a reader waits without a new byte before it gets an error.
+	// Without this a source that does not answer holds the reader for hours
+	stallLimit = 60 * time.Second
 	// If a downloader is within this range or --buffer-size
 	// whichever is the larger, we will reuse the downloader
 	minWindow = 1024 * 1024
@@ -72,6 +76,8 @@ type Downloaders struct {
 	remote string
 	wg     sync.WaitGroup
 
+	sourceErr atomic.Pointer[sourceError] // last error of src
+
 	// Read write
 	mu         sync.Mutex
 	dls        []*downloader
@@ -89,15 +95,22 @@ type Downloaders struct {
 type waiter struct {
 	r       ranges.Range
 	errChan chan<- error
+	since   time.Time // when its last byte arrived, or when it started to wait
 }
 
 // downloader represents a running download for part of a file.
 type downloader struct {
+	last time.Time // when the last byte arrived that it can write, protected by dls.mu
+
 	// Write once
-	dls  *Downloaders   // parent structure
-	quit chan struct{}  // close to quit the downloader
-	wg   sync.WaitGroup // to keep track of downloader goroutine
-	kick chan struct{}  // kick the downloader when needed
+	started time.Time
+	ctx     context.Context    // for reading the source
+	cancel  context.CancelFunc // ends reading at once
+	feeds   feeds              // what arrives from the source
+	dls     *Downloaders       // parent structure
+	quit    chan struct{}      // close to quit the downloader
+	wg      sync.WaitGroup     // to keep track of downloader goroutine
+	kick    chan struct{}      // kick the downloader when needed
 
 	// Read write
 	mu        sync.Mutex
@@ -236,6 +249,7 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 		start:     r.Pos,
 		offset:    r.Pos,
 		maxOffset: r.End(),
+		started:   time.Now(),
 	}
 
 	err = dl.open(dl.offset)
@@ -248,8 +262,12 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 
 	dl.wg.Go(func() {
 		n, err := dl.download()
+		dl.feeds.end()
+		if dl.ctx.Err() != nil && dl.dls.ctx.Err() == nil {
+			n, err = 0, nil // we gave up, the source did not fail
+		}
+		dl.dls.countErrorsFor(dl, n, err) // only finds dl until it is closed
 		_ = dl.close(err)
-		dl.dls.countErrorsFor(dl, n, err)
 		if err != nil {
 			dl.dls.logError("failed to download", err)
 		}
@@ -331,10 +349,11 @@ func (dls *Downloaders) Download(r ranges.Range) (err error) {
 		dls._resetErrorsLocked()
 	}
 
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	waiter := waiter{
 		r:       r,
 		errChan: errChan,
+		since:   time.Now(),
 	}
 
 	err = dls._ensureDownloader(r)
@@ -344,8 +363,13 @@ func (dls *Downloaders) Download(r ranges.Range) (err error) {
 	}
 
 	dls.waiters = append(dls.waiters, waiter)
+	dls._dispatchWaiters() // the range may have arrived meanwhile
 	dls.mu.Unlock()
-	return <-errChan
+	err = <-errChan
+	if stall, ok := err.(*stallError); ok {
+		return stall.wait(dls)
+	}
+	return err
 }
 
 // close any waiters with the error passed in
@@ -593,9 +617,9 @@ func (dls *Downloaders) kickWaiters() (err error) {
 	}
 
 	dls._dispatchWaiters()
-	dls._removeClosed()
 
 	if len(dls.waiters) == 0 {
+		dls._failStalled() // so that the next reader does not join a dead one
 		dls._resetErrorsLocked()
 		return nil
 	}
@@ -606,6 +630,12 @@ func (dls *Downloaders) kickWaiters() (err error) {
 	}
 	if terminal := dls._terminalErrorLocked(); terminal != nil {
 		return terminal
+	}
+	dls._failStalled()
+	dls._removeClosed()
+	if len(dls.waiters) == 0 {
+		dls._resetErrorsLocked()
+		return nil
 	}
 	if dls.errorCount > 0 && !dls.retryReady {
 		dls._scheduleRetryLocked()
@@ -702,6 +732,7 @@ loop:
 		dl.skipped = 0
 	}
 	dl.offset += int64(n)
+	dl.feeds.written(dl.offset)
 
 	// Kill this downloader if skipped too many bytes
 	if !dl.stop && dl.skipped > maxSkipBytes {
@@ -739,9 +770,11 @@ func (dl *downloader) open(offset int64) (err error) {
 	// }
 	// in0, err := operations.NewReOpen(dl.dls.ctx, dl.dls.src, ci.LowLevelRetries, dl.dls.item.c.hashOption, rangeOption)
 
-	in0 := chunkedreader.New(dl.dls.ctx, dl.dls.src, int64(dl.dls.opt.ChunkSize), int64(dl.dls.opt.ChunkSizeLimit), dl.dls.opt.ChunkStreams)
+	dl.ctx, dl.cancel = context.WithCancel(dl.dls.ctx)
+	in0 := chunkedreader.New(dl.ctx, &fedObject{Object: dl.dls.src, dl: dl}, int64(dl.dls.opt.ChunkSize), int64(dl.dls.opt.ChunkSizeLimit), dl.dls.opt.ChunkStreams)
 	_, err = in0.Seek(offset, 0)
 	if err != nil {
+		dl.cancel()
 		return fmt.Errorf("vfs reader: failed to open source file: %w", err)
 	}
 	dl.in = dl.tr.Account(dl.dls.ctx, in0).WithBuffer() // account and buffer the transfer
@@ -773,6 +806,7 @@ func (dl *downloader) close(inErr error) (err error) {
 	in, tr := dl.in, dl.tr
 	dl.in, dl.tr = nil, nil
 	if in != nil {
+		dl.cancel()
 		checkErr(in.Close())
 	}
 	if tr != nil {
@@ -790,7 +824,7 @@ func (dl *downloader) closed() bool {
 
 // stop the downloader if running
 //
-// Call with the mutex held
+// Call with the mutex held. It is released while the source ends.
 func (dl *downloader) _stop() {
 	// defer log.Trace(dl.dls.src, "")("")
 
@@ -807,8 +841,13 @@ func (dl *downloader) _stop() {
 	// any more input. This causes all the stuff in the async
 	// buffer (which can be many MiB) to be written to the disk
 	// before exiting.
-	if dl.in != nil {
-		dl.in.StopBuffering()
+	if in := dl.in; in != nil {
+		// This waits for the source, which may hang, while closed and
+		// getRange need the mutex, so the cached part would hang too.
+		dl.mu.Unlock()
+		defer time.AfterFunc(closeTimeout, dl.cancel).Stop()
+		in.StopBuffering()
+		dl.mu.Lock()
 	}
 }
 
