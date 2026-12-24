@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -786,7 +787,11 @@ func (dl *downloader) open(offset int64) (err error) {
 		dl.cancel()
 		return fmt.Errorf("vfs reader: failed to open source file: %w", err)
 	}
-	dl.in = dl.tr.Account(dl.dls.ctx, in0) // account the transfer
+	src := io.ReadCloser(in0)
+	if dl.dls.parallel() {
+		src = watched{ReadCloser: in0, fds: &dl.feeds}
+	}
+	dl.in = dl.tr.Account(dl.dls.ctx, src) // account the transfer
 	if ahead, ok := in0.(aheadLimiter); ok {
 		dl.ahead = ahead
 		ahead.Limit(dl.maxOffset)

@@ -1,0 +1,117 @@
+package downloaders
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math/rand"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/lib/pool"
+	"github.com/rclone/rclone/lib/ranges"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The streams hand over whole blocks, so more than a block can have arrived that
+// the downloader can not get yet. If the connection dies there, that is silence
+// and no wait for the disk.
+func TestSilentConnectionInABlock(t *testing.T) {
+	const from = 4*mib - 300000 // the first range is shorter than a block
+	for name, test := range map[string]struct {
+		dies   int64 // the range whose connection dies
+		after  int64
+		wanted ranges.Range
+	}{
+		"before the end of a block":       {4 * mib, mib - 1000, ranges.Range{Pos: from, Size: 400000}},
+		"after all bytes, without an end": {from, 300000, ranges.Range{Pos: from, Size: 4096}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_ = pool.Global()
+			synctest.Test(t, func(t *testing.T) {
+				_, dls := newScripted(t, 64*mib, 4, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+					if start == test.dies {
+						in = io.MultiReader(io.LimitReader(in, test.after), silence(ctx))
+					}
+					return io.NopCloser(in), nil
+				})
+				defer func() { require.NoError(t, dls.Close(nil)) }()
+				began := time.Now()
+				require.Error(t, waitFor(t, download(dls, test.wanted), 24*time.Hour, "read"))
+				assert.LessOrEqual(t, time.Since(began), stallLimit+backgroundKickerInterval)
+			})
+		})
+	}
+}
+
+// Nor is less than a block a silent source, if all of it is here and waits for
+// --bwlimit or the disk.
+func TestSlowWriteOfTheLastBlockIsNoStall(t *testing.T) {
+	_ = pool.Global()
+	for _, streams := range []int{0, 4} {
+		t.Run(fmt.Sprintf("%d streams", streams), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: 4 * 1024, Rx: 4 * 1024})
+				defer accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: -1, Rx: -1})
+				const size = 1900 * 1024 // the rest waits for the first block
+				_, dls := newScripted(t, size, streams, func(_ context.Context, _ int64, in io.Reader) (io.ReadCloser, error) {
+					return io.NopCloser(in), nil
+				})
+				defer func() { require.NoError(t, dls.Close(nil)) }()
+				require.NoError(t, waitFor(t, download(dls, ranges.Range{Pos: 0, Size: size}), time.Hour, "read"))
+			})
+		})
+	}
+}
+
+// Wherever connections die, each read ends.
+func TestEachReadEnds(t *testing.T) {
+	_ = pool.Global()
+	for _, streams := range []int{0, 4} {
+		for seed := range int64(40) {
+			t.Run(fmt.Sprintf("%d streams/%d", streams, seed), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					opens := rand.New(rand.NewSource(seed)) // used by one Open at a time
+					turn := make(chan struct{}, 1)
+					_, dls := newScripted(t, 64*mib, streams, func(ctx context.Context, _ int64, in io.Reader) (io.ReadCloser, error) {
+						turn <- struct{}{}
+						dies, after := opens.Intn(3) == 0, opens.Int63n(5)*mib
+						if opens.Intn(2) == 0 {
+							after += opens.Int63n(mib)
+						} else {
+							after = max(0, after-opens.Int63n(40000))
+						}
+						<-turn
+						if dies {
+							in = io.MultiReader(io.LimitReader(in, after), silence(ctx))
+						}
+						return io.NopCloser(in), nil
+					})
+					defer func() { require.NoError(t, dls.Close(nil)) }()
+					dls.opt.ReadAhead = 16 * mib
+					done := make(chan struct{})
+					for reader := range int64(3) {
+						go func() {
+							defer func() { done <- struct{}{} }()
+							rnd := rand.New(rand.NewSource(seed<<8 + reader))
+							pos := rnd.Int63n(48 * mib)
+							for range 8 {
+								size := 1 + rnd.Int63n(2*mib)
+								_ = dls.Download(ranges.Range{Pos: pos, Size: size})
+								pos += size
+								time.Sleep(time.Duration(rnd.Int63n(int64(8 * time.Second))))
+							}
+						}()
+					}
+					for range 3 {
+						waitFor(t, done, 5*time.Hour, "reads")
+					}
+				})
+			})
+		}
+	}
+}
