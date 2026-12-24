@@ -2,6 +2,7 @@ package downloaders
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -66,6 +67,20 @@ func TestSlowWriteOfTheLastBlockIsNoStall(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A downloader has nothing to write before its first read and after a failed one,
+// so a source which refuses again and again does not start the minute anew.
+func TestFailedReadIsNoWaitForTheDisk(t *testing.T) {
+	fds := &feeds{bad: true}
+	assert.Zero(t, fds.arrived(0, true), "before the first read")
+	var err error
+	w := watched{ReadCloser: io.NopCloser(readerFunc(func([]byte) (int, error) { return 0, err })), fds: fds}
+	_, _ = w.Read(nil)
+	assert.NotZero(t, fds.arrived(0, true), "bytes to write")
+	err = errors.New("boom")
+	_, _ = w.Read(nil)
+	assert.Zero(t, fds.arrived(0, true), "after a failed read")
 }
 
 // Wherever connections die, each read ends.
