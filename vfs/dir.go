@@ -1317,6 +1317,9 @@ func (d *Dir) Remove() error {
 	if err != nil {
 		removed(false)
 		fs.Errorf(d, "Dir.Remove failed to remove directory: %v", err)
+		if errors.Is(err, fs.ErrorDirectoryNotEmpty) {
+			return ENOTEMPTY
+		}
 		return err
 	}
 	// The directory is gone, so no listing will resolve its virtual

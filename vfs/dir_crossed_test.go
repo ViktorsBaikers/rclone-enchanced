@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -44,6 +45,14 @@ func (f *crossedListFs) List(ctx context.Context, dir string) (fs.DirEntries, er
 		}
 	}
 	return entries, err
+}
+
+// Rmdir checks again, as TelDrive does.
+func (f *crossedListFs) Rmdir(ctx context.Context, dir string) error {
+	if entries, err := f.Fs.List(ctx, dir); err != nil || len(entries) > 0 {
+		return cmp.Or(err, fs.ErrorDirectoryNotEmpty)
+	}
+	return f.Fs.Rmdir(ctx, dir)
 }
 
 // newCrossedVFS serves the folder "dir" with "sub/" and "old", whose listing
@@ -131,4 +140,14 @@ func TestDirRemoveKeepsFolderFilledDuringCheck(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// A folder that another client filled without the VFS knowing is not empty,
+// which is not an I/O error.
+func TestDirRemoveReportsFilledFolder(t *testing.T) {
+	v, _, r := newCrossedVFS(t, 0)
+	_, err := v.ReadDir("dir/sub")
+	require.NoError(t, err)
+	r.WriteObject(t.Context(), "dir/sub/foreign", "foreign", time.Now())
+	require.Equal(t, ENOTEMPTY, v.root.cachedDir("dir/sub").Remove())
 }
