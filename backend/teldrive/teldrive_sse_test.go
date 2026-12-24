@@ -1183,10 +1183,7 @@ func TestGuardedReceiptRejectsFileEventInParent(t *testing.T) {
 // While no replay works, each fresh start needs twice as many failures as the
 // one before, up to a limit. A replay that works brings back the first number.
 func TestSSEFreshStartsGetRarer(t *testing.T) {
-	logs := &b4LogCapture{}
-	previous := slog.Default().Handler()
-	fs.SetLogger(logs)
-	t.Cleanup(func() { fs.SetLogger(previous) })
+	logs := b3CaptureLogs(t)
 	synctest.Test(t, func(t *testing.T) {
 		attempts, applied, done, cancel, _ := b3WireWorker(t, nil)
 		position := 10
@@ -1211,13 +1208,7 @@ func TestSSEFreshStartsGetRarer(t *testing.T) {
 		cancel()
 		require.False(t, b3Receive(t, done))
 	})
-	notices := 0
-	for _, r := range logs.records {
-		if r.Level == fs.SlogLevelNotice && strings.HasSuffix(r.Message, "fresh start") {
-			notices++
-		}
-	}
-	require.Equal(t, 7, notices)
+	require.Equal(t, 7, strings.Count(logs.String(), `level=INFO+2 msg="TelDrive SSE replay failed `))
 }
 
 // A replay that the server can not finish is given up for a fresh start, which
