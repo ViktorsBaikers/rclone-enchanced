@@ -26,6 +26,7 @@ func TestReadBuffers(t *testing.T) {
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no FUSE")
 	}
+	releaseAtDeadline(t)
 	want := make([]byte, 16<<20+4321)
 	_, _ = rand.New(rand.NewSource(1)).Read(want)
 	dir := t.TempDir()

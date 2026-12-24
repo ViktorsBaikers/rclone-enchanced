@@ -83,6 +83,7 @@ func TestReadDuringWrite(t *testing.T) {
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no FUSE")
 	}
+	releaseAtDeadline(t)
 	f, err := fs.NewFs(context.Background(), t.TempDir())
 	require.NoError(t, err)
 	vfsOpt := vfscommon.Opt

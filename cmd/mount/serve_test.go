@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -17,6 +18,26 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// releaseAtDeadline closes the FUSE device shortly before the time limit ends
+// the test. This process serves its own calls, so it could not end while one of
+// them waits for an answer.
+func releaseAtDeadline(t *testing.T) {
+	deadline, ok := t.Deadline()
+	if !ok {
+		return
+	}
+	timer := time.AfterFunc(time.Until(deadline)-3*time.Second, func() {
+		fds, _ := os.ReadDir("/proc/self/fd")
+		for _, fd := range fds {
+			if name, _ := os.Readlink("/proc/self/fd/" + fd.Name()); name == "/dev/fuse" {
+				n, _ := strconv.Atoi(fd.Name())
+				_ = syscall.Close(n)
+			}
+		}
+	})
+	t.Cleanup(func() { timer.Stop() })
+}
 
 // stuckFS has two files: reads of "stuck" wait until release is closed, "file"
 // answers and remembers the largest write.
@@ -73,6 +94,7 @@ func TestServeBesideStuckReads(t *testing.T) {
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no FUSE")
 	}
+	releaseAtDeadline(t)
 	mountpoint := t.TempDir()
 	c, err := fuse.Mount(mountpoint, fuse.Subtype("rclone"), fuse.FSName("test"))
 	require.NoError(t, err)
