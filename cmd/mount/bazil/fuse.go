@@ -430,6 +430,10 @@ var smallPool = sync.Pool{
 
 const smallSize = 512
 
+// emptied has messages of reqPool whose request went to smallPool. The next
+// read takes one of them, while a pool may have dropped it.
+var emptied = make(chan *message, 4)
+
 func allocMessage(size int) *message {
 	m := &message{buf: make([]byte, size)}
 	m.hdr = (*inHeader)(unsafe.Pointer(&m.buf[0]))
@@ -437,7 +441,12 @@ func allocMessage(size int) *message {
 }
 
 func getMessage(c *Conn) *message {
-	m := reqPool.Get().(*message)
+	var m *message
+	select {
+	case m = <-emptied:
+	default:
+		m = reqPool.Get().(*message)
+	}
 	m.conn = c
 	return m
 }
@@ -593,7 +602,12 @@ func (c *Conn) ReadRequest() (Request, error) {
 		small := smallPool.Get().(*message)
 		small.conn = c
 		small.buf = small.buf[:copy(small.buf, m.buf)]
-		putMessage(m)
+		m.buf = m.buf[:bufSize]
+		select {
+		case emptied <- m:
+		default:
+			putMessage(m)
+		}
 		m = small
 	}
 
