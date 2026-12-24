@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -41,8 +42,8 @@ const (
 	// limits of --buffer-size and --vfs-read-ahead
 	readAheadFactor = 4
 	// A downloader nobody has read from for this long makes room for a reader
-	// who waits elsewhere in the file
-	makeRoomAfter = time.Second
+	// who waits elsewhere in the file. Players pause for seconds between bursts.
+	makeRoomAfter = 5 * time.Second
 )
 
 // ErrClosed is returned to a waiter whose range had not arrived when the
@@ -822,7 +823,11 @@ func (dl *downloader) open(offset int64) (err error) {
 		dl.cancel()
 		return fmt.Errorf("vfs reader: failed to open source file: %w", err)
 	}
-	dl.in = dl.tr.Account(dl.dls.ctx, in0) // account the transfer
+	src := io.ReadCloser(in0)
+	if dl.dls.parallel() {
+		src = watched{ReadCloser: in0, fds: &dl.feeds}
+	}
+	dl.in = dl.tr.Account(dl.dls.ctx, src) // account the transfer
 	if ahead, ok := in0.(aheadLimiter); ok {
 		dl.ahead = ahead
 		ahead.Limit(dl.maxOffset)
