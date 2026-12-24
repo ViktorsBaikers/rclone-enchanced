@@ -1315,6 +1315,13 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 			fs.Errorf(name, "vfs cache: failed to save an upload conflict: %v", saveErr)
 		}
 	}
+	if _, aware := item.c.fremote.(fs.UploadAdmissionChecker); aware && ctx.Err() != nil && item.c.ctx.Err() == nil && !item.guardActive && !item.unlinked {
+		// Such a remote returns an object with an ID only if it has stored the
+		// file. The rename that canceled the upload has to move that one.
+		if stored, ok := o.(fs.IDer); ok && stored.ID() != "" {
+			item._noteStored(o, storeFn)
+		}
+	}
 	if err := current(); err != nil {
 		return err
 	}
@@ -1397,13 +1404,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	if item.o != nil {
 		fs.Debugf(item.name, "vfs cache: writeback object to VFS layer")
 		// Write the object back to the VFS layer last with mutex unlocked
-		o, name := item.o, item.name
-		item.mu.Unlock()
-		if storeFn != nil {
-			storeFn(o)
-		}
-		item.c.noteUploaded(name, o)
-		item.mu.Lock()
+		item._noteStored(item.o, storeFn)
 	}
 	if err := current(); err != nil {
 		return err
@@ -1421,6 +1422,19 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 
 	return nil
+}
+
+// _noteStored tells the VFS layer the object of a file which was stored.
+//
+// Call with the lock held. It unlocks.
+func (item *Item) _noteStored(o fs.Object, storeFn StoreFn) {
+	name := item.name
+	unlockMutexForCall(&item.mu, func() {
+		if storeFn != nil {
+			storeFn(o)
+		}
+		item.c.noteUploaded(name, o)
+	})
 }
 
 // Store stores the local cache file to the remote object, returning
