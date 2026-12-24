@@ -3,6 +3,9 @@ package pacer
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -123,19 +126,19 @@ func TestSplit(t *testing.T) {
 		p := New(MaxConnectionsOption(1), RetriesOption(5))
 		tries := 0
 		go func() {
-			_ = p.Split().CallRetryAfter(context.Background(), func() (bool, error) { tries++; return true, errors.New("bad") })
+			_ = p.Split("a").CallRetryAfter(context.Background(), func() (bool, error) { tries++; return true, errors.New("bad") })
 		}()
 		time.Sleep(100 * time.Millisecond) // the bad call waits 80 ms, then 160 ms
 		start := time.Now()
 		release := make(chan struct{})
 		go func() {
-			_ = p.Split().CallRetryAfter(context.Background(), func() (bool, error) { <-release; return false, nil })
+			_ = p.Split("b").CallRetryAfter(context.Background(), func() (bool, error) { <-release; return false, nil })
 		}()
 		synctest.Wait()
 		assert.Zero(t, time.Since(start))
 		calls := 0
 		go func() {
-			_ = p.Split().CallRetryAfter(context.Background(), func() (bool, error) { calls++; return false, nil })
+			_ = p.Split("b").CallRetryAfter(context.Background(), func() (bool, error) { calls++; return false, nil })
 		}()
 		synctest.Wait()
 		assert.Zero(t, calls, "more calls than connections")
@@ -144,5 +147,150 @@ func TestSplit(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, 1, calls)
 		assert.Equal(t, 5, tries)
+	})
+}
+
+// split starts a call for key on a split pacer. fn gets the number of the try.
+func split(p *Pacer, key string, fn func(try int) (bool, error)) <-chan time.Duration {
+	done := make(chan time.Duration, 1)
+	start := time.Now()
+	go func() {
+		try := 0
+		_ = p.Split(key).CallRetryAfter(context.Background(), func() (bool, error) { try++; return fn(try) })
+		done <- time.Since(start)
+	}()
+	return done
+}
+
+func failOnce(try int) (bool, error) {
+	if try == 1 {
+		return true, errors.New("bad")
+	}
+	return false, nil
+}
+
+// However many calls fail, their repeats together keep to one rate, and a call
+// for a file that has not repeated much does not queue behind the others.
+func TestSplitLimitsRepeats(t *testing.T) {
+	bad := errors.New("bad")
+	for _, files := range []int{12, 48, 128} {
+		t.Run(fmt.Sprint(files), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				defer time.Sleep(time.Hour)
+				p := New(RetriesOption(10))
+				var first, repeats atomic.Int32
+				for i := range files * 4 {
+					split(p, fmt.Sprint(i/4), func(try int) (bool, error) {
+						if try == 1 {
+							first.Add(1)
+						} else {
+							repeats.Add(1)
+						}
+						return true, bad
+					})
+				}
+				synctest.Wait()
+				assert.EqualValues(t, files*4, first.Load(), "a first try is free")
+				time.Sleep(20 * time.Second)
+				assert.InDelta(t, 200, repeats.Load(), 5)
+				for i := range 4 { // four streams of a good file, each fails once
+					waited := <-split(p, "good", failOnce)
+					assert.Less(t, waited, 300*time.Millisecond, "stream %d", i)
+				}
+			})
+		})
+	}
+}
+
+// Once the server is well again, nobody waits for the rate of the repeats.
+func TestSplitRepeatsRecoverQuickly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Hour)
+		p := New(RetriesOption(100))
+		start := time.Now()
+		var calls []<-chan time.Duration
+		for i := range 512 {
+			calls = append(calls, split(p, fmt.Sprint(i/4), func(int) (bool, error) {
+				if time.Since(start) < 20*time.Second {
+					return true, errors.New("bad")
+				}
+				time.Sleep(50 * time.Millisecond)
+				return false, nil
+			}))
+		}
+		for _, call := range calls {
+			assert.Less(t, <-call, 26*time.Second)
+		}
+	})
+}
+
+// A Retry-After holds back the repeats of all calls, but not for ever if others
+// go on asking, and no first try.
+func TestSplitSharesRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Hour)
+		p := New(RetriesOption(3))
+		busy := func(int) (bool, error) { return true, RetryAfterError(errors.New("busy"), 5*time.Second) }
+		split(p, "busy", busy)
+		synctest.Wait()
+		waited := split(p, "good", failOnce)
+		for i := range 20 {
+			time.Sleep(time.Second)
+			split(p, fmt.Sprint(i), busy)
+		}
+		took := <-waited
+		assert.GreaterOrEqual(t, took, 5*time.Second)
+		assert.Less(t, took, 6*time.Second)
+		assert.Less(t, <-split(p, "first", func(int) (bool, error) { return false, nil }), 20*time.Millisecond)
+	})
+}
+
+// Files that are told to wait again and again do not use up the repeats
+// between two pauses.
+func TestSplitRepeatsBesideRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(48 * time.Hour)
+		p := New(RetriesOption(100))
+		for i := range 48 * 4 {
+			split(p, fmt.Sprint(i/4), func(int) (bool, error) {
+				time.Sleep(150 * time.Millisecond)
+				return true, RetryAfterError(errors.New("busy"), 5*time.Second)
+			})
+		}
+		var good []<-chan time.Duration
+		for i := range 30 {
+			time.Sleep(time.Second)
+			good = append(good, split(p, fmt.Sprint("good", i), func(try int) (bool, error) {
+				time.Sleep(150 * time.Millisecond)
+				return failOnce(try)
+			}))
+		}
+		for _, waited := range good {
+			assert.Less(t, <-waited, 7*time.Second)
+		}
+	})
+}
+
+// A call that ends while it waits for its repeat leaves the queue.
+func TestSplitCancelledRepeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer time.Sleep(time.Hour)
+		p := New(RetriesOption(2))
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		for i := range 100 {
+			wg.Go(func() {
+				err := p.Split(fmt.Sprint(i)).CallRetryAfter(ctx, func() (bool, error) { return true, errors.New("bad") })
+				assert.ErrorContains(t, err, "bad")
+			})
+		}
+		time.Sleep(time.Second)
+		start := time.Now()
+		cancel()
+		wg.Wait()
+		assert.Zero(t, time.Since(start))
+		assert.Less(t, <-split(p, "good", failOnce), 300*time.Millisecond)
+		assert.Empty(t, p.repeats.waiting)
+		assert.Empty(t, p.repeats.granted)
 	})
 }

@@ -3,6 +3,7 @@ package teldrive
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,7 @@ type pacerFixture struct {
 	ctx                         context.Context
 	o                           *Object
 	lists, opens, probes, parts atomic.Int32
+	bads                        atomic.Int32
 }
 
 type throttle struct {
@@ -62,7 +64,8 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 			if !throttled("list", x.lists.Add(1)) {
 				_, _ = io.WriteString(w, `{"files":[]}`)
 			}
-		case r.URL.Path == "/api/v1/files/bad/content":
+		case strings.HasPrefix(r.URL.Path, "/api/v1/files/bad"):
+			x.bads.Add(1)
 			w.WriteHeader(http.StatusBadGateway)
 		case strings.HasSuffix(r.URL.Path, "/content"):
 			if !throttled("open", x.opens.Add(1)) {
@@ -326,5 +329,23 @@ func TestFailedOpenDelaysOnlyItself(t *testing.T) {
 		assert.ErrorIs(t, got.err, context.Canceled)
 		assert.ErrorContains(t, got.err, "502")
 		assert.Zero(t, time.Since(start))
+	})
+}
+
+// However many files are bad, the server gets few repeats, and a good file that
+// fails once does not queue behind them.
+func TestFailedOpensShareOneRate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := newPacerFixture(t, throttle{"open", 1, ""})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		for i := range 48 {
+			bad := &Object{fs: x.o.fs, remote: "bad.txt", id: fmt.Sprint("bad", i), size: 4}
+			timed(func() error { _, err := bad.Open(ctx); return err })
+		}
+		time.Sleep(10 * time.Second)
+		assert.InDelta(t, 48+100, x.bads.Load(), 5)
+		assertFast(t, timed(x.open))
+		assert.EqualValues(t, 2, x.opens.Load())
 	})
 }

@@ -35,6 +35,8 @@ type Pacer struct {
 	pacer      chan struct{} // To pace the operations
 	connTokens chan struct{} // Connection tokens
 	state      State
+	repeats    *repeats // shared with the split pacers
+	key        string   // set in a split pacer: whom its calls are for
 }
 type pacerOptions struct {
 	maxConnections int         // Maximum number of concurrent connections
@@ -88,6 +90,7 @@ func New(options ...Option) *Pacer {
 	p := &Pacer{
 		pacerOptions: opts,
 		pacer:        make(chan struct{}, 1),
+		repeats:      &repeats{},
 	}
 	if p.calculator == nil {
 		p.SetCalculator(nil)
@@ -104,15 +107,21 @@ func New(options ...Option) *Pacer {
 	return p
 }
 
-// Split returns a Pacer which starts with a pacing state of its own, so its
-// retries do not slow down other calls, but shares the connections of p.
-func (p *Pacer) Split() *Pacer {
+// Split returns a Pacer for calls for key, such as the ID of a file. It starts
+// with a pacing state of its own, so its retries do not slow down the first
+// tries of others, but shares the connections of p.
+//
+// All split pacers of p share one rate for their repeats, and the Retry-After
+// of a RetryAfterError. The key with the fewest repeats goes first.
+func (p *Pacer) Split(key string) *Pacer {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	q := &Pacer{
 		pacerOptions: p.pacerOptions,
 		pacer:        make(chan struct{}, 1),
 		connTokens:   p.connTokens,
+		repeats:      p.repeats,
+		key:          key,
 	}
 	q.state.SleepTime = q.calculator.Calculate(q.state)
 	q.pacer <- struct{}{}
@@ -171,7 +180,7 @@ func (p *Pacer) ModifyCalculator(f func(Calculator)) {
 //
 // This waits for the pacer token
 func (p *Pacer) beginCall(limitConnections bool) {
-	_ = p.beginCallContext(context.Background(), limitConnections)
+	_ = p.beginCallContext(context.Background(), limitConnections, false, nil)
 }
 
 // take waits for a token, or returns the error of ctx if that ends first.
@@ -190,8 +199,9 @@ func take(ctx context.Context, tokens <-chan struct{}) error {
 }
 
 // beginCallContext is beginCall which ends with ctx. If it returns an error
-// it must not be paired with endCall.
-func (p *Pacer) beginCallContext(ctx context.Context, limitConnections bool) error {
+// it must not be paired with endCall. last is the error of the try before, if
+// this is a repeat.
+func (p *Pacer) beginCallContext(ctx context.Context, limitConnections, repeated bool, last error) error {
 	// pacer starts with a token in and whenever we take one out
 	// XXX ms later we put another in.  We could do this with a
 	// Ticker more accurately, but then we'd have to work out how
@@ -219,6 +229,11 @@ func (p *Pacer) beginCallContext(ctx context.Context, limitConnections bool) err
 		}(sleepTime)
 	}
 
+	if repeated && p.key != "" {
+		if err := p.repeats.wait(ctx, p.key, last); err != nil {
+			return err
+		}
+	}
 	if limitConnections {
 		return take(ctx, p.connTokens)
 	}
@@ -275,10 +290,13 @@ func (p *Pacer) callContext(ctx context.Context, fn Paced, retries int, wait fun
 		return fmt.Errorf("%w, last error: %w", ctxErr, err)
 	}
 	for i := 1; i <= retries; i++ {
-		if ctxErr := p.beginCallContext(ctx, limitConnections); ctxErr != nil {
+		if ctxErr := p.beginCallContext(ctx, limitConnections, i > 1, err); ctxErr != nil {
 			return ended(ctxErr)
 		}
 		retry, err = p.invoker(i, retries, fn)
+		if p.key != "" {
+			p.repeats.answered(p.key, i > 1, err)
+		}
 		paceErr := err
 		retryAfter, isRetryAfter := time.Duration(0), false
 		if wait != nil {
