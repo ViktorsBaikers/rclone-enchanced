@@ -702,3 +702,38 @@ func TestStartWithoutAnswerKeepsQueue(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "new"+strings.Repeat("o", 997), getRemote(t, r, "d/f"))
 }
+
+// The remote file below unsent changes moves with its folder. Changes of the
+// file right after that, before it is listed again, reach it at its new place.
+func TestChangeAfterDirRename(t *testing.T) {
+	for _, act := range []string{"utime", "remove", "rename"} {
+		t.Run(act, func(t *testing.T) {
+			r, _, v := newHookVFS(t)
+			putRemote(t, r, "a/f", "old")
+			mustWrite(t, v, "a/f", os.O_APPEND|os.O_WRONLY, "+new")
+			node, err := v.Stat("a/f")
+			require.NoError(t, err)
+			require.NoError(t, v.Rename("a", "b"))
+			when := time.Unix(1e9, 0)
+			switch act { // as the kernel does, which knows the entry
+			case "utime":
+				require.NoError(t, node.SetModTime(when))
+				uploadNow(t, v)
+				assert.Equal(t, "old+new", getRemote(t, r, "b/f"))
+				o, err := r.Fremote.NewObject(context.Background(), "b/f")
+				require.NoError(t, err)
+				assert.WithinDuration(t, when, o.ModTime(context.Background()), r.Fremote.Precision())
+			case "remove":
+				require.NoError(t, node.Remove())
+				_, err := r.Fremote.NewObject(context.Background(), "b/f")
+				assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+			case "rename":
+				require.NoError(t, v.Rename("b/f", "b/g"))
+				_, err := r.Fremote.NewObject(context.Background(), "b/f")
+				assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+				uploadNow(t, v)
+				assert.Equal(t, "old+new", getRemote(t, r, "b/g"))
+			}
+		})
+	}
+}

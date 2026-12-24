@@ -2569,6 +2569,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	}
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen, oldMayReplace := item.admissionErr, item.admissionFrozen, item.mayReplace
+	overwrites = overwrites || newObj == nil && item._replacesRemote() // moved with its folder
 	item._setObject(newObj)
 	if item.info.Dirty {
 		item._newUploadGeneration()

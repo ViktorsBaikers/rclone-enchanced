@@ -214,6 +214,9 @@ func (f *File) renameDir(oldPath, newPath string, pause *vfscache.Pause) {
 		}
 		err := swap()
 		f.dPath = newPath + rest
+		if d.vfs.cache != nil && d.vfs.cache.DirtyItem(f._cachePath()) != nil {
+			f.o = nil // it has the old name, and the listing leaves changed files alone
+		}
 		return err
 	}
 	var err error
