@@ -138,3 +138,28 @@ func TestCleanWithHangingCloses(t *testing.T) {
 	assert.Equal(t, 0, c.Stats()["files"])
 	assert.Equal(t, int64(0), c.Stats()["bytesUsed"])
 }
+
+// After a reset the missing parts of a changed file come from the version it
+// was changed from too.
+func TestResetKeepsVersion(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	ctx := context.Background()
+	r.WriteObject(ctx, "f", strings.Repeat("A", 4<<20), time.Now().Add(-time.Hour))
+	o, err := r.Fremote.NewObject(ctx, "f")
+	require.NoError(t, err)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(o))
+	buf := make([]byte, 8)
+	_, err = item.ReadAt(buf, 0)
+	require.NoError(t, err)
+	result, _, err := item.Reset()
+	require.NoError(t, err)
+	require.Equal(t, ResetComplete, result)
+
+	_, err = item.WriteAt([]byte("CHANGED!"), 0)
+	require.NoError(t, err)
+	r.WriteObject(ctx, "f", strings.Repeat("B", 4<<20), time.Now())
+	_, err = item.ReadAt(buf, 3<<20)
+	assert.ErrorContains(t, err, "no longer has the version")
+	assert.NotEqual(t, "BBBBBBBB", string(buf))
+}
