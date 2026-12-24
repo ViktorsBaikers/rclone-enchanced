@@ -95,16 +95,26 @@ func TestReadAheadGrowsWithTheRead(t *testing.T) {
 	}
 }
 
-// Without --vfs-read-ahead the buffer is what lies between a film and a slow source.
+// Without --vfs-read-ahead the buffer is what lies between a film and a slow
+// source, and the streams of a long read come on top: if they had to fit into
+// it, they could only start when the reader has caught up.
 func TestBufferSizeIsReadAheadForParallelStreams(t *testing.T) {
+	const streams = 4
 	buffer := int64(fs.GetConfig(context.Background()).BufferSize)
-	inFilm(t, 4, func(item *testItem, dls *Downloaders, _ func() ([]int64, int)) {
+	inFilm(t, streams, func(item *testItem, dls *Downloaders, _ func() ([]int64, int)) {
 		dls.opt.ReadAhead = 0
-		for pos := int64(0); pos < 16*mib; pos += 128 * 1024 {
-			require.NoError(t, dls.Download(ranges.Range{Pos: pos, Size: 128 * 1024}))
+		read := func(from, to int64) {
+			for pos := from; pos < to; pos += 128 * 1024 {
+				require.NoError(t, dls.Download(ranges.Range{Pos: pos, Size: 128 * 1024}))
+			}
 		}
-		assert.GreaterOrEqual(t, item.ahead(16*mib), buffer)
-		assert.LessOrEqual(t, item.ahead(16*mib), buffer+4*mib)
+		read(0, mib)
+		assert.GreaterOrEqual(t, item.ahead(mib), buffer-mib, "a short look")
+		assert.LessOrEqual(t, item.ahead(mib), buffer+4*mib, "a short look")
+
+		read(mib, 16*mib)
+		assert.GreaterOrEqual(t, item.ahead(16*mib), buffer+streams*4*mib, "a long read")
+		assert.LessOrEqual(t, item.ahead(16*mib), buffer+(streams+1)*4*mib, "a long read")
 	})
 }
 

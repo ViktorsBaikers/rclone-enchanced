@@ -374,11 +374,13 @@ func (dls *Downloaders) _closeWaiters(err error) {
 // short look into a file, as of a media scanner, does not download the whole
 // --vfs-read-ahead. They outlive a downloader, so a pause changes nothing.
 func (dls *Downloaders) readAhead(r ranges.Range) int64 {
-	least := int64(0)
+	least, streams := int64(0), int64(0)
 	if dls.parallel() {
 		least = int64(fs.GetConfig(dls.ctx).BufferSize)
+		// On top, as streams which wait for the reader are too late
+		streams = int64(dls.opt.ChunkStreams) * int64(dls.opt.ChunkSize)
 	}
-	most := least + max(int64(dls.opt.ReadAhead), 0)
+	most := least + streams + max(int64(dls.opt.ReadAhead), 0)
 	return min(most, max(least, readAheadFactor*(r.End()-dls.item.RunStart(r.Pos))))
 }
 
