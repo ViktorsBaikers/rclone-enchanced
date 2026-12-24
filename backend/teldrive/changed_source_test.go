@@ -224,13 +224,20 @@ func TestSourceThatKeepsChanging(t *testing.T) {
 	}
 }
 
-// failingSource fails after some bytes, as a cut connection does.
+// failingSource fails three bytes after each start, as a bad connection does.
 type failingSource struct{ fs.Object }
 
-func (o failingSource) Open(context.Context, ...fs.OpenOption) (io.ReadCloser, error) {
-	return io.NopCloser(io.MultiReader(strings.NewReader("CHANGED"), readerFunc(func([]byte) (int, error) {
+func (o failingSource) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	in, err := o.Object.Open(ctx, options...)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(io.LimitReader(in, 3), readerFunc(func([]byte) (int, error) {
 		return 0, errors.New("connection cut")
-	}))), nil
+	})), in}, nil
 }
 
 // Only a comparison that found a difference ends a session. One that failed
