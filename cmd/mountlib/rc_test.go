@@ -218,3 +218,30 @@ func TestMountFailureVFSRelease(t *testing.T) {
 	assert.Contains(t, err.Error(), "simulated mount error")
 	assert.Equal(t, initialActive, vfs.ActiveCount(), "VFS should be shut down when MountFn fails")
 }
+
+// The cleanup of an unmounted mount can run after the next mount at that place.
+func TestRcMountAgainBeforeCleanup(t *testing.T) {
+	ctx := context.Background()
+	fstest.Initialise()
+	configfile.Install()
+	var ended []chan error
+	mountlib.AddRc("again", func(VFS *vfs.VFS, mountPoint string, opt *mountlib.Options) (<-chan error, func() error, string, error) {
+		end := make(chan error, 1)
+		ended = append(ended, end)
+		return end, func() error { return nil }, mountPoint, nil
+	})
+	in := rc.Params{"fs": t.TempDir(), "mountPoint": t.TempDir(), "mountType": "again"}
+	mount, unmount := rc.Calls.Get("mount/mount"), rc.Calls.Get("mount/unmount")
+	at := rc.Params{"mountPoint": in["mountPoint"]}
+	_, err := mount.Fn(ctx, in.Copy())
+	require.NoError(t, err)
+	_, err = unmount.Fn(ctx, at.Copy())
+	require.NoError(t, err)
+	_, err = mount.Fn(ctx, in.Copy())
+	require.NoError(t, err)
+	ended[0] <- nil
+	time.Sleep(200 * time.Millisecond)
+	_, err = unmount.Fn(ctx, at.Copy())
+	assert.NoError(t, err)
+	ended[1] <- nil
+}

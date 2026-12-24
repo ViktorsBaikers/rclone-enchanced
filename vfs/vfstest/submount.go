@@ -62,7 +62,7 @@ func (r *Run) startMountSubProcess() {
 	}
 
 	// Re-run this executable with a new option -run-mount
-	args := append(os.Args, "-run-mount", string(opts))
+	args := append(os.Args, "-test.count=1", "-run-mount", string(opts)) // it ends with the first mount
 	r.cmd = exec.Command(args[0], args[1:]...)
 	r.cmd.Stderr = os.Stderr
 	r.out, err = r.cmd.StdinPipe()

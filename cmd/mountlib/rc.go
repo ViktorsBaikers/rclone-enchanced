@@ -165,7 +165,9 @@ func mountRc(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 		}
 		mountMu.Lock()
 		defer mountMu.Unlock()
-		delete(liveMounts, actualMountPoint)
+		if liveMounts[actualMountPoint] == mnt { // else it is mounted again
+			delete(liveMounts, actualMountPoint)
+		}
 	}()
 	// Add mount to list if mount point was successfully created
 	liveMounts[actualMountPoint] = mnt
