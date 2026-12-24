@@ -182,8 +182,14 @@ func (c *Cache) hasMoved(info Info) (bool, error) {
 		if !errors.Is(err, fs.ErrorObjectNotFound) || !sameVersion(info.Fingerprint, fs.Fingerprint(ctx, src, c.opt.FastFingerprint)) {
 			return false, nil
 		}
-		_, err = operations.Move(ctx, c.fremote, nil, info.MoveTo, src)
-		return err == nil, err
+		if _, err = operations.Move(ctx, c.fremote, nil, info.MoveTo, src); err == nil {
+			return true, nil
+		}
+		if _, lookupErr := c.fremote.NewObject(ctx, info.MoveFrom); lookupErr != nil {
+			return false, err // it may have moved
+		}
+		fs.Errorf(info.MoveFrom, "vfs cache: rclone ended while this was renamed to %q, and that failed again: %v", info.MoveTo, err)
+		return false, nil
 	} else if !errors.Is(err, fs.ErrorObjectNotFound) {
 		return false, err
 	}

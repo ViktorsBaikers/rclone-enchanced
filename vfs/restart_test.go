@@ -594,6 +594,38 @@ func TestKillAfterDeletingTarget(t *testing.T) {
 	}
 }
 
+// The next start can not finish the move of a file, which is still where it was.
+// Then the file that it was to replace stays as well, with its unsent changes.
+func TestKillBeforeMoveWhichFails(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "x", "contents of x")
+	mustWrite(t, v, "doc", os.O_CREATE|os.O_WRONLY, "not uploaded yet")
+	killed := t.TempDir()
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "move" {
+			return errors.Join(errors.New("rclone ended"), os.CopyFS(killed, os.DirFS(config.GetCacheDir())))
+		}
+		return nil
+	}
+	require.Error(t, v.Rename("x", "doc"))
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "move" {
+			return errors.New("permission denied")
+		}
+		return nil
+	}
+	previous := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(killed))
+	defer func() { require.NoError(t, config.SetCacheDir(previous)) }()
+	v = restartVFS(t, v)
+	defer v.Shutdown()
+	f.hook = nil
+	assert.Equal(t, "contents of x", mustRead(t, v, "x"))
+	assert.Equal(t, "not uploaded yet", mustRead(t, v, "doc"))
+	uploadNow(t, v)
+	assert.Equal(t, "not uploaded yet", getRemote(t, r, "doc"))
+}
+
 // A kill during the rename of a directory hides none of the files in it that
 // wait for their upload. If the directory has moved on the remote, they follow.
 func TestKillDuringDirRename(t *testing.T) {
