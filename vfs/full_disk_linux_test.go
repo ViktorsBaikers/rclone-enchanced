@@ -66,7 +66,7 @@ func TestFullCacheDisk(t *testing.T) {
 	}
 	fill, err := os.Create(filepath.Join(cacheDir, "fill"))
 	require.NoError(t, err)
-	defer fill.Close()
+	defer func() { _ = fill.Close() }()
 	full := func() {
 		for err == nil {
 			_, err = fill.Write(make([]byte, 4096))

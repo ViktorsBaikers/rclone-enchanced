@@ -35,7 +35,7 @@ func TestReadLostContent(t *testing.T) {
 				opt.CacheMode, opt.ChunkSize, opt.ReadAhead = mode, tdhash.BlockSize, 0
 				opt.HandleCaching = 0
 				v := vfs.New(ctx, s.plain(ctx, "", false), &opt)
-				defer v.CleanUp()
+				defer func() { assert.NoError(t, v.CleanUp()) }()
 				defer v.Shutdown()
 				var mu sync.Mutex
 				var lines []string

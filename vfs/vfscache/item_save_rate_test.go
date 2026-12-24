@@ -17,7 +17,7 @@ func diskInfo(t *testing.T, c *Cache, name string) (info Info) {
 	t.Helper()
 	in, err := os.Open(c.toOSPathMeta(name))
 	require.NoError(t, err)
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	require.NoError(t, json.NewDecoder(in).Decode(&info)) // written ranges can follow
 	return info
 }
