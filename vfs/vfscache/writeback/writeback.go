@@ -459,7 +459,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			wbItem.conflicts++
 			if wbItem.conflicts >= maxUploadConflicts {
 				err = &HeldError{Reason: conflictHoldReason}
-				advice = "; the remote has another file with this name; to send this one, rename it, or delete the other one on the remote, and restart rclone; writing it again replaces the other one"
+				advice = "; the remote has another file with this name; this one is not sent before rclone restarts, so rename it or delete the other one on the remote, and then restart rclone; writing it again replaces the other one"
 			}
 		} else {
 			wbItem.conflicts = 0
