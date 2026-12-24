@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,4 +131,62 @@ func TestFailureCountsWhenCloseIsSlow(t *testing.T) {
 	dls.mu.Unlock()
 	require.NoError(t, dls.Close(nil))
 	require.ErrorIs(t, waitFor(t, done, 10*time.Second, "download"), ErrClosed)
+}
+
+// While a downloader that timed out waits for its source, the part of the
+// file which is there stays readable.
+func TestPauseBeforeSilentPart(t *testing.T) {
+	item, dls := newScripted(t, 64*mib, 4, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+		if start >= 4*mib {
+			in = silence(ctx)
+		}
+		return io.NopCloser(in), nil
+	})
+	dls.opt.DownloaderIdleTime = fs.Duration(20 * time.Millisecond)
+	present := ranges.Range{Pos: 0, Size: 1024}
+	require.NoError(t, waitFor(t, download(dls, present), 10*time.Second, "download"))
+	require.True(t, item.HasRange(present))
+	time.Sleep(200 * time.Millisecond)
+	ensured := make(chan error, 1)
+	go func() { ensured <- dls.EnsureDownloader(present) }()
+	require.NoError(t, waitFor(t, ensured, 2*time.Second, "read of a cached part"))
+	require.NoError(t, dls.Close(nil))
+}
+
+// Reads, time-outs and the end of the downloaders at any moment: run with -race.
+func TestStopRaces(t *testing.T) {
+	for round := range 12 {
+		item, dls := newScripted(t, 16*mib, 4*(round%2), func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			return io.NopCloser(readerFunc(func(p []byte) (int, error) {
+				time.Sleep(time.Duration(start/mib%5) * time.Millisecond)
+				return in.Read(p)
+			})), nil
+		})
+		dls.opt.ChunkSize = mib
+		dls.opt.DownloaderIdleTime = fs.Duration(round%4) * fs.Duration(time.Millisecond)
+		var wg sync.WaitGroup
+		for reader := range int64(4) {
+			wg.Go(func() {
+				for i := range int64(7) {
+					r := ranges.Range{Pos: (reader*3 + i) * mib, Size: 4096}
+					if err := dls.Download(r); err != nil {
+						assert.ErrorIs(t, err, ErrClosed)
+						return
+					}
+					assert.True(t, item.HasRange(r))
+					_ = dls.EnsureDownloader(ranges.Range{Pos: 0, Size: 1024})
+				}
+			})
+		}
+		if round%3 != 0 {
+			time.Sleep(time.Duration(5*round) * time.Millisecond)
+			assert.NoError(t, dls.Close(nil))
+		}
+		ended := make(chan struct{})
+		go func() { wg.Wait(); close(ended) }()
+		waitFor(t, ended, time.Minute, "readers")
+		if round%3 == 0 {
+			assert.NoError(t, dls.Close(nil))
+		}
+	}
 }

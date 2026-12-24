@@ -754,7 +754,7 @@ func (dl *downloader) closed() bool {
 
 // stop the downloader if running
 //
-// Call with the mutex held
+// Call with the mutex held. It is released while the source ends.
 func (dl *downloader) _stop() {
 	// defer log.Trace(dl.dls.src, "")("")
 
@@ -771,8 +771,12 @@ func (dl *downloader) _stop() {
 	// any more input. This causes all the stuff in the async
 	// buffer (which can be many MiB) to be written to the disk
 	// before exiting.
-	if dl.in != nil {
-		dl.in.StopBuffering()
+	if in := dl.in; in != nil {
+		// This waits for the source, which may hang, while closed and
+		// getRange need the mutex, so the cached part would hang too.
+		dl.mu.Unlock()
+		in.StopBuffering()
+		dl.mu.Lock()
 	}
 }
 
