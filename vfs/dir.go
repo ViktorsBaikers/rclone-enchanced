@@ -1477,9 +1477,11 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	// Show moved - delete from old dir and add to new
 	d.delNode(oldLeaf, oldNode)
 	destDir.addNode(oldNode, true)
-	if err = d.SetModTime(time.Now()); err != nil {
-		fs.Errorf(d, "Dir.Rename failed to set modtime on parent dir: %v", err)
-		return err
+	now := time.Now()
+	for _, dir := range []*Dir{d, destDir} {
+		if err := dir.SetModTime(now); err != nil { // the rename is done, so don't return it
+			fs.Errorf(dir, "Dir.Rename failed to set modtime on parent dir: %v", err)
+		}
 	}
 
 	// fs.Debugf(newPath, "Dir.Rename renamed from %q", oldPath)
