@@ -68,6 +68,7 @@ type wrapServer struct {
 	dropDone     func(session int) bool       // completion not applied, and the client gets only 504
 	dones        int                          // completions
 	onGet        func(session int)            // runs before a session is read, without the lock
+	onPart       func(session, part int)      // runs after a part was received, without the lock
 	requests     []string                     // method and path of each request
 }
 
@@ -333,6 +334,11 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		assert.NoError(s.t, err)
 		data, err := io.ReadAll(r.Body)
 		assert.NoError(s.t, err)
+		if s.onPart != nil {
+			s.mu.Unlock()
+			s.onPart(number, part)
+			s.mu.Lock()
+		}
 		if s.failPart != nil && s.failPart(number, part) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
 			return

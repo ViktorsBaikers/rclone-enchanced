@@ -24,6 +24,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/readers"
@@ -950,18 +951,9 @@ func (info *uploadInfo) verifyLocalSource(ctx context.Context, manifest *api.Upl
 	if fresh.Size() != info.sourceSize || !fresh.ModTime(ctx).Equal(info.sourceTime) || manifest.Size != info.sourceSize {
 		return errors.New("local source metadata changed before upload completion")
 	}
-	in, err := fresh.Open(ctx)
+	size, value, err := proveSource(ctx, source, fresh, manifest)
 	if err != nil {
-		return fmt.Errorf("open local source for verification: %w", err)
-	}
-	h := tdhash.New()
-	size, readErr := io.Copy(h, readers.NewContextReader(ctx, in))
-	closeErr := in.Close()
-	if readErr != nil {
-		return fmt.Errorf("read local source for verification: %w", readErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close local source verification read: %w", closeErr)
+		return fmt.Errorf("read local source for verification: %w", err)
 	}
 	after, err := owner.NewObject(ctx, source.Remote())
 	if err != nil {
@@ -969,11 +961,43 @@ func (info *uploadInfo) verifyLocalSource(ctx context.Context, manifest *api.Upl
 	}
 	if size != info.sourceSize || fresh.Size() != info.sourceSize || !fresh.ModTime(ctx).Equal(info.sourceTime) ||
 		after.Size() != info.sourceSize || !after.ModTime(ctx).Equal(info.sourceTime) ||
-		!strings.EqualFold(hex.EncodeToString(h.Sum(nil)), manifest.Hash.Value) {
+		!strings.EqualFold(value, manifest.Hash.Value) {
 		return errors.New("local source bytes or metadata changed before upload completion")
 	}
 	// This proof is not an atomic compare-and-unlink against a later concurrent writer.
 	return nil
+}
+
+// proveSource returns the size and hash that source has now. A local file that
+// did not change since its bytes were sent has those of manifest; any other
+// source is read again. current is a new object for the same source.
+func proveSource(ctx context.Context, source, current fs.Object, manifest *api.UploadCompleteRequest) (int64, string, error) {
+	local, isLocal := source.(interface {
+		AdoptHash(ty hash.Type, value string, size int64) bool
+	})
+	if isLocal && local.AdoptHash(telDriveHash, manifest.Hash.Value, manifest.Size) {
+		return manifest.Size, manifest.Hash.Value, nil
+	}
+	if !isLocal {
+		in, err := current.Open(ctx)
+		if err != nil {
+			return 0, "", err
+		}
+		h := tdhash.New()
+		size, err := io.Copy(h, readers.NewContextReader(ctx, in))
+		return size, hex.EncodeToString(h.Sum(nil)), errors.Join(err, in.Close())
+	}
+	// Read through source, which keeps the hash for the check after the copy.
+	in, err := source.Open(ctx, &fs.HashesOption{Hashes: hash.NewHashSet(telDriveHash)})
+	if err != nil {
+		return 0, "", err
+	}
+	size, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, readers.NewContextReader(ctx, in), make([]byte, 1<<20))
+	if err = errors.Join(err, in.Close()); err != nil {
+		return 0, "", err
+	}
+	value, err := source.Hash(ctx, telDriveHash)
+	return size, value, err
 }
 
 func verifyAdmissionUploadSource(ctx context.Context, source fs.Object, manifest *api.UploadCompleteRequest) error {
@@ -991,18 +1015,12 @@ func verifyAdmissionUploadSource(ctx context.Context, source fs.Object, manifest
 		}
 		current = fresh
 	}
-	in, err := current.Open(ctx)
+	size, value, err := proveSource(ctx, source, current, manifest)
 	if err != nil {
 		return err
 	}
-	h := tdhash.New()
-	size, readErr := io.Copy(h, readers.NewContextReader(ctx, in))
-	closeErr := in.Close()
-	if err := errors.Join(readErr, closeErr); err != nil {
-		return err
-	}
 	if size != manifest.Size || (current.Size() >= 0 && size != current.Size()) ||
-		!strings.EqualFold(hex.EncodeToString(h.Sum(nil)), manifest.Hash.Value) {
+		!strings.EqualFold(value, manifest.Hash.Value) {
 		return errAdmissionConflict
 	}
 	if owner, ok := source.Fs().(fs.Fs); ok && owner.Features().IsLocal {
