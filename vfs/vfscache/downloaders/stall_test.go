@@ -3,14 +3,18 @@ package downloaders
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fstest/mockobject"
+	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -53,6 +57,18 @@ func silence(ctx context.Context) io.Reader {
 	return readerFunc(func([]byte) (int, error) {
 		<-ctx.Done()
 		return 0, ctx.Err()
+	})
+}
+
+// slow is a connection on which 4 KiB arrive each second.
+func slow(ctx context.Context, in io.Reader) io.Reader {
+	return readerFunc(func(p []byte) (int, error) {
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+		return in.Read(p[:min(len(p), 4096)])
 	})
 }
 
@@ -202,4 +218,123 @@ func TestDownloadOfPresentRangeReturnsAtOnce(t *testing.T) {
 	require.NoError(t, waitFor(t, download(dls, ranges.Range{Pos: 0, Size: 1024}), 10*time.Second, "download"))
 	assert.Less(t, time.Since(start), time.Second)
 	require.NoError(t, dls.Close(nil))
+}
+
+// A read ends with an error if no byte arrives for it for stallLimit, however
+// the source fails, and not before.
+func TestStall(t *testing.T) {
+	_ = pool.Global() // the shared pool must not belong to a test bubble
+	type opener = func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error)
+	body := func(in io.Reader) (io.ReadCloser, error) { return io.NopCloser(in), nil }
+	refuse := func(after time.Duration) opener {
+		return func(ctx context.Context, _ int64, _ io.Reader) (io.ReadCloser, error) {
+			select {
+			case <-time.After(after):
+				return nil, errors.New("boom")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	first := ranges.Range{Pos: 0, Size: mib}
+	for _, test := range []struct {
+		name    string
+		open    opener
+		streams []int
+		read    ranges.Range
+		other   int64  // another reader which reads on from here, if not 0
+		message string // of the error, or "" if the read has to work
+	}{
+		{name: "no answer", open: func(ctx context.Context, _ int64, _ io.Reader) (io.ReadCloser, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, read: first, message: "no data"},
+		{name: "headers only", open: func(ctx context.Context, _ int64, _ io.Reader) (io.ReadCloser, error) {
+			return body(silence(ctx))
+		}, read: first, message: "no data"},
+		{name: "half", open: func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			if start > 0 {
+				return body(silence(ctx))
+			}
+			return body(io.MultiReader(io.LimitReader(in, mib/2), silence(ctx)))
+		}, read: first, message: "no data"},
+		{name: "refused for long", open: refuse(30 * time.Second), read: first, message: "boom"},
+		{name: "4 KiB/s", open: func(ctx context.Context, _ int64, in io.Reader) (io.ReadCloser, error) {
+			return body(slow(ctx, in))
+		}, read: first},
+		{name: "many parts at 4 KiB/s", open: func(ctx context.Context, _ int64, in io.Reader) (io.ReadCloser, error) {
+			return body(slow(ctx, in))
+		}, read: ranges.Range{Pos: 0, Size: 9 * mib}, streams: []int{4}},
+		{name: "refused quickly", open: refuse(9 * time.Second), read: first, message: "boom"},
+		{name: "only later parts arrive", open: func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			if start < 4*mib {
+				in = silence(ctx)
+			}
+			return body(slow(ctx, in))
+		}, read: first, streams: []int{4}, message: "no data"},
+		{name: "only later parts arrive for the whole file", open: func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			if start < 4*mib {
+				in = silence(ctx)
+			}
+			return body(slow(ctx, in))
+		}, read: ranges.Range{Pos: 0, Size: 64 * mib}, streams: []int{4}, message: "no data"},
+		{name: "only another reader gets data", open: func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+			if start < 32*mib {
+				in = silence(ctx)
+			}
+			return body(slow(ctx, in))
+		}, read: first, other: 32 * mib, message: "no data"},
+	} {
+		if test.streams == nil {
+			test.streams = []int{0, 4}
+		}
+		for _, streams := range test.streams {
+			t.Run(fmt.Sprintf("%s/%d streams", test.name, streams), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var back atomic.Bool
+					item, dls := newScripted(t, 64*mib, streams, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+						if back.Load() {
+							return body(in)
+						}
+						return test.open(ctx, start, in)
+					})
+					defer func() { require.NoError(t, dls.Close(nil)) }()
+					if test.other != 0 {
+						go func() { _ = dls.Download(ranges.Range{Pos: test.other, Size: 16 * mib}) }()
+					}
+					start := time.Now()
+					err := waitFor(t, download(dls, test.read), 24*time.Hour, "read")
+					if test.message == "" {
+						require.NoError(t, err)
+						assert.True(t, item.HasRange(test.read))
+						return
+					}
+					require.ErrorContains(t, err, test.message)
+					assert.GreaterOrEqual(t, time.Since(start), stallLimit)
+					assert.LessOrEqual(t, time.Since(start), stallLimit+backgroundKickerInterval)
+
+					back.Store(true)
+					start = time.Now()
+					require.NoError(t, waitFor(t, download(dls, first), time.Hour, "read after the source is back"))
+					assert.Less(t, time.Since(start), time.Second)
+				})
+			})
+		}
+	}
+}
+
+// A reader that --bwlimit holds back is not waiting for the source.
+func TestBandwidthLimitIsNoStall(t *testing.T) {
+	_ = pool.Global()
+	synctest.Test(t, func(t *testing.T) {
+		accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: 8 * 1024, Rx: 8 * 1024})
+		defer accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: -1, Rx: -1})
+		_, dls := newScripted(t, 64*mib, 4, func(_ context.Context, _ int64, in io.Reader) (io.ReadCloser, error) {
+			return io.NopCloser(in), nil
+		})
+		start := time.Now()
+		require.NoError(t, waitFor(t, download(dls, ranges.Range{Pos: 0, Size: 3 * mib}), time.Hour, "read"))
+		assert.Greater(t, time.Since(start), 2*stallLimit)
+		require.NoError(t, dls.Close(nil))
+	})
 }
