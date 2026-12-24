@@ -120,6 +120,7 @@ func (f *conflictPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo
 // A conflict-held item renamed away keeps its hold under the new name, and a
 // later rename onto its old name does not drop it from the queue.
 func TestConflictHoldSurvivesRenames(t *testing.T) {
+	logs := captureErrors(t)
 	_, c := newWrappedCache(t, func(inner fs.Fs) fs.Fs { return &conflictPutFs{Fs: inner} }, 10*time.Millisecond)
 	write := func(name, data string) {
 		item, _ := c.get(name)
@@ -134,6 +135,7 @@ func TestConflictHoldSurvivesRenames(t *testing.T) {
 		return strings.Contains(c.HeldItem("a.txt"), reason)
 	}, 15*time.Second, 5*time.Millisecond)
 	assert.True(t, c.HeldInTree("a.txt"))
+	assert.Equal(t, 1, logs.lines("ERROR", reason+"; the remote has another file with this name; to send this one, rename it"))
 
 	require.NoError(t, c.Rename("a.txt", "b.txt", nil))
 	write("c.txt", "other")

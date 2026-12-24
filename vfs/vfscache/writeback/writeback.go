@@ -454,11 +454,12 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	wb.uploads--
 
 	if err != nil {
-		var conflict interface{ UploadConflict() bool }
-		if errors.As(err, &conflict) && conflict.UploadConflict() {
+		advice := ""
+		if IsConflict(err) {
 			wbItem.conflicts++
 			if wbItem.conflicts >= maxUploadConflicts {
 				err = &HeldError{Reason: conflictHoldReason}
+				advice = "; the remote has another file with this name; to send this one, rename it, or delete the other one on the remote, and restart rclone; writing it again replaces the other one"
 			}
 		} else {
 			wbItem.conflicts = 0
@@ -469,7 +470,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
 			subject, _ := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: upload held: %v", err)
+			fs.Errorf(subject, "vfs cache: upload held: %v%s", err, advice)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -519,15 +520,20 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	close(wbItem.done)
 }
 
+// IsConflict reports whether the remote has another file than the uploaded one.
+func IsConflict(err error) bool {
+	var conflict interface{ UploadConflict() bool }
+	return errors.As(err, &conflict) && conflict.UploadConflict()
+}
+
 // logCause names an upload failure without file names or server messages.
 func logCause(err error) string {
-	var conflict interface{ UploadConflict() bool }
 	var netErr net.Error
 	var pathErr *iofs.PathError
 	var errno syscall.Errno
 	switch {
-	case errors.As(err, &conflict) && conflict.UploadConflict():
-		return "upload conflicts with a committed result"
+	case IsConflict(err):
+		return conflictHoldReason
 	case errors.Is(err, context.Canceled):
 		return "context canceled"
 	case errors.Is(err, context.DeadlineExceeded):

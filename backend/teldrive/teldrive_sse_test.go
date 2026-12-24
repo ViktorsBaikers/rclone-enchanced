@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1175,6 +1176,92 @@ func TestGuardedReceiptRejectsFileEventInParent(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, b3Resource, result.ResultID)
+		})
+	}
+}
+
+// While no replay works, each fresh start needs twice as many failures as the
+// one before, up to a limit. A replay that works brings back the first number.
+func TestSSEFreshStartsGetRarer(t *testing.T) {
+	logs := b3CaptureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		attempts, applied, done, cancel, _ := b3WireWorker(t, nil)
+		position := 10
+		fresh := func() {
+			b3WireNext(t, attempts, "").fixed(http.StatusOK, b3StrictHeaders(), b3Ready("baseline", position))
+			require.True(t, b3Receive(t, applied).All)
+		}
+		fresh()
+		failUntilFresh := func(failures int) {
+			for range failures {
+				b3WireNext(t, attempts, b3Cursor(position)).fixed(http.StatusGatewayTimeout, nil, "")
+			}
+			position += 10
+			fresh()
+		}
+		for _, failures := range []int{5, 10, 20, 40, 40} {
+			failUntilFresh(failures)
+		}
+		b3WireNext(t, attempts, b3Cursor(position)).fixed(http.StatusOK, b3StrictHeaders(), b3Ready("replay", position))
+		failUntilFresh(5)
+		failUntilFresh(10)
+		cancel()
+		require.False(t, b3Receive(t, done))
+	})
+	require.Equal(t, 7, strings.Count(logs.String(), `level=INFO+2 msg="TelDrive SSE replay failed `))
+}
+
+// A replay that the server can not finish is given up for a fresh start, which
+// lists everything again. The cursor stays until that has worked, and while the
+// server is out of reach.
+func TestSSEReplayGivenUp(t *testing.T) {
+	serverError := func(attempt b3WireAttempt) { attempt.fixed(http.StatusGatewayTimeout, nil, "") }
+	noAnswer := func(attempt b3WireAttempt) { <-attempt.request.Context().Done() }
+	noReplay := func(attempt b3WireAttempt) { _, closed := attempt.stream(); <-closed }
+	silentLater := func(attempt b3WireAttempt) {
+		w, closed := attempt.stream()
+		b3WriteFrame(t, w, b3Ready("replay", 10))
+		<-closed
+	}
+	unreachable := func(attempt b3WireAttempt) { attempt.reply <- b3WireReply{err: io.EOF} }
+	for _, tc := range []struct {
+		name  string
+		fails []func(b3WireAttempt) // answers to the attempts with the cursor
+		fresh bool                  // the attempt after them has none
+	}{
+		{"server error", slices.Repeat([]func(b3WireAttempt){serverError}, sseReplayAttempts), true},
+		{"no answer", slices.Repeat([]func(b3WireAttempt){noAnswer}, sseReplayAttempts), true},
+		{"no replay", slices.Repeat([]func(b3WireAttempt){noReplay}, sseReplayAttempts), true},
+		{"silent after the replay", slices.Repeat([]func(b3WireAttempt){silentLater}, 2*sseReplayAttempts), false},
+		{"unreachable", slices.Repeat([]func(b3WireAttempt){unreachable}, 3*sseReplayAttempts), false},
+		{"not in a row", slices.Concat(slices.Repeat([]func(b3WireAttempt){serverError}, sseReplayAttempts-1),
+			[]func(b3WireAttempt){unreachable}, slices.Repeat([]func(b3WireAttempt){serverError}, sseReplayAttempts-1)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts, applied, done, cancel, _ := b3WireWorker(t, nil)
+				b3WireNext(t, attempts, "").fixed(http.StatusOK, b3StrictHeaders(), b3Ready("baseline", 10))
+				require.True(t, b3Receive(t, applied).All)
+				for _, fail := range tc.fails {
+					fail(b3WireNext(t, attempts, b3Cursor(10)))
+				}
+				if !tc.fresh {
+					b3WireNext(t, attempts, b3Cursor(10))
+				} else {
+					serverError(b3WireNext(t, attempts, "")) // the cursor is still good
+					for range 2 * sseReplayAttempts {
+						serverError(b3WireNext(t, attempts, b3Cursor(10)))
+					}
+					b3WireNext(t, attempts, "").fixed(http.StatusOK, b3StrictHeaders(), b3Ready("baseline", 20)+b3Event(21, "next"))
+					require.True(t, b3Receive(t, applied).All)
+					require.Equal(t, []string{"next"}, b3Receive(t, applied).Subtrees)
+					serverError(b3WireNext(t, attempts, b3Cursor(21)))
+				}
+				synctest.Wait()
+				b3NoObservation(t, applied)
+				cancel()
+				require.False(t, b3Receive(t, done))
+			})
 		})
 	}
 }

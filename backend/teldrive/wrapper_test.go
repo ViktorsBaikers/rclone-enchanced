@@ -87,7 +87,8 @@ type wrapServer struct {
 	onPart       func(session, part int)      // runs after a part was received, without the lock
 	onDelete     func(session int) int        // runs before a session ends; status sent instead, 0 for none
 	afterDelete  func()                       // runs before the answer to a session that ended, without the lock
-	failGet      string                       // 503 for a read of "session" or its "parts"
+	onMissing    func(http.ResponseWriter)    // answers a read of a session without a file instead of 404 not_found
+	failGet      string                       // 503 for a read of "session" or its "parts", 404 for "parts missing"
 	preferred    bool                         // sessions get the part size that the client asks for
 	requests     []string                     // method and path of each request
 }
@@ -309,6 +310,10 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 				return
 			}
 		}
+		if dir := s.files[body.ParentId]; body.ParentId != "" && (dir == nil || dir.Status != "active") {
+			apiErrorReply(w, http.StatusConflict, "upload_parent_unavailable")
+			return
+		}
 		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
 			ID: uuid.NewString(), ParentId: body.ParentId, Name: body.Name, ExpectedSize: body.Size, MimeType: body.MimeType,
 			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",
@@ -356,10 +361,22 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			apiErrorReply(w, http.StatusConflict, "upload_destination_changed")
 			return
 		}
+		if file := s.files[session.FileId]; session.State == "missing" || session.State == "completed" && (file == nil || file.Status != "active") {
+			if s.onMissing != nil {
+				s.onMissing(w)
+				return
+			}
+			apiErrorReply(w, http.StatusNotFound, "not_found")
+			return
+		}
 		_ = json.NewEncoder(w).Encode(session.UploadSession)
 	case r.Method == http.MethodGet:
 		if s.failGet == "parts" {
 			apiErrorReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
+		if s.failGet == "parts missing" {
+			apiErrorReply(w, http.StatusNotFound, "not_found")
 			return
 		}
 		s.resumed++

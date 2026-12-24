@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,9 @@ type uploadInfo struct {
 	completed       bool
 	completedFileID string
 	completedHash   string // published content hash reported by a completed session
+	// present is the file at the destination of a session that is missing: the
+	// source is compared with it, and nothing is sent.
+	present         *api.FileInfo
 	admission       *uploadAdmission
 	guarded         *guardedIntent
 	guardedReceipt  *api.GuardedCompletedReceipt
@@ -107,7 +111,7 @@ func (w *objectChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, rea
 		}
 	}
 	var blocks []byte
-	if stored, ok := info.storedParts[chunkNumber+1]; ok {
+	if stored, ok := info.storedParts[chunkNumber+1]; ok || info.present != nil {
 		if info.expectedSize >= 0 {
 			if delay, ok := reader.(interface{ DelayAccounting(int) }); ok {
 				delay.DelayAccounting(2)
@@ -118,7 +122,7 @@ func (w *objectChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, rea
 			return 0, err
 		}
 		blocks = h.(interface{ BlockHashes() []byte }).BlockHashes()
-		if stored.size != size || !validPartChecksum(stored.checksum) || !strings.EqualFold(stored.checksum, hex.EncodeToString(tdhash.SumBlockHashes(blocks))) {
+		if ok && (stored.size != size || !validPartChecksum(stored.checksum) || !strings.EqualFold(stored.checksum, hex.EncodeToString(tdhash.SumBlockHashes(blocks)))) {
 			return 0, w.o.storedPartDiffers(ctx, info, chunkNumber+1)
 		}
 		if info.expectedSize >= 0 {
@@ -352,11 +356,27 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			fs.Debugf(o.fs, "upload session resumed: session %s, stored parts %d", info.uploadID, len(info.storedParts))
 			return info, nil
 		}
-		if !sessionHasEnded(err) {
-			return nil, err
-		}
-		if err := o.restartUpload(ctx, admission, selected.uploadID, "has ended"); err != nil {
-			return nil, err
+		switch {
+		case admission.store != nil && errors.Is(err, errSessionMissing):
+			// A command holds the file until it ends; the journal of a mount would
+			// hold it for ever.
+			info, err := o.presentUpload(ctx, selected.uploadID, *request, leaf, directoryID)
+			if err != nil {
+				return nil, o.folderGone(admission, remote, "not_found", err)
+			}
+			if info != nil {
+				info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
+				return info, nil
+			}
+			if err := o.replaceSession(ctx, admission, selected.uploadID, "is missing on the server"); err != nil {
+				return nil, err
+			}
+		case sessionHasEnded(err):
+			if err := o.restartUpload(ctx, admission, selected.uploadID, "has ended"); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
 		}
 		selected, fresh = admission.snapshot(), true
 	}
@@ -388,7 +408,7 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 		if fresh && refusedOutright(err, attempts) {
 			admission.finish(false)
 		}
-		return nil, err
+		return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
 	}
 	if err := admission.SelectUploadID(ctx, session.ID); err != nil {
 		return nil, err
@@ -410,6 +430,43 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 		fs.Debugf(o.fs, "upload session created: session %s, state %s, size %d, part size %d, parts %d", info.uploadID, session.State, info.expectedSize, info.chunkSize, info.totalChunks)
 	}
 	return info, err
+}
+
+// folderGone names the folder of remote in err if err has the code that says it
+// is deleted. The journal of a mount keeps the id of that folder, so the file is
+// not sent to a new one of the same name either.
+func (o *Object) folderGone(admission *uploadAdmission, remote, code string, err error) error {
+	if status := (*apiError)(nil); admission.store == nil || !errors.As(err, &status) || status.Code != code {
+		return err
+	}
+	return fmt.Errorf("the folder %q of this file was deleted on the server: move the file to another folder of the mount, or write it again: %w",
+		path.Dir(path.Join(o.fs.root, remote)), err)
+}
+
+// presentUpload returns the upload for a session that is missing and whose
+// destination has a file, or nil if it has none. The server forgets a session
+// only when it has stored the file, so a file that is there now came later: it
+// is never replaced. If it is the same as the source, the upload is done.
+func (o *Object) presentUpload(ctx context.Context, uploadID string, request api.UploadCreateRequest, leaf, directoryID string) (*uploadInfo, error) {
+	files, err := o.fs.findObject(ctx, directoryID, leaf)
+	if err != nil || len(files) == 0 {
+		return nil, err
+	}
+	file := files[0]
+	session := api.UploadSession{
+		ID: uploadID, State: "completed", FileId: file.Id, Name: file.Name, ExpectedSize: file.Size, ExpectedHash: file.Hash,
+		MimeType: file.MimeType, ModTime: file.ModTime, Encryption: file.Encryption,
+		PartSize: request.PreferredPartSize, RequiresCompletionManifest: true,
+	}
+	if file.Kind != "file" || file.Hash == nil || !uploadSessionRequestMatches(session, request) {
+		return nil, errCommittedConflict
+	}
+	info, err := uploadInfoFromSession(session, leaf, directoryID, nil)
+	if err != nil {
+		return nil, err
+	}
+	info.present, info.completed, info.completedFileID, info.completedHash = &file, true, file.Id, file.Hash.Value
+	return info, nil
 }
 
 func (o *Object) findResumableUpload(ctx context.Context, request api.UploadCreateRequest, leaf, directoryID string, admission *uploadAdmission) (*uploadInfo, error) {
@@ -469,6 +526,9 @@ func (o *Object) getUploadSession(ctx context.Context, uploadID string) (*api.Up
 		session = response.UploadSession
 		return shouldRetry(ctx, resp, callErr)
 	})
+	if status := (*apiError)(nil); errors.As(err, &status) && status.StatusCode == http.StatusNotFound && status.Code == "not_found" {
+		return nil, fmt.Errorf("%w: %w", errSessionMissing, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -741,13 +801,13 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 		if remaining := info.expectedSize - consumed; remaining < partSize {
 			partSize = remaining
 		}
-		if stored, ok := info.storedParts[int(partNo)]; ok {
+		if stored, ok := info.storedParts[int(partNo)]; ok || info.present != nil {
 			h := tdhash.New()
 			if _, err := io.CopyN(h, in, partSize); err != nil {
 				return nil, fmt.Errorf("read stored upload part %d: %w", partNo, err)
 			}
 			blocks := h.(interface{ BlockHashes() []byte }).BlockHashes()
-			if stored.size != partSize || !validPartChecksum(stored.checksum) || !strings.EqualFold(stored.checksum, hex.EncodeToString(tdhash.SumBlockHashes(blocks))) {
+			if ok && (stored.size != partSize || !validPartChecksum(stored.checksum) || !strings.EqualFold(stored.checksum, hex.EncodeToString(tdhash.SumBlockHashes(blocks)))) {
 				return nil, o.storedPartDiffers(ctx, info, int(partNo))
 			}
 			info.addBlockHashes(int(partNo-1), consumed, partSize, blocks)
@@ -981,6 +1041,10 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	}
 	if info.completedHash != "" && (manifest.Hash == nil || !strings.EqualFold(info.completedHash, manifest.Hash.Value)) {
 		return nil, errCommittedConflict
+	}
+	if info.present != nil {
+		o.applyFileInfo(info.present)
+		return info.present, nil
 	}
 	opts := rest.Opts{
 		Method:       "POST",

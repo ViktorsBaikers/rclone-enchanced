@@ -558,6 +558,14 @@ func (c *namespaceCalculator) Calculate(state pacer.State) time.Duration {
 	return pause
 }
 
+// newClient makes an HTTP client for requests with the API key. A redirect can
+// take a request, but not the key, to another host, and never from https to http.
+func newClient(ctx context.Context) *http.Client {
+	client := fshttp.NewClient(ctx)
+	client.CheckRedirect = rest.StripHeadersOnCrossHostRedirectFn(apiKeyHeaderName)
+	return client
+}
+
 // NewFs makes a new Fs object from the path
 //
 // The path is of the form remote:path
@@ -607,8 +615,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		UniqueIDs:             true,
 	}).Fill(ctx, f)
 
-	client := fshttp.NewClient(ctx)
-	f.srv = rest.NewClient(client).
+	f.srv = rest.NewClient(newClient(ctx)).
 		SetRoot(strings.Trim(opt.ApiHost, "/")).
 		SetErrorHandler(errorHandler)
 	if opt.APIKey == "" {
@@ -618,7 +625,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	sseCtx, sseConfig := fs.AddConfig(ctx)
 	sseConfig.Timeout = 0
 	sseConfig.Dump = 0
-	f.sseSrv = rest.NewClient(fshttp.NewClient(sseCtx)).
+	f.sseSrv = rest.NewClient(newClient(sseCtx)).
 		SetRoot(strings.Trim(opt.ApiHost, "/")).
 		SetHeader(apiKeyHeaderName, opt.APIKey)
 
@@ -638,6 +645,10 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	})
 
 	if err != nil {
+		if home, parseErr := url.Parse(opt.ApiHost); parseErr == nil && sessionResp != nil && sessionResp.Request != nil && !rest.SameHost(home, sessionResp.Request.URL) {
+			to := sessionResp.Request.URL
+			return nil, fmt.Errorf("api_host redirects to %s://%s, which does not get the API key; use that address as api_host: %w", to.Scheme, to.Host, err)
+		}
 		return nil, err
 	}
 	if session.UserId == 0 {

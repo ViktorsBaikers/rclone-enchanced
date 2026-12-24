@@ -694,6 +694,18 @@ func (c *Cache) GuardHeldItem(name string) string {
 	return c.heldItem(name, (*Item).guardHeldReason)
 }
 
+// InConflict reports whether the remote refused the changes under name, as it
+// has another file with this name.
+func (c *Cache) InConflict(name string) bool {
+	item := c.DirtyItem(name)
+	if item == nil {
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.info.Conflict
+}
+
 func (c *Cache) heldItem(name string, reason func(*Item) string) string {
 	name = clean(name)
 	if c.isUnsettled(name) {

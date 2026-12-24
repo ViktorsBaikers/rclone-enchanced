@@ -1518,6 +1518,15 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 				require.Equal(t, x.session.ID, after.UploadID)
 				require.Equal(t, created, x.creates)
 				require.Equal(t, puts+1, x.puts)
+			} else if mode == "discovery_unavailable_proof" {
+				// The server has neither the session nor a file, so each of the two attempts begins a new session.
+				require.NotEqual(t, original.RequestKey, after.RequestKey)
+				require.NotEqual(t, original.UploadID, after.UploadID)
+				require.Equal(t, x.session.ID, after.UploadID)
+				require.Equal(t, created+2, x.creates)
+				after.RequestKey, after.UploadID = original.RequestKey, original.UploadID
+				require.Equal(t, original, after)
+				require.Equal(t, info.Fingerprint, afterInfo.Fingerprint)
 			} else {
 				require.Equal(t, original, after)
 				require.Equal(t, created, x.creates)

@@ -31,6 +31,9 @@ var (
 	// errSessionEnded is an errAdmissionUnresolved where the session was aborted
 	// or has expired, so it has not stored a file and never will.
 	errSessionEnded = fmt.Errorf("%w: its upload session has ended", errAdmissionUnresolved)
+	// errSessionMissing is the answer of the server that it has no session, or
+	// that the file which the session stored is deleted or in the trash.
+	errSessionMissing = errors.New("upload session is missing")
 	// errCommittedConflict is an errAdmissionConflict where the server holds a
 	// committed result that differs from this upload; retrying cannot change it.
 	errCommittedConflict error = committedConflictError{}
