@@ -1973,15 +1973,43 @@ func (r *ReadRequest) String() string {
 }
 
 // Respond replies to the request with the given response.
+//
+// resp must not be used afterwards.
 func (r *ReadRequest) Respond(resp *ReadResponse) {
-	buf := newBuffer(uintptr(len(resp.Data)))
-	buf = append(buf, resp.Data...)
-	r.respond(buf)
+	n := len(resp.Data)
+	if resp.buf == nil || n > r.Size || n > 0 && &resp.Data[0] != &resp.buf[outHeaderSize] {
+		buf := newBuffer(uintptr(n))
+		buf = append(buf, resp.Data...)
+		r.respond(buf)
+		return
+	}
+	clear(resp.buf[:outHeaderSize])
+	r.respond(resp.buf[:outHeaderSize+n])
+	readBuffers.Put(resp.buf)
+}
+
+const outHeaderSize = int(unsafe.Sizeof(outHeader{}))
+
+// A readBuffer has room for the header and the data of the largest read that
+// the kernel sends without InitMaxPages.
+type readBuffer [outHeaderSize + maxWrite]byte
+
+var readBuffers = sync.Pool{New: func() any { return new(readBuffer) }}
+
+// NewResponse returns a response with empty Data that has room for r.Size
+// bytes, which Respond can send without a copy.
+func (r *ReadRequest) NewResponse() *ReadResponse {
+	if r.Size > maxWrite {
+		return &ReadResponse{Data: make([]byte, 0, r.Size)}
+	}
+	buf := readBuffers.Get().(*readBuffer)
+	return &ReadResponse{Data: buf[outHeaderSize : outHeaderSize : outHeaderSize+r.Size], buf: buf}
 }
 
 // A ReadResponse is the response to a ReadRequest.
 type ReadResponse struct {
 	Data []byte
+	buf  *readBuffer // of Data, nil if it is not one of readBuffers
 }
 
 func (r *ReadResponse) String() string {
