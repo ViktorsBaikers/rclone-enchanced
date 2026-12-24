@@ -967,8 +967,7 @@ func (dl *downloader) setRange(r ranges.Range, read int64) {
 }
 
 // makeRoom ends the read ahead if nobody reads here any more, as after a jump:
-// on a full line it takes its share from a reader who waits. What the streams
-// have asked for already is kept, and the next read here goes on.
+// on a full line it takes its share from a reader who waits.
 func (dl *downloader) makeRoom() {
 	dl.mu.Lock()
 	defer dl.mu.Unlock()
@@ -976,9 +975,31 @@ func (dl *downloader) makeRoom() {
 	if half := int64(dl.dls.opt.ReadAhead) / 2; half > 0 && dl.offset-dl.read >= half {
 		after = makeRoomFullAfter
 	}
-	if time.Since(dl.wanted) < after {
-		return
+	if time.Since(dl.wanted) >= after {
+		dl._endReadAhead()
 	}
+}
+
+// Pause ends the read ahead, as nobody has had the file open since closed.
+//
+// Call it without the lock of the item, which a running write needs.
+func (dls *Downloaders) Pause(closed time.Time) {
+	dls.mu.Lock()
+	defer dls.mu.Unlock()
+	for _, dl := range dls.dls {
+		dl.mu.Lock()
+		if !dl.wanted.After(closed) { // else a reader is back already
+			dl._endReadAhead()
+		}
+		dl.mu.Unlock()
+	}
+}
+
+// _endReadAhead asks for nothing more. What the streams have asked for already
+// is kept, and the next read here goes on.
+//
+// Call with the mutex held
+func (dl *downloader) _endReadAhead() {
 	end := dl.offset
 	if dl.ahead != nil {
 		end = max(end, dl.ahead.Asked())

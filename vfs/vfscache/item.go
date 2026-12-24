@@ -1408,6 +1408,9 @@ func (item *Item) Close(storeFn StoreFn) (err error) {
 	// dirty files need immediate close so writeback can proceed)
 	gracePeriod := time.Duration(item.c.opt.HandleCaching)
 	if gracePeriod > 0 && !item.info.Dirty {
+		if item.downloaders != nil {
+			go item.downloaders.Pause(time.Now()) // it needs locks which come before item.mu
+		}
 		item.graceTimer = time.AfterFunc(gracePeriod, item.closeAfterGrace)
 		return nil
 	}

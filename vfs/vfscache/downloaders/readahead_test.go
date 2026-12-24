@@ -385,3 +385,75 @@ func TestHeldBackIsNotSilent(t *testing.T) {
 		})
 	}
 }
+
+// Once nobody has the file open, what was asked for still arrives, but no more is
+// asked for, until somebody reads again.
+func TestPauseEndsTheReadAhead(t *testing.T) {
+	const read, window = 15 * mib, 56 * mib
+	_ = pool.Global()
+	for _, streams := range []int{0, 4} {
+		for name, then := range map[string]func(t *testing.T, dls *Downloaders, ahead func() int64){
+			"nobody comes back": func(t *testing.T, dls *Downloaders, ahead func() int64) {
+				before := ahead()
+				dls.Pause(time.Now())
+				more := int64(4 * mib) // it may be about to ask
+				if streams <= 1 {
+					more = int64(fs.GetConfig(t.Context()).BufferSize) // it still fills up
+				}
+				require.Less(t, before+more, int64(window), "the test needs read ahead that is left")
+				time.Sleep(time.Minute)
+				assert.LessOrEqual(t, ahead(), before+more)
+				assert.True(t, dls.item.HasRange(ranges.Range{Pos: 0, Size: before}), "what was asked for is kept")
+			},
+			"a reader comes back": func(t *testing.T, dls *Downloaders, ahead func() int64) {
+				dls.Pause(time.Now())
+				time.Sleep(4 * time.Second)
+				require.NoError(t, dls.Download(ranges.Range{Pos: read, Size: mib}))
+				time.Sleep(time.Minute)
+				assert.GreaterOrEqual(t, ahead(), int64(read+window))
+			},
+			"a reader was back before the pause": func(t *testing.T, dls *Downloaders, ahead func() int64) {
+				closed := time.Now()
+				time.Sleep(time.Nanosecond)
+				require.NoError(t, dls.Download(ranges.Range{Pos: 0, Size: read}))
+				dls.Pause(closed)
+				time.Sleep(time.Minute)
+				assert.GreaterOrEqual(t, ahead(), int64(window))
+			},
+			"a reader still waits": func(t *testing.T, dls *Downloaders, _ func() int64) {
+				waits := download(dls, ranges.Range{Pos: read, Size: 40 * mib})
+				time.Sleep(time.Second)
+				dls.Pause(time.Now())
+				require.NoError(t, waitFor(t, waits, time.Minute, "read"))
+			},
+			"the downloaders are closed": func(t *testing.T, dls *Downloaders, _ func() int64) {
+				require.NoError(t, dls.Close(nil))
+				dls.Pause(time.Now())
+			},
+		} {
+			t.Run(fmt.Sprintf("%s/%d streams", name, streams), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var end atomic.Int64 // of what was asked for or, with one stream, arrived
+					_, dls := newScripted(t, 128*mib, streams, func(_ context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+						for old := end.Load(); streams > 1 && old < start+4*mib && !end.CompareAndSwap(old, start+4*mib); {
+							old = end.Load()
+						}
+						return io.NopCloser(readerFunc(func(p []byte) (int, error) { // 1 MiB/s
+							n, err := in.Read(p[:min(len(p), 64*1024)])
+							time.Sleep(time.Second / 16)
+							if streams <= 1 {
+								end.Add(int64(n))
+							}
+							return n, err
+						})), nil
+					})
+					dls.opt.ReadAhead = window
+					dls.opt.DownloaderIdleTime = fs.Duration(time.Hour)
+					require.NoError(t, dls.Download(ranges.Range{Pos: 0, Size: read}))
+					then(t, dls, end.Load)
+					require.NoError(t, dls.Close(nil))
+				})
+			})
+		}
+	}
+}
