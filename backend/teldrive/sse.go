@@ -99,7 +99,8 @@ const (
 	sseHeaderDeadline = 10 * time.Second
 	sseReadyDeadline  = 60 * time.Second
 	sseRetryCap       = 30 * time.Second
-	sseReplayAttempts = 5 // of one replay, before a fresh start
+	sseReplayAttempts = 5 // of one replay, before the first fresh start
+	sseReplayMax      = 8 * sseReplayAttempts
 )
 
 type sseTimer interface {
@@ -189,7 +190,7 @@ func sseRetryDelay(failures int, attempt sseAttemptResult) time.Duration {
 func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error) {
 	var cursor sseCursor
 	var outage sseOutage
-	failures, replays := 0, 0
+	failures, replays, replayLimit := 0, 0, sseReplayAttempts
 	proven := false
 	proof := func() {
 		outage.end(ctx, true)
@@ -205,9 +206,11 @@ func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error
 		// The server may never finish the replay from this cursor, but it is
 		// good until a fresh start has worked.
 		start := cursor
-		if replays == sseReplayAttempts {
-			fs.LogPrintfCtx(ctx, fs.LogLevelDebug, nil, "TelDrive SSE replay failed %d times: fresh start", replays)
+		if replays == replayLimit {
+			fs.LogPrintfCtx(ctx, fs.LogLevelNotice, nil, "TelDrive SSE replay failed %d times: fresh start", replays)
 			start = sseCursor{}
+			// Each one makes all listings stale.
+			replayLimit = min(2*replayLimit, sseReplayMax)
 		}
 		next := start
 		proven = false
@@ -223,6 +226,9 @@ func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error
 			replays++
 		} else {
 			replays = 0
+		}
+		if hadCursor && proven {
+			replayLimit = sseReplayAttempts
 		}
 		switch attempt.outcome {
 		case sseAuth:

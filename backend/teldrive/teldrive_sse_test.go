@@ -1180,6 +1180,46 @@ func TestGuardedReceiptRejectsFileEventInParent(t *testing.T) {
 	}
 }
 
+// While no replay works, each fresh start needs twice as many failures as the
+// one before, up to a limit. A replay that works brings back the first number.
+func TestSSEFreshStartsGetRarer(t *testing.T) {
+	logs := &b4LogCapture{}
+	previous := slog.Default().Handler()
+	fs.SetLogger(logs)
+	t.Cleanup(func() { fs.SetLogger(previous) })
+	synctest.Test(t, func(t *testing.T) {
+		attempts, applied, done, cancel, _ := b3WireWorker(t, nil)
+		position := 10
+		fresh := func() {
+			b3WireNext(t, attempts, "").fixed(http.StatusOK, b3StrictHeaders(), b3Ready("baseline", position))
+			require.True(t, b3Receive(t, applied).All)
+		}
+		fresh()
+		failUntilFresh := func(failures int) {
+			for range failures {
+				b3WireNext(t, attempts, b3Cursor(position)).fixed(http.StatusGatewayTimeout, nil, "")
+			}
+			position += 10
+			fresh()
+		}
+		for _, failures := range []int{5, 10, 20, 40, 40} {
+			failUntilFresh(failures)
+		}
+		b3WireNext(t, attempts, b3Cursor(position)).fixed(http.StatusOK, b3StrictHeaders(), b3Ready("replay", position))
+		failUntilFresh(5)
+		failUntilFresh(10)
+		cancel()
+		require.False(t, b3Receive(t, done))
+	})
+	notices := 0
+	for _, r := range logs.records {
+		if r.Level == fs.SlogLevelNotice && strings.HasSuffix(r.Message, "fresh start") {
+			notices++
+		}
+	}
+	require.Equal(t, 7, notices)
+}
+
 // A replay that the server can not finish is given up for a fresh start, which
 // lists everything again. The cursor stays until that has worked, and while the
 // server is out of reach.
@@ -1218,7 +1258,7 @@ func TestSSEReplayGivenUp(t *testing.T) {
 					b3WireNext(t, attempts, b3Cursor(10))
 				} else {
 					serverError(b3WireNext(t, attempts, "")) // the cursor is still good
-					for range sseReplayAttempts {
+					for range 2 * sseReplayAttempts {
 						serverError(b3WireNext(t, attempts, b3Cursor(10)))
 					}
 					b3WireNext(t, attempts, "").fixed(http.StatusOK, b3StrictHeaders(), b3Ready("baseline", 20)+b3Event(21, "next"))
