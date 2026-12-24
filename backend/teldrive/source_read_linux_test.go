@@ -45,13 +45,17 @@ func sourceReads(t *testing.T, size int) func() float64 {
 
 // readOnce is how often an upload reads a file in dir that nobody changes: only
 // some file systems show every change. On the others the upload reads the file
-// again before it completes, and rclone does so after that.
-func readOnce(t *testing.T, dir string) float64 {
+// again before it completes, and rclone does so after that to check the copy,
+// unless hashed: it has the hash of the one stream it sent, or wants no check.
+func readOnce(t *testing.T, dir string, hashed bool) float64 {
 	var stat unix.Statfs_t
 	require.NoError(t, unix.Statfs(dir, &stat))
 	switch stat.Type {
 	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC:
 		return 1
+	}
+	if hashed {
+		return 2
 	}
 	return 3
 }
@@ -82,15 +86,16 @@ func TestUploadReadsSourceOnce(t *testing.T) {
 	var later settledRuns
 	defer func() { later.run() }()
 	for _, tc := range []struct {
-		name  string
-		fresh bool
-		slow  bool // the upload takes longer than the file is young
-		setup func(ci *fs.ConfigInfo, f *Fs)
+		name   string
+		hashed bool // see readOnce
+		fresh  bool
+		slow   bool // the upload takes longer than the file is young
+		setup  func(ci *fs.ConfigInfo, f *Fs)
 	}{
 		{name: "parts in parallel", setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff = 1 }},
-		{name: "one stream", setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadStreams = 0 }},
+		{name: "one stream", hashed: true, setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadStreams = 0 }},
 		{name: "encrypted", setup: func(ci *fs.ConfigInfo, f *Fs) { ci.MultiThreadCutoff, f.opt.EncryptFiles = 1, true }},
-		{name: "ignore checksum", setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff, ci.IgnoreChecksum = 1, true }},
+		{name: "ignore checksum", hashed: true, setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff, ci.IgnoreChecksum = 1, true }},
 		{name: "just written", fresh: true, setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff = 1 }},
 		{name: "just written, slow", fresh: true, slow: true, setup: func(ci *fs.ConfigInfo, _ *Fs) { ci.MultiThreadCutoff = 1 }},
 	} {
@@ -105,7 +110,7 @@ func TestUploadReadsSourceOnce(t *testing.T) {
 				if tc.fresh {
 					dir, src, data = uploadSource(ctx, t)
 				}
-				want := readOnce(t, dir)
+				want := readOnce(t, dir, tc.hashed)
 				switch {
 				case tc.slow:
 					want = min(want+1, 3)
@@ -342,7 +347,7 @@ func TestResumedUploadReadsWholeSource(t *testing.T) {
 			assert.Positive(t, s.resumed)
 			// two of the three full parts were not sent again
 			sent := float64(len(data)-2*tdhash.BlockSize) / float64(len(data))
-			assert.InDelta(t, readOnce(t, dir), reads()+1-sent, 0.1)
+			assert.InDelta(t, readOnce(t, dir, true), reads()+1-sent, 0.1)
 			requireWrapped(ctx, t, f, map[string][]byte{"film": data})
 		})
 	}
