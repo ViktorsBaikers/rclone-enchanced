@@ -2414,9 +2414,20 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 	}
 	defer item.mu.Unlock()
 
-	err = item._ensure(off, int64(len(b)))
-	if err != nil {
-		return 0, err
+	for {
+		err = item._ensure(off, int64(len(b)))
+		if err != nil {
+			return 0, err
+		}
+		if !item.admissionChanging || item.o == nil || item.o.Size() == item.info.Size {
+			break
+		}
+		// A Truncate which has begun is no change of the object, and the range
+		// was looked up for the new size.
+		item.cond.Wait()
+		if item.fd == nil {
+			return 0, errors.New("vfs cache item ReadAt: file closed while waiting")
+		}
 	}
 
 	// Check to see if object has shrunk - if so don't read too much.
@@ -2429,8 +2440,16 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 	}
 
 	item.info.ATime = time.Now()
-	// Do the reading with Item.mu unlocked and cache protected by preAccess
+	// Truncate makes the item shorter before it cuts the file, whose end can
+	// be a hole.
+	want := len(b)
+	if rest := max(item.info.Size-off, 0); rest < int64(want) {
+		b = b[:rest]
+	}
 	n, err = item.fd.ReadAt(b, off)
+	if err == nil && n < want {
+		err = io.EOF
+	}
 	return n, err
 }
 

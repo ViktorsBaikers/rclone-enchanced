@@ -83,6 +83,9 @@ func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
 		{"truncate", func(t *testing.T, c *Cache, item *Item) {
 			require.NoError(t, item.Truncate(off+100))
 		}, false},
+		{"truncate_meanwhile", func(t *testing.T, c *Cache, item *Item) {
+			require.NoError(t, item.Truncate(off+100))
+		}, false},
 		{"reset", func(t *testing.T, c *Cache, item *Item) {
 			rr, _, err := item.Reset()
 			require.NoError(t, err)
@@ -122,9 +125,13 @@ func TestItemWaitingReaderNeverReadsHole(t *testing.T) {
 				defer close(acted)
 				test.act(t, c, item)
 			}()
+			wait := 100 * time.Millisecond
+			if test.name == "truncate_meanwhile" {
+				wait = time.Millisecond // the file is not cut yet when the reader wakes up
+			}
 			select {
 			case <-acted:
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(wait):
 			}
 			close(f.gate)
 			<-acted
