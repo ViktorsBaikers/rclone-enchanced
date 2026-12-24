@@ -1581,6 +1581,8 @@ func (c *Cache) _drop(item *Item) {
 
 // Retry failed resets during purgeClean()
 func (c *Cache) retryFailedResets() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	// Some items may have failed to reset because there was not enough space
 	// for saving the cache item's metadata.  Redo the Reset()'s here now that
 	// we may have some available space.

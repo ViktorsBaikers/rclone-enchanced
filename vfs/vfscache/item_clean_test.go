@@ -163,3 +163,28 @@ func TestResetKeepsVersion(t *testing.T) {
 	assert.ErrorContains(t, err, "no longer has the version")
 	assert.NotEqual(t, "BBBBBBBB", string(buf))
 }
+
+// The resets after a full disk are repeated while other files come and go.
+func TestRetryFailedResetsWhileInUse(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 2000 {
+			c.get(fmt.Sprintf("f%d", i))
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		c.mu.Lock()
+		for i := range 100 {
+			c.errItems[fmt.Sprintf("failed%d", i)] = nil
+		}
+		c.mu.Unlock()
+		c.retryFailedResets()
+	}
+}
