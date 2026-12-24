@@ -257,8 +257,9 @@ func TestB3HeldDirectoryRefusal(t *testing.T) {
 func TestB3QuarantineRefusesRunningClient(t *testing.T) {
 	cacheBase := t.TempDir()
 	require.NoError(t, os.Chmod(cacheBase, 0o700))
+	previous := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(cacheBase))
-	t.Cleanup(func() { require.NoError(t, config.SetCacheDir("")) })
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(previous)) })
 
 	fixture := new(b3DirtyFixture)
 	server := httptest.NewServer(http.HandlerFunc(fixture.serve))
