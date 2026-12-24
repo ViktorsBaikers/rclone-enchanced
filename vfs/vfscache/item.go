@@ -127,6 +127,7 @@ type Info struct {
 	Fingerprint      string          // fingerprint of remote object
 	Dirty            bool            // set if the backing file has been modified
 	SourceEnd        *int64          `json:",omitempty"` // from here on a changed file has nothing of its remote version, nil if it was never cut
+	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
 	Run              string          `json:",omitempty"` // run of the cache which saved this, not set in an Item
@@ -302,9 +303,19 @@ func newItem(c *Cache, name string) (item *Item) {
 		item._loadGuard()
 	} else if item.mayReplace && err == nil {
 		// What was added here follows from what is on the disk.
+		if item.info.Changed.IsZero() {
+			item.info.Changed = item.info.ATime // older versions saved it with each change
+		}
 		info := item.info
 		info.Rs = slices.Clone(info.Rs)
 		item.loadedInfo = &info
+		// These two do not follow from the disk at the next start, so they are saved.
+		if statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(item.info.Changed) {
+			item.info.Changed = fi.ModTime() // of the last write before a kill
+		}
+		if item.info.Changed.After(now) {
+			item.info.Changed = now // the clock was wrong, or is
+		}
 	}
 	return item
 }
@@ -949,7 +960,7 @@ func (item *Item) Exists() bool {
 // call with lock held
 func (item *Item) _dirty() {
 	item.info.ModTime = time.Now()
-	item.info.ATime = item.info.ModTime
+	item.info.ATime, item.info.Changed = item.info.ModTime, item.info.ModTime
 	save := !item.info.Dirty
 	begin, err := item._beginWrite()
 	if err != nil {
@@ -1673,7 +1684,11 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 
 	// upload the file to backing store if changed
 	if item.info.Dirty && !item.completing {
-		fs.Infof(item.name, "vfs cache: queuing for upload in %v", item.c.opt.WriteBack)
+		delay := item.c.opt.WriteBack
+		if !item.modified {
+			delay = fs.Duration(max(time.Until(item._writeBackExpiry()), 0).Round(time.Second))
+		}
+		fs.Infof(item.name, "vfs cache: queuing for upload in %v", delay)
 		if syncWriteBack {
 			// do synchronous writeback
 			checkErr(item._store(item.c.ctx, storeFn))
@@ -1693,6 +1708,25 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	item.modified = false
 
 	return err
+}
+
+// _writeBackExpiry returns when the last change of the data is old enough to be
+// uploaded, which is in the past if rclone did not run then.
+//
+// Call with the lock held.
+func (item *Item) _writeBackExpiry() time.Time {
+	delay := time.Duration(item.c.opt.WriteBack)
+	return time.Now().Add(min(delay-time.Since(item.info.Changed), delay))
+}
+
+// queueFromChange makes the delay of an item, which was put into the queue at the
+// start, count from the last change of the file. Counted from the start, a file
+// would never be uploaded if rclone is restarted more often than that.
+func (item *Item) queueFromChange(id writeback.Handle) {
+	item.mu.Lock()
+	expiry := item._writeBackExpiry()
+	item.mu.Unlock()
+	_ = item.c.writeback.SetExpiry(id, expiry, 0) // it is not found if it was uploaded already
 }
 
 // reload is called with valid items recovered from a cache reload.
@@ -1783,6 +1817,10 @@ func (item *Item) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	item.mu.Lock()
+	id := item.writeBackID
+	item.mu.Unlock()
+	item.queueFromChange(id)
 	return item.addVirtual()
 }
 

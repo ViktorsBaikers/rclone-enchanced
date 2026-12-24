@@ -230,9 +230,18 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	}
 
 	// load in the cache and metadata off disk
+	c.writeback.Suspend() // until all are known, as the oldest goes first
 	err = c.reload(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cache: %w", err)
+	}
+	files, size := c.unsent()
+	if due, next := c.writeback.Resume(); files > 0 {
+		then := ""
+		if next > 0 {
+			then = fmt.Sprintf(", the next one in %v", next.Round(time.Second))
+		}
+		fs.Logf(fremote, "vfs cache: %d files (%v) are not uploaded yet, %d of them are due now%s", files, size, due, then)
 	}
 
 	// Remove any empty directories
@@ -867,6 +876,25 @@ func (c *Cache) Wait() {
 		item.endGrace()
 		item.saveRead()
 	}
+	if files, size := c.unsent(); files > 0 {
+		fs.Logf(c.fremote, "vfs cache: %d files (%v) are not uploaded yet, they stay in the cache and are uploaded after the next start", files, size)
+	}
+}
+
+// unsent returns how many files have changes that are not uploaded yet.
+func (c *Cache) unsent() (files int, size fs.SizeSuffix) {
+	c.mu.Lock()
+	items := slices.Collect(maps.Values(c.item))
+	c.mu.Unlock()
+	for _, item := range items {
+		item.mu.Lock()
+		if item.info.Dirty && !item.unlinked {
+			files++
+			size += fs.SizeSuffix(item.info.Size)
+		}
+		item.mu.Unlock()
+	}
+	return files, size
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.

@@ -68,6 +68,8 @@ type WriteBack struct {
 	expiry  time.Time                 // time the next item expires or IsZero
 	uploads int                       // number of uploads in progress
 
+	suspended bool // no upload starts, see Suspend
+
 	terminalStops bool // fatal and backend cancellations stop an item; only with guarded upload
 	sanitizeLogs  bool // log queue ids and logCause instead of names and raw errors
 }
@@ -288,8 +290,37 @@ func (wb *WriteBack) _stopTimer() {
 	}
 }
 
+// Suspend keeps uploads from starting until Resume is called.
+func (wb *WriteBack) Suspend() {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	wb.suspended = true
+	wb._stopTimer()
+}
+
+// Resume undoes Suspend. It returns for how many items the time to upload them has
+// come, and when it comes for the next one after those.
+func (wb *WriteBack) Resume() (due int, next time.Duration) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	wb.suspended = false
+	now := time.Now()
+	for _, wbItem := range wb.items {
+		if wait := wbItem.expiry.Sub(now); wait <= 0 {
+			due++
+		} else if next == 0 || wait < next {
+			next = wait
+		}
+	}
+	wb._resetTimer()
+	return due, next
+}
+
 // reset the timer which runs the expiries
 func (wb *WriteBack) _resetTimer() {
+	if wb.suspended {
+		return
+	}
 	wbItem := wb._peekItem()
 	if wbItem == nil {
 		wb._stopTimer()

@@ -54,12 +54,13 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 		}
 	}
 	// A separate handle: the real upload is queued under item.writeBackID once the lookup succeeds.
-	item.c.writeback.Add(0, name, size, true, func(ctx context.Context) error {
+	id := item.c.writeback.Add(0, name, size, true, func(ctx context.Context) error {
 		if !item.IsDirty() {
 			return nil
 		}
 		return item.reload(context.WithValue(ctx, reloadRetryKey{}, true))
 	})
+	item.queueFromChange(id)
 	return false, nil
 }
 
