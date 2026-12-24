@@ -291,7 +291,7 @@ type Object struct {
 	guardedResult *api.GuardedFileEntry
 	guardedEpoch  uint64 // namespace epoch captured before the completing request
 
-	mu        sync.Mutex // protects hash, hashKnown and lost; never held during a request
+	mu        sync.Mutex // protects what applyFileInfo changes, hash, hashKnown and lost; never held during a request
 	hash      string     // BLAKE3 tree hash from server
 	hashKnown bool       // the server has said whether there is a hash; "" then means none
 	lost      map[int64]lostBlock
@@ -2436,15 +2436,21 @@ func (o *Object) Remote() string {
 // It attempts to read the objects mtime and if that isn't present the
 // LastModified returned in the http headers
 func (o *Object) ModTime(ctx context.Context) time.Time {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	return o.modTime
 }
 
 func (o *Object) MimeType(ctx context.Context) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	return o.mimeType
 }
 
 // Size returns the size of an object in bytes
 func (o *Object) Size() int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	return o.size
 }
 

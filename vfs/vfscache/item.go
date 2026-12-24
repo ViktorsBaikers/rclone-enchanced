@@ -1292,7 +1292,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	unlockMutexForCall(&item.mu, func() {
 		o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
 	})
-	if writeback.IsConflict(err) && !item.guardActive && !item.info.Conflict && item.info.UploadGeneration == generation {
+	if writeback.IsConflict(err) && item.c.ctx.Err() == nil && !item.guardActive && !item.info.Conflict && item.info.UploadGeneration == generation {
 		item.info.Conflict = true
 		if saveErr := item._save(); saveErr != nil {
 			fs.Errorf(name, "vfs cache: failed to save an upload conflict: %v", saveErr)
@@ -1455,9 +1455,9 @@ func (item *Item) Close(storeFn StoreFn) (err error) {
 // Grace period only applies to non-dirty files, so storeFn (only
 // needed for writeback) and syncWriteBack are not relevant.
 func (item *Item) closeAfterGrace() {
-	defer vfscommon.RecoverPanic(item.name, nil)
 	item.mu.Lock()
 	defer item.mu.Unlock()
+	defer vfscommon.RecoverPanic(item.name, nil)
 
 	// Someone re-opened, another timer took over, or a reset
 	// already cancelled the grace timer and cleaned up.
