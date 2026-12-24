@@ -46,8 +46,9 @@ type Dir struct {
 	missing bool                 // the missing root was logged
 	forgot  time.Time            // when own was last forgotten; an older listing is not used
 
-	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
-	modTime   time.Time
+	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
+	modTime       time.Time
+	remoteModTime time.Time // modTime without the changes of the VFS
 
 	_virtuals atomic.Int32 // number of virtual directory entries in this directory and children
 }
@@ -75,6 +76,7 @@ func newDir(vfs *VFS, f fs.Fs, parent *Dir, fsDir fs.Directory) *Dir {
 		inode:   newInode(),
 		items:   make(map[string]Node),
 	}
+	d.remoteModTime = d.modTime
 	// Set timer up like this to avoid race of d.cacheCleanup being called
 	// before d.cleanupTimer is assigned to
 	d.cleanupTimer = time.AfterFunc(time.Hour, d.cacheCleanup)
@@ -420,7 +422,7 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 
 	modTime := fsDir.ModTime(d.vfs.ctx)
 	d.modTimeMu.Lock()
-	d.modTime = modTime
+	d.modTime, d.remoteModTime = modTime, modTime
 	d.modTimeMu.Unlock()
 	d.mu.Lock()
 	oldPath := d.path
@@ -911,7 +913,7 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 			modTime := item.ModTime(d.vfs.ctx)
 			dir.mu.Lock()
 			dir.modTimeMu.Lock()
-			dir.modTime = modTime
+			dir.modTime, dir.remoteModTime = modTime, modTime
 			dir.modTimeMu.Unlock()
 			dir.entry = item
 			if dirTree != nil {
@@ -1089,6 +1091,17 @@ func (d *Dir) ModTime() time.Time {
 	defer d.modTimeMu.Unlock()
 	// fs.Debugf(d.path, "Dir.ModTime %v", d.modTime)
 	return d.modTime
+}
+
+// fileModTime returns the modification time of the files in the directory if
+// NoModTime is set.
+//
+// It is not ModTime, or a change of one file in the directory would look like a
+// change of all of them.
+func (d *Dir) fileModTime() time.Time {
+	d.modTimeMu.Lock()
+	defer d.modTimeMu.Unlock()
+	return d.remoteModTime
 }
 
 // Size of the directory
@@ -1464,9 +1477,11 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	// Show moved - delete from old dir and add to new
 	d.delNode(oldLeaf, oldNode)
 	destDir.addNode(oldNode, true)
-	if err = d.SetModTime(time.Now()); err != nil {
-		fs.Errorf(d, "Dir.Rename failed to set modtime on parent dir: %v", err)
-		return err
+	now := time.Now()
+	for _, dir := range []*Dir{d, destDir} {
+		if err := dir.SetModTime(now); err != nil { // the rename is done, so don't return it
+			fs.Errorf(dir, "Dir.Rename failed to set modtime on parent dir: %v", err)
+		}
 	}
 
 	// fs.Debugf(newPath, "Dir.Rename renamed from %q", oldPath)

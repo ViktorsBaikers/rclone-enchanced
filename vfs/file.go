@@ -563,7 +563,8 @@ func (f *File) _roundModTime(modTime time.Time) time.Time {
 
 // ModTime returns the modified time of the file
 //
-// if NoModTime is set then it returns the mod time of the directory
+// if NoModTime is set then it returns the mod time of the directory on the
+// remote
 func (f *File) ModTime() (modTime time.Time) {
 	f.mu.RLock()
 	d, o, pendingModTime, virtualModTime := f.d, f.o, f.pendingModTime, f.virtualModTime
@@ -585,7 +586,7 @@ func (f *File) ModTime() (modTime time.Time) {
 	}()
 
 	if d.vfs.Opt.NoModTime {
-		return d.ModTime()
+		return d.fileModTime()
 	}
 	// Read the modtime from a dirty item if it exists
 	if dirty != nil {
