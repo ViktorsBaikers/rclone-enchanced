@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,11 +179,18 @@ func TestSourceThatKeepsChanging(t *testing.T) {
 			f := s.plain(ctx, "", false)
 			f.partPacer.SetRetries(1)
 			var changes int
+			var stored atomic.Int32 // the last session that has the other parts
 			s.onPart = func(session, part int) {
-				for part == 4 && ctx.Err() == nil { // the other streams store their parts first
+				if part != 4 {
+					return
+				}
+				// The last part fails when the others are stored, and later when one of
+				// them has ended the session.
+				again := stored.Swap(int32(session)) == int32(session)
+				for ctx.Err() == nil {
 					s.mu.Lock()
 					first := s.sessions[s.order[session-1]]
-					ready := first.State != "open" || len(first.parts) == 3
+					ready := first.State != "open" || !again && len(first.parts) == 3
 					s.mu.Unlock()
 					if ready {
 						return
@@ -190,8 +198,8 @@ func TestSourceThatKeepsChanging(t *testing.T) {
 					time.Sleep(time.Millisecond)
 				}
 			}
-			s.failPart = func(_, part int) bool {
-				if part != 4 {
+			s.failPart = func(session, part int) bool {
+				if part != 4 || s.sessions[s.order[session-1]].State != "open" { // the next attempt may read already
 					return false
 				}
 				changes++
@@ -202,8 +210,9 @@ func TestSourceThatKeepsChanging(t *testing.T) {
 			states := s.states()
 			assert.LessOrEqual(t, len(states), 5)
 			assert.GreaterOrEqual(t, len(states), 2)
-			assert.Equal(t, len(states)-1, s.requested("DELETE "))
 			assert.NotContains(t, states[:len(states)-1], "open")
+			ended := len(slices.DeleteFunc(slices.Clone(states), func(state string) bool { return state != "aborted" }))
+			assert.Equal(t, ended, s.requested("DELETE "))
 			assert.Zero(t, s.dones)
 
 			s.failPart = nil
@@ -215,13 +224,20 @@ func TestSourceThatKeepsChanging(t *testing.T) {
 	}
 }
 
-// failingSource fails after some bytes, as a cut connection does.
+// failingSource fails three bytes after each start, as a bad connection does.
 type failingSource struct{ fs.Object }
 
-func (o failingSource) Open(context.Context, ...fs.OpenOption) (io.ReadCloser, error) {
-	return io.NopCloser(io.MultiReader(strings.NewReader("CHANGED"), readerFunc(func([]byte) (int, error) {
+func (o failingSource) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	in, err := o.Object.Open(ctx, options...)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(io.LimitReader(in, 3), readerFunc(func([]byte) (int, error) {
 		return 0, errors.New("connection cut")
-	}))), nil
+	})), in}, nil
 }
 
 // Only a comparison that found a difference ends a session. One that failed
