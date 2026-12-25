@@ -2680,8 +2680,11 @@ func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, e
 		// with Truncate while the remote object is still longer, the
 		// downloader would otherwise grow the cache file back to the
 		// size of the remote object.
+		//
+		// Without a file an open waits for the downloaders of another
+		// version, whose data nobody wants any more.
 		r.Clip(item.info.Size)
-		if r.IsEmpty() {
+		if r.IsEmpty() || item.fd == nil {
 			return n + len(b), skipped + len(b), nil
 		}
 

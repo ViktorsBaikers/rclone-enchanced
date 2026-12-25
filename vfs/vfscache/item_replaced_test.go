@@ -539,3 +539,29 @@ func TestReadChangedFileOfMovedVersion(t *testing.T) {
 	assert.ErrorContains(t, err, "no longer has the version")
 	require.NoError(t, item.Close(nil))
 }
+
+// What the downloaders of a replaced version still write is not wanted any more,
+// which is not an error.
+func TestOldDownloadersWriteQuietly(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+	item := graceWithSlowDownloader(t, c, older)
+	log := captureLog(t, fs.SlogLevelNotice)
+	pending, opened := c.HandleItem("film", 1, false), make(chan *Item)
+	go func() {
+		defer close(opened)
+		opened <- openVersion(t, c, pending, newer)
+	}()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.opens == 1 && item.fd == nil
+	}, 10*time.Second, time.Millisecond)
+	close(older.slow)
+	reader := <-opened
+	require.NotNil(t, reader)
+	assert.Equal(t, "b", readLetters(t, reader, size))
+	assert.Equal(t, 0, log.count("\n"), "lines")
+	closeHandle(t, c, reader)
+}
