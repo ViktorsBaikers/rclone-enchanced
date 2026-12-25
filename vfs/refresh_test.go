@@ -187,6 +187,26 @@ func TestRefreshAfterReset(t *testing.T) {
 	require.Equal(t, 3, c.count(), "requests")
 }
 
+// Changes outside the mounted folder cost a mount of a subfolder no request.
+func TestRefreshOutsideMount(t *testing.T) {
+	c := new(b3VFSCatalog)
+	c.replace(b3VFSNestedRows(false)...)
+	f, streams := b3VFSBackend(t, "a", c.serve)
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	s := b3VFSStart(t, streams)
+	go v.refresh(0)
+	require.Eventually(t, func() bool { return rootFresh(v) }, 5*time.Second, time.Millisecond)
+	before := c.count()
+	frames := b3VFSReady("replay", 10)
+	for i := range 20 {
+		frames += b3VFSChange(11+i, "file.created", b3VFSResource(100+i), "file", "", b3VFSLocation(b3VFSResource(77), fmt.Sprint(i)))
+	}
+	b3VFSApply(t, s, streams, 30, frames)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, before, c.count(), "requests")
+	require.True(t, rootFresh(v))
+}
+
 // A refresh that failed because of changes is made again later.
 func TestRefreshAfterFailure(t *testing.T) {
 	c := new(b3VFSCatalog)
