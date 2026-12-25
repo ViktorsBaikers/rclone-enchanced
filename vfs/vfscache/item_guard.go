@@ -878,7 +878,7 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 			item._newUploadGeneration()
 		}
 		item.modified, item.info.Dirty, item.info.Conflict, item.info.Unclosed = true, true, false, true
-		item.legacy = false
+		item.info.Legacy = false
 		item.info.ModTime = time.Now()
 		item.info.ATime, item.info.Changed = item.info.ModTime, item.info.ModTime
 		if marker != "" && (marker == item.info.UploadGeneration || marker == mutationMarkerPending || begin) {

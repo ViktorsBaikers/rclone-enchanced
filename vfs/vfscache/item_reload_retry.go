@@ -159,7 +159,7 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 //
 // Call with the lock held. It may unlock.
 func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
-	if item.legacy && !item.guardActive {
+	if item.info.Legacy && !item.guardActive {
 		if err := item._checkCopyOfOld(ctx); err != nil {
 			return fmt.Errorf("vfs cache: failed to compare with the remote version: %w", err)
 		}
@@ -224,7 +224,7 @@ func (item *Item) _checkCopyOfOld(ctx context.Context) error {
 	size, name, fingerprint, renames := item.info.Size, item.name, item.info.Fingerprint, item.renames
 	oldSize, _, _ := splitFingerprint(fingerprint)
 	if old, err := strconv.ParseInt(oldSize, 10, 64); err != nil || size == 0 || size >= old || !item._present() {
-		item.legacy = false
+		item.info.Legacy = false
 		return nil
 	}
 	pos, found := max(size-tail, 0), false
@@ -259,10 +259,10 @@ func (item *Item) _checkCopyOfOld(ctx context.Context) error {
 	if err == nil && item.renames != renames {
 		err = errors.New("file was renamed meanwhile")
 	}
-	if err != nil || !item.legacy {
+	if err != nil || !item.info.Legacy {
 		return err // or a program has changed the file meanwhile
 	}
-	item.legacy = false
+	item.info.Legacy = false
 	if found {
 		item.info.CutOff = true
 		item._logCutOff()

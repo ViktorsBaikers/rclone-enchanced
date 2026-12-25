@@ -406,6 +406,20 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				return string(body)
 			}
 			before, log := remote(), captureLog(t, fs.SlogLevelNotice)
+			// The first start is too short for an upload, but a program reads the file.
+			c.opt.WriteBack = fs.Duration(time.Hour)
+			withImage(t, c, image, func(c *Cache) {
+				item, _ := c.get("file")
+				require.NoError(t, item.Open(o))
+				_, err := item.ReadAt(make([]byte, 1), 0)
+				require.NoError(t, err)
+				require.NoError(t, item.Close(nil))
+				item.mu.Lock()
+				defer item.mu.Unlock()
+				require.NoError(t, item._save()) // as after a change of the fingerprint
+			})
+			c.opt.WriteBack = fs.Duration(10 * time.Millisecond)
+			log = captureLog(t, fs.SlogLevelNotice)
 			for i := range 2 {
 				withImage(t, c, image, func(c *Cache) {
 					require.Eventually(t, func() bool {
@@ -455,6 +469,41 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 			})
 		})
 	}
+}
+
+// What rclone 1.76.1 had changed of a file, when it was stopped before the close, is
+// sent with the rest from the remote.
+func TestCutOffEditIsCompleted(t *testing.T) {
+	const size = 1 << 20
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
+	r.WriteObject(context.Background(), "file", strings.Repeat("O", size), time.Now().Add(-100*time.Hour))
+	o, err := c.fremote.NewObject(context.Background(), "file")
+	require.NoError(t, err)
+	item, _ := c.get("file")
+	require.NoError(t, item.Open(o))
+	_, err = item.WriteAt([]byte("NN"), size/2)
+	require.NoError(t, err)
+	image := killImage(t)
+	root, err := filepath.Rel(config.GetCacheDir(), c.metaRoot)
+	require.NoError(t, err)
+	hourAgo := time.Now().Add(-time.Hour)
+	changeMeta(t, filepath.Join(image, root, "file"), map[string]any{
+		"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Unclosed": nil, "UploadGeneration": nil, "ModTime": hourAgo, "ATime": hourAgo,
+		"Rs": []map[string]int64{{"Pos": size / 2, "Size": 2}},
+	})
+	withImage(t, c, image, func(c *Cache) {
+		item, _ := c.get("file")
+		require.NoError(t, item.Open(o))
+		buf := make([]byte, 4)
+		_, err := item.ReadAt(buf, size/2-1)
+		require.NoError(t, err)
+		assert.Equal(t, "ONNO", string(buf))
+		require.NoError(t, item.Close(nil))
+		require.Eventually(t, func() bool {
+			body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
+			return err == nil && string(body) == strings.Repeat("O", size/2)+"NN"+strings.Repeat("O", size/2-2)
+		}, 10*time.Second, time.Millisecond)
+	})
 }
 
 // A hard stop of the machine costs what was written in the last seconds, of the

@@ -117,7 +117,6 @@ type Item struct {
 	disk              sync.RWMutex // read locked by saveRead and downloads while they write without mu, see _waitDisk
 	savingRead        bool         // saveRead is at work
 	cuts              int64        // number of times the size of the file was set
-	legacy            bool         // the metadata is from rclone 1.76.1
 }
 
 // Info is persisted to backing store
@@ -132,6 +131,7 @@ type Info struct {
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
+	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
 	Run              string          `json:",omitempty"` // run of the cache which saved this, not set in an Item
@@ -285,7 +285,7 @@ func newItem(c *Cache, name string) (item *Item) {
 		item.info.Size = fi.Size()
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: fi.Size()})
 		if end, ok := item._sourceEnd(); ok && err == nil {
-			if end == 0 || item.legacy || item.info.CutOff {
+			if end == 0 || item.info.Legacy || item.info.CutOff {
 				item._checkCutOff(osPath, fi, later, rebooted)
 			}
 			if item.info.CutOff {
@@ -348,8 +348,9 @@ func newItem(c *Cache, name string) (item *Item) {
 // Call with the lock held.
 func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, later, rebooted bool) {
 	info := &item.info
-	unclosed := info.Unclosed
-	if item.legacy {
+	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
+	unclosed := info.Unclosed && end == 0
+	if info.Legacy && end == 0 {
 		// Without parts, as rclone 1.76.1 saves them at the close.
 		unclosed = later || len(info.Rs) == 0 && (info.Size > 0 || !fi.ModTime().Equal(info.ModTime))
 	}
@@ -432,7 +433,9 @@ func (item *Item) load() (exists bool, err error) {
 		size := item.info.Size
 		item.info.SourceEnd = &size
 	}
-	item.legacy = exists && item.info.Run == "" && item.info.Changed.IsZero() && !item.info.ATime.Equal(created) // it always saves that
+	if exists && item.info.Run == "" && item.info.Boot == "" && item.info.Changed.IsZero() && !item.info.ATime.Equal(created) { // it always saves that
+		item.info.Legacy = item.info.Dirty
+	}
 	item.info.Run = ""
 	return exists, err
 }
@@ -1915,12 +1918,12 @@ func (item *Item) reload(ctx context.Context) error {
 func (item *Item) _checkNewer(o fs.Object) {
 	f, ctx := item.c.fremote, item.c.ctx
 	last := item.info.ModTime
-	if !item.legacy && item.info.Changed.After(last) || item.legacy && item.info.Fingerprint == "" {
+	if !item.info.Legacy && item.info.Changed.After(last) || item.info.Legacy && item.info.Fingerprint == "" {
 		last = item.info.Changed
 	}
 	// Without a fingerprint a rename can have put the file over this version, and
 	// only what is known of the time of the last start tells more.
-	replaced := item.info.Fingerprint == "" && item.legacy ||
+	replaced := item.info.Fingerprint == "" && item.info.Legacy ||
 		item.info.Fingerprint != "" && !sameVersion(item.info.Fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
 	if replaced && o.ModTime(ctx).After(last.Add(f.Precision())) {
 		item.info.Conflict = true
