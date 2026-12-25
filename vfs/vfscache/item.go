@@ -95,6 +95,7 @@ type Item struct {
 	mutationUncertain bool         // a local mutation marker outlived its data sync
 	renames           int          // number of renames, which replace the downloaders
 	unlinked          bool         // the name was removed or taken by another item
+	left              bool         // another file has got the name, see Leave
 	stale             bool         // unlinked because the remote object was replaced
 	lost              fs.Object    // the remote does not have this version of the file any more
 	mayReplace        bool         // dirty and renamed, sent before or from an earlier run, so it can replace a remote file unknown here
@@ -102,7 +103,6 @@ type Item struct {
 	pause             *Pause       // this has set admissionChanging
 	handles           int          // file handles that hold the item, opened or not
 	owner             any          // the file of the first of these handles
-	left              bool         // another file has got the name, see Leave
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	savedRead         int64        // how much of the file was present at the last of them
