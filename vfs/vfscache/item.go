@@ -2820,13 +2820,21 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	}
 	item.admissionChanging = true
 	item.renames++
+	for item.closing != nil {
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
+	}
 	downloaders := item.downloaders
 	item.downloaders = nil
 	id := item.writeBackID
-	item.mu.Unlock()
 	if downloaders != nil {
-		_ = downloaders.Close(nil)
+		closing := make(chan struct{})
+		item.closing = closing // an open waits, or what they still write counts as data of its version
+		unlockMutexForCall(&item.mu, func() { _ = downloaders.Close(nil) })
+		item.closing = nil
+		close(closing)
 	}
+	item.mu.Unlock()
 	item.stopStore(name)
 	replaces := item.c.has(newName)
 

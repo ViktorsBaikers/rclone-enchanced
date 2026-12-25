@@ -1211,7 +1211,11 @@ func (c *Cache) ReleaseHandle(item *Item) {
 		return
 	}
 	item.owner = nil
-	if item.unlinked && item.opens == 0 && item.fd != nil && item.graceTimer == nil && item.closing == nil {
+	for item.unlinked && item.closing != nil { // a rename does not close the data after that
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
+	}
+	if item.unlinked && item.handles == 0 && item.opens == 0 && item.fd != nil && item.graceTimer == nil {
 		if err := item._actualClose(nil, false); err != nil {
 			fs.Errorf(item.name, "vfs cache: failed to close the data of a replaced file: %v", err)
 		}

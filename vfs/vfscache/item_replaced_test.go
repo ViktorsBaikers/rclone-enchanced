@@ -27,6 +27,7 @@ type version struct {
 	gone    atomic.Bool   // replaced
 	hang    atomic.Bool   // reads wait until they are cancelled
 	hold    chan struct{} // each open waits until this is closed, if it is set
+	slow    chan struct{} // reads wait until this is closed, if it is set, whatever is cancelled
 	opens   atomic.Int32
 }
 
@@ -53,7 +54,20 @@ func (v *version) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCl
 	if v.hang.Load() {
 		return io.NopCloser(hanging{ctx}), nil
 	}
+	if v.slow != nil && err == nil {
+		return slowReader{in, v.slow}, nil
+	}
 	return in, err
+}
+
+type slowReader struct {
+	io.ReadCloser
+	wait chan struct{}
+}
+
+func (r slowReader) Read(b []byte) (int, error) {
+	<-r.wait
+	return r.ReadCloser.Read(b)
 }
 
 type hanging struct{ ctx context.Context }
@@ -438,4 +452,44 @@ func TestReadVersionThatComesBack(t *testing.T) {
 		assert.Equal(t, "a", readLetters(t, player, size))
 		closeHandle(t, c, player)
 	})
+}
+
+// A film was replaced on the remote and is opened while a rename closes the
+// downloaders of the version before. What these still write is not for the new
+// one.
+func TestOpenDuringRename(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+	item := graceWithSlowDownloader(t, c, older)
+	pending := c.HandleItem("film", 1, false)
+	renamed, opened := make(chan error), make(chan *Item)
+	go func() { renamed <- c.Rename("film", "other", newer) }()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.downloaders == nil
+	}, 10*time.Second, time.Millisecond)
+	go func() {
+		defer close(opened)
+		opened <- openVersion(t, c, pending, newer)
+	}()
+	time.Sleep(100 * time.Millisecond) // the open waits or goes on
+	close(older.slow)
+	require.NoError(t, <-renamed)
+	reader := <-opened
+	require.NotNil(t, reader)
+	assert.Equal(t, "b", readLetters(t, reader, size))
+	closeHandle(t, c, reader)
+}
+
+// graceWithSlowDownloader returns an item in its grace period, whose downloader
+// waits for data of film.
+func graceWithSlowDownloader(t *testing.T, c *Cache, film *version) *Item {
+	film.slow = make(chan struct{})
+	item := openVersion(t, c, c.HandleItem("film", 1, false), film)
+	go func() { _, _ = item.ReadAt(make([]byte, 10), 0) }()
+	require.Eventually(t, func() bool { return film.opens.Load() > 0 }, 10*time.Second, time.Millisecond)
+	closeHandle(t, c, item)
+	return item
 }
