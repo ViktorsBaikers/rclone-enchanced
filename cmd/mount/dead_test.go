@@ -37,6 +37,17 @@ func deadMount(t *testing.T, dir, subtype string) {
 	require.ErrorContains(t, err, "not connected")
 }
 
+// unmount tries again for a while, because another program can look into a new
+// mount and keep it busy for a moment.
+func unmount(t *testing.T, unmountFn func() error) {
+	err := unmountFn()
+	for start := time.Now(); err != nil && time.Since(start) < 5*time.Second; err = unmountFn() {
+		t.Logf("unmount again: %v", err)
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.NoError(t, err)
+}
+
 func newMount(t *testing.T, dir string) *mountlib.MountPoint {
 	source := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(source, "film"), []byte("film"), 0o600))
@@ -65,7 +76,7 @@ func TestMountOnDeadMount(t *testing.T) {
 		_, err := mnt.Mount()
 		require.NoError(t, err)
 		requireFilm(t, dir)
-		require.NoError(t, mnt.Unmount())
+		unmount(t, mnt.Unmount)
 		require.NoError(t, mnt.Wait())
 	})
 	t.Run("of another program", func(t *testing.T) {
@@ -83,13 +94,13 @@ func TestMountOnDeadMount(t *testing.T) {
 		_, err = newMount(t, dir).Mount()
 		require.ErrorContains(t, err, "already mounted")
 		requireFilm(t, dir)
-		require.NoError(t, mnt.Unmount())
+		unmount(t, mnt.Unmount)
 		require.NoError(t, mnt.Wait())
 	})
 	t.Run("folder with files", func(t *testing.T) {
 		dir := t.TempDir()
 		deadMount(t, dir, "rclone")
-		require.NoError(t, fuse.Unmount(dir))
+		unmount(t, func() error { return fuse.Unmount(dir) })
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "a"), nil, 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "b"), nil, 0o600))
 		_, err := newMount(t, dir).Mount()
@@ -133,7 +144,7 @@ func TestMountInUseAtEnd(t *testing.T) {
 	ended <- nil
 	require.NoError(t, mnt.Wait())
 	requireFilm(t, dir)
-	require.NoError(t, next.Unmount())
+	unmount(t, next.Unmount)
 	require.NoError(t, next.Wait())
 }
 
@@ -160,13 +171,13 @@ func TestMountOnLivingMountAsksNoRemote(t *testing.T) {
 				remote = true
 				req.Respond(&fuse.StatfsResponse{})
 			default:
-				req.RespondError(fuse.ENOSYS)
+				req.RespondError(fuse.Errno(unix.ENOSYS))
 			}
 		}
 	}()
 	_, err = newMount(t, dir).Mount()
 	require.ErrorContains(t, err, "already mounted")
-	require.NoError(t, fuse.Unmount(dir))
+	unmount(t, func() error { return fuse.Unmount(dir) })
 	require.False(t, <-asked)
 	require.NoError(t, conn.Close())
 }
@@ -190,7 +201,7 @@ func mountAtOnce(t *testing.T, dirs ...string) (mounted int) {
 	// If they lie on top of each other, each unmount takes away the top one,
 	// so none may wait for its own end before all are unmounted.
 	for _, mnt := range mounts {
-		require.NoError(t, mnt.Unmount())
+		unmount(t, mnt.Unmount)
 	}
 	for _, mnt := range mounts {
 		require.NoError(t, mnt.Wait())
