@@ -1139,8 +1139,8 @@ func (f *Fs) outdatedAdmission() error {
 
 // EndUploadAdmission aborts the session of the stored admission. If that is not
 // possible any more, the session has stored its file already. It returns a
-// conflict if the server has another file there since.
-func (f *Fs) EndUploadAdmission(ctx context.Context) error {
+// conflict if the server has another file or folder at remote since.
+func (f *Fs) EndUploadAdmission(ctx context.Context, remote string) error {
 	store, ok := admissionStore(ctx)
 	if !ok || f.opt.GuardedUpload {
 		return errAdmissionConflict
@@ -1160,6 +1160,14 @@ func (f *Fs) EndUploadAdmission(ctx context.Context) error {
 	_, err = f.findObject(ctx, parentIDOrRoot(request.ParentId), f.opt.Enc.ToStandardName(request.Name))
 	if errors.Is(err, fs.ErrorObjectNotFound) {
 		return errCommittedConflict // the folder is gone, and what is in another one of its name came later
+	} else if err != nil {
+		return err
+	}
+	id, err := f.lookupFolder(ctx, path.Dir(remote))
+	if errors.Is(err, fs.ErrorDirNotFound) {
+		return nil // it was moved away, and nothing has its name
+	} else if err == nil && id != parentIDOrRoot(request.ParentId) {
+		return errCommittedConflict // the same if it was moved away
 	}
 	return err
 }
