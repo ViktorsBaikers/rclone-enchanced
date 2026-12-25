@@ -3,6 +3,7 @@ package vfscache
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -210,6 +211,68 @@ func TestRemovedWhileOldDownloadersClose(t *testing.T) {
 	assert.True(t, bytes.Equal(mine, data), "the file in the cache")
 	closeHandle(t, c, first)
 	closeHandle(t, c, writer)
+}
+
+// A player that needs parts of a replaced film which are not cached gets errors.
+// The log says once why, and there is no request for each read.
+func TestReadPartsOfReplacedVersion(t *testing.T) {
+	const size = 8 << 20
+	for _, streams := range []int{0, 4} {
+		for _, reopened := range []bool{false, true} {
+			t.Run(fmt.Sprintf("streams=%d,reopened=%v", streams, reopened), func(t *testing.T) {
+				_, c := newItemTestCacheHandleCaching(t, time.Minute)
+				var ci *fs.ConfigInfo
+				c.ctx, ci = fs.AddConfig(c.ctx)
+				ci.BufferSize, c.opt.ChunkStreams, c.opt.ChunkSize = 64<<10, streams, 64<<10
+				older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+				player := openVersion(t, c, c.HandleItem("film", 1, false), older)
+				assert.Equal(t, "a", readLetters(t, player, 4096))
+				time.Sleep(100 * time.Millisecond) // the read ahead
+				older.gone.Store(true)
+				older.opens.Store(0)
+				log := captureLog(t, fs.SlogLevelNotice)
+				read := func() {
+					for range 20 {
+						_, err := player.ReadAt(make([]byte, 4096), size-1<<20)
+						assert.ErrorIs(t, err, fs.ErrorContentLost)
+						assert.ErrorContains(t, err, "replaced")
+					}
+				}
+				read()
+				if reopened {
+					reader := openVersion(t, c, c.HandleItem("film", 1, false), newer)
+					assert.Equal(t, "b", readLetters(t, reader, size))
+					read()
+					closeHandle(t, c, reader)
+				}
+				assert.Equal(t, "a", readLetters(t, player, 4096), "what is cached")
+				assert.LessOrEqual(t, older.opens.Load(), int32(max(1, streams)))
+				assert.Equal(t, 1, log.count("\n"), "lines")
+				assert.Equal(t, 1, log.count("replaced"))
+				closeHandle(t, c, player)
+			})
+		}
+	}
+}
+
+// A film that was stored again without a change has another ID. Handles that have
+// it open go on with that one.
+func TestReadFileStoredAgain(t *testing.T) {
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	var ci *fs.ConfigInfo
+	c.ctx, ci = fs.AddConfig(c.ctx)
+	ci.BufferSize, c.opt.ChunkSize = 64<<10, 64<<10
+	const size = 8 << 20
+	before, after := newVersion(c, 'a', size), newVersion(c, 'a', size)
+	player := openVersion(t, c, c.HandleItem("film", 1, false), before)
+	assert.Equal(t, "a", readLetters(t, player, 4096))
+	before.gone.Store(true)
+	_, err := player.ReadAt(make([]byte, 4096), size/2)
+	require.ErrorIs(t, err, fs.ErrorContentLost)
+	require.NoError(t, player.Close(nil))
+	require.NoError(t, player.Open(after)) // in the grace period
+	assert.Equal(t, "a", readLetters(t, player, size))
+	closeHandle(t, c, player)
 }
 
 // A file that takes the name leaves the item to the handles of the one before.

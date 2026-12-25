@@ -62,9 +62,16 @@ type source struct {
 // Open opens the object after a check of its version.
 func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	s.item.mu.Lock()
-	fingerprint := s.item.info.Fingerprint
-	check := s.item.info.Dirty && !s.item.unlinked && !s.item.guardActive && fingerprint != ""
+	fingerprint, clean := s.item.info.Fingerprint, !s.item.info.Dirty
+	check := !clean && !s.item.unlinked && !s.item.guardActive && fingerprint != ""
+	if o := s.item.o; clean && o != nil && o != s.Object && SameVersion(ctx, o, s.Object) {
+		s.Object = o // it was stored again and can have another ID
+	}
+	lost := clean && s.item.lost != nil && s.item.lost == s.Object
 	s.item.mu.Unlock()
+	if lost {
+		return nil, errLost
+	}
 	if check {
 		o, err := s.item.c.fremote.NewObject(ctx, s.Remote())
 		gone := errors.Is(err, fs.ErrorObjectNotFound)
@@ -79,8 +86,27 @@ func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClos
 			return nil, err
 		}
 	}
-	return s.Object.Open(ctx, options...)
+	in, err := s.Object.Open(ctx, options...)
+	if clean && errors.Is(err, fs.ErrorObjectNotFound) {
+		s.item.mu.Lock()
+		s.item.lost = s.Object
+		s.item.mu.Unlock()
+		return nil, errLost
+	}
+	return in, err
 }
+
+// errLost is an fs.ErrorContentLost: a program that reads the file gets an I/O
+// error, and it is logged once.
+var errLost = lostError{}
+
+type lostError struct{}
+
+func (lostError) Error() string {
+	return "the file was replaced or deleted on the remote: what was not cached of this version can not be read any more"
+}
+
+func (lostError) Unwrap() error { return fs.ErrorContentLost }
 
 // _sourceSize returns the size of the version which the missing parts come
 // from, where o is the present object.
