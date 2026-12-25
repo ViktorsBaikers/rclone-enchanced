@@ -61,6 +61,7 @@ type File struct {
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
 	gone             bool                            // removed or replaced, the path belongs to another file
+	forgotten        atomic.Bool                     // dropped from the directory cache, a listing makes another File for the path
 }
 
 // newFile creates a new File
@@ -665,10 +666,30 @@ func (f *File) _size() int64 {
 	return nonNegative(f.o.Size())
 }
 
+// current returns the node to use for f. After a rename of a directory above
+// it, the object has the old name until the directory is read again, and after
+// ForgetAll no rename reaches f. A mount that still knows f doesn't ask for its
+// name again.
+func (f *File) current() Node {
+	f.mu.RLock()
+	d, leaf := f.d, f.leaf
+	old := !f.gone && (f.forgotten.Load() || f.o != nil && f.o.Remote() != f._cachePath())
+	f.mu.RUnlock()
+	if old {
+		if node, err := d.stat(leaf); err == nil {
+			return node
+		}
+	}
+	return f
+}
+
 // SetModTime sets the modtime for the file
 //
 // if NoModTime is set then it does nothing
 func (f *File) SetModTime(modTime time.Time) error {
+	if node := f.current(); node != Node(f) {
+		return node.SetModTime(modTime)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.d.vfs.Opt.NoModTime {
@@ -1097,6 +1118,9 @@ const o_SYMLINK = 0x4000_0000 //nolint:revive
 // We ignore O_SYNC and O_EXCL
 func (f *File) Open(flags int) (fd Handle, err error) {
 	defer log.Trace(f.Path(), "flags=%s", decodeOpenFlags(flags))("fd=%v, err=%v", &fd, &err)
+	if node := f.current(); node != Node(f) {
+		return node.Open(flags)
+	}
 	var (
 		write    bool // if set need write support
 		read     bool // if set need read support

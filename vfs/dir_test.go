@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -617,6 +619,83 @@ func TestDirRemoveName(t *testing.T) {
 	vfs.Opt.ReadOnly = true
 	err = dir.RemoveName("potato", false)
 	assert.Equal(t, EROFS, err)
+}
+
+// A mount goes on using a file it knows after its directory was forgotten
+func TestDirRenameAfterForget(t *testing.T) {
+	ctx := context.Background()
+	r, vfs := newTestVFS(t)
+	if f := r.Fremote.Features(); f.DirMove == nil && f.Move == nil && f.Copy == nil {
+		t.Skip("can't rename directories")
+	}
+	r.WriteObject(ctx, "dir/file", "one", t1)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	dir, err := vfs.Stat("dir")
+	require.NoError(t, err)
+	file, err := vfs.Stat("dir/file")
+	require.NoError(t, err)
+
+	dir.(*Dir).ForgetAll()
+	require.NoError(t, root.Rename("dir", "dir2", root))
+
+	require.NoError(t, file.SetModTime(t2))
+	fd, err := file.Open(os.O_RDONLY)
+	require.NoError(t, err)
+	got, err := io.ReadAll(fd)
+	assert.NoError(t, err)
+	assert.Equal(t, "one", string(got))
+	require.NoError(t, fd.Close())
+}
+
+// A mount goes on using the nodes it knows below a renamed directory
+func TestDirRenameKeepsNodes(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeFull} {
+		t.Run(mode.String(), func(t *testing.T) {
+			ctx := context.Background()
+			opt := vfscommon.Opt
+			opt.CacheMode = mode
+			r, vfs := newTestVFSOpt(t, &opt)
+			if f := r.Fremote.Features(); f.DirMove == nil && f.Move == nil && f.Copy == nil {
+				t.Skip("can't rename directories")
+			}
+			r.WriteObject(ctx, "dir/file", "one", t1)
+			r.WriteObject(ctx, "dir/sub/file", "two", t1)
+			r.WriteObject(ctx, "dir/sub/other", "three", t1)
+			root, err := vfs.Root()
+			require.NoError(t, err)
+			nodes := map[string]Node{}
+			for _, name := range []string{"dir/file", "dir/sub", "dir/sub/file"} {
+				nodes[name], err = vfs.Stat(name)
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, root.Rename("dir", "dir2", root))
+
+			assert.Equal(t, "dir2/sub", nodes["dir/sub"].Path())
+			other, err := nodes["dir/sub"].(*Dir).Stat("other")
+			require.NoError(t, err)
+			assert.Equal(t, "dir2/sub/other", other.Path())
+			for name, content := range map[string]string{"dir/file": "one", "dir/sub/file": "two"} {
+				node := nodes[name]
+				require.NoError(t, node.SetModTime(t2), name)
+				fd, err := node.Open(os.O_RDONLY)
+				require.NoError(t, err, name)
+				got, err := io.ReadAll(fd)
+				assert.NoError(t, err, name)
+				assert.Equal(t, content, string(got), name)
+				require.NoError(t, fd.Close())
+				again, err := vfs.Stat("dir2" + strings.TrimPrefix(name, "dir"))
+				require.NoError(t, err)
+				assert.Same(t, node, again, name)
+				o, err := r.Fremote.NewObject(ctx, again.Path())
+				require.NoError(t, err)
+				if r.Fremote.Precision() != fs.ModTimeNotSupported {
+					fstest.AssertTimeEqualWithPrecision(t, name, t2, o.ModTime(ctx), r.Fremote.Precision())
+				}
+			}
+		})
+	}
 }
 
 func TestDirRename(t *testing.T) {
