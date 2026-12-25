@@ -29,17 +29,20 @@ func inFilm(t *testing.T, streams int, fn func(item *testItem, dls *Downloaders,
 		var mu sync.Mutex
 		var starts []int64
 		var waiting, together int
-		item, dls := newScripted(t, 128*mib, streams, func(_ context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
+		item, dls := newScripted(t, 128*mib, streams, func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
 			mu.Lock()
 			starts = append(starts, start)
 			waiting++
 			together = max(together, waiting)
 			mu.Unlock()
-			time.Sleep(50 * time.Millisecond)
+			select { // the clock stands still while a close waits for this with a mutex
+			case <-ctx.Done():
+			case <-time.After(50 * time.Millisecond):
+			}
 			mu.Lock()
 			waiting--
 			mu.Unlock()
-			return io.NopCloser(in), nil
+			return io.NopCloser(in), ctx.Err()
 		})
 		dls.opt.ReadAhead = 32 * mib
 		fn(item, dls, func() ([]int64, int) {
