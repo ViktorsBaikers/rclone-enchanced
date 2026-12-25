@@ -3,6 +3,7 @@ package vfs
 import (
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,6 +145,13 @@ func TestReadersDuringRefresh(t *testing.T) {
 	require.Less(t, c.count(), folders/2, "requests")
 }
 
+func rootFresh(v *VFS) bool {
+	v.root.mu.RLock()
+	defer v.root.mu.RUnlock()
+	_, stale, _ := v.root._readState(time.Now())
+	return !stale
+}
+
 // Everything that is stale at once is read at once again: after a new start of
 // the stream, or after an event in a folder nobody has listed. A short break of
 // the connection makes nothing stale and costs no request.
@@ -157,8 +165,7 @@ func TestRefreshAfterReset(t *testing.T) {
 	refreshed := func(requests int) {
 		t.Helper()
 		require.Eventually(t, func() bool {
-			_, stale, _ := v.root._readState(time.Now())
-			return c.count() == requests && !stale
+			return c.count() == requests && rootFresh(v)
 		}, 5*time.Second, time.Millisecond, "refresh %d", requests)
 	}
 	refreshed(1)
@@ -184,21 +191,19 @@ func TestRefreshAfterReset(t *testing.T) {
 func TestRefreshAfterFailure(t *testing.T) {
 	c := new(b3VFSCatalog)
 	c.replace(b3VFSNestedRows(false)...)
-	var v *VFS
+	var mounted atomic.Pointer[VFS]
 	f, streams := b3VFSBackend(t, "", func(w http.ResponseWriter, r *http.Request) {
 		c.serve(w, r)
 		if c.count() <= refreshTries {
-			_ = v.namespace.invalidate(fs.ChangeScope{Parents: []string{"a"}})
+			_ = mounted.Load().namespace.invalidate(fs.ChangeScope{Parents: []string{"a"}})
 		}
 	})
-	v = b3VFSNew(t, f, vfscommon.CacheModeOff)
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	mounted.Store(v)
 	v.dirReadWait = func(time.Duration) {}
 	b3VFSStart(t, streams)
 	go v.refresh(time.Millisecond)
-	require.Eventually(t, func() bool {
-		_, stale, _ := v.root._readState(time.Now())
-		return !stale
-	}, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return rootFresh(v) }, 5*time.Second, time.Millisecond)
 	require.Equal(t, refreshTries+1, c.count(), "requests")
 }
 
