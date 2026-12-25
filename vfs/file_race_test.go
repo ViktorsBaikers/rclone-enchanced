@@ -13,7 +13,7 @@ func TestFileRenameDirRace(t *testing.T) {
 	go func() {
 		defer close(done)
 		for range 100 {
-			f.renameDir("dir", "dir", nil)
+			f.renameDir(nil)
 			f.setSymlink()
 		}
 	}()

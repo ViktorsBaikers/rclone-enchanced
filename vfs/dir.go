@@ -420,9 +420,16 @@ func (d *Dir) _age(when time.Time) (age time.Duration, stale bool) {
 // renameTree renames the directories under this directory
 //
 // path should be the desired path. The files keep theirs, see File.renameDir.
-func (d *Dir) renameTree(dirPath string) {
+//
+// Call with the lock of parent held. Another rename can have taken the directory
+// out of it.
+func (d *Dir) renameTree(dirPath string, parent *Dir) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	if d.parent != parent {
+		return
+	}
 
 	// Make sure the path is correct for each node
 	if d.path != dirPath {
@@ -435,11 +442,16 @@ func (d *Dir) renameTree(dirPath string) {
 		d._expire() // the objects of its files have the old name
 	}
 
-	// Do the same to any child directories
+	d._renameDirs()
+}
+
+// _renameDirs gives the directories in d, and those below, their paths after the
+// one of d changed. Call with d.mu held.
+func (d *Dir) _renameDirs() {
 	for leaf, node := range d.items {
 		switch x := node.(type) {
 		case *Dir:
-			x.renameTree(path.Join(dirPath, leaf))
+			x.renameTree(path.Join(d.path, leaf), d)
 		case *File:
 		default:
 			panic("bad dir entry")
@@ -473,11 +485,11 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	d.path = fsDir.Remote()
 	newPath := d.path
 	d._expire()
-	d.mu.Unlock()
-
 	// Rename the tree and keep its nodes: a mount goes on using the ones it
 	// knows, and files may be open.
-	d.renameTree(newPath)
+	d._renameDirs()
+	d.mu.Unlock()
+
 	var files []*File
 	d.walk(func(d *Dir) {
 		for _, node := range d.items {
@@ -492,7 +504,7 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 		}
 	})
 	for _, f := range files {
-		f.renameDir(oldPath, newPath, pause)
+		f.renameDir(pause)
 	}
 
 	// Rename the rest in the cache

@@ -826,7 +826,7 @@ func TestDirRename(t *testing.T) {
 	assert.True(t, ok, "dir.parent.items should have 'dir2' key before rename")
 	_, ok = dir.parent.items["dir3"]
 	assert.False(t, ok, "dir.parent.items should not have 'dir3' key before rename")
-	dir.renameTree("dir3") // rename dir2 to dir3
+	dir.renameTree("dir3", vfs.root) // rename dir2 to dir3
 	_, ok = dir.parent.items["dir2"]
 	assert.False(t, ok, "dir.parent.items should not have 'dir2' key after rename")
 	d, ok := dir.parent.items["dir3"]

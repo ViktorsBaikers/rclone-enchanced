@@ -170,3 +170,25 @@ func TestFileRenameDuringDirRename(t *testing.T) {
 		assert.Equal(t, 1, found[fmt.Sprint("changed ", i)])
 	}
 }
+
+// A directory which another rename has just taken out of a directory stays where
+// that one put it.
+func TestDirRenameLeavesMovedDir(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "a/c/f", "0123456789")
+	putRemote(t, r, "b/f", "0123456789")
+	node, err := v.Stat("a/c/f")
+	require.NoError(t, err)
+	c, err := v.Stat("a/c")
+	require.NoError(t, err)
+	b, err := v.Stat("b")
+	require.NoError(t, err)
+	// Dir.Rename up to the point where a still has it
+	c.(*Dir).rename(b.(*Dir), fs.NewDir("b/moved", time.Now()), nil)
+	require.NoError(t, v.Rename("a", "z"))
+	assert.Equal(t, "b/moved", c.Path())
+	assert.Equal(t, "b/moved/f", node.Path())
+	b.(*Dir).mu.Lock()
+	assert.NotContains(t, b.(*Dir).items, "c")
+	b.(*Dir).mu.Unlock()
+}

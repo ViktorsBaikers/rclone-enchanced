@@ -200,14 +200,14 @@ func (f *File) Node() Node {
 	return f
 }
 
-// renameDir - call when a directory above has been renamed from oldPath to
-// newPath. pause may hold the upload of the file and ends for it.
-func (f *File) renameDir(oldPath, newPath string, pause *vfscache.Pause) {
+// renameDir - call when a directory above has been renamed. pause may hold the
+// upload of the file and ends for it.
+func (f *File) renameDir(pause *vfscache.Pause) {
 	f.mu.RLock()
 	d, dPath, cachePath, gone := f.d, f.dPath, f._cachePath(), f.gone
 	f.mu.RUnlock()
-	rest, ok := strings.CutPrefix(dPath, oldPath)
-	if !ok || gone || rest != "" && rest[0] != '/' {
+	newPath := d.Path() // another rename can have changed it once more, which then follows
+	if gone || dPath == newPath {
 		return
 	}
 	commit := func(swap func() error) error {
@@ -217,7 +217,7 @@ func (f *File) renameDir(oldPath, newPath string, pause *vfscache.Pause) {
 			return errors.New("file was renamed meanwhile")
 		}
 		err := swap()
-		f.dPath = newPath + rest
+		f.dPath = newPath
 		if d.vfs.cache != nil && d.vfs.cache.DirtyItem(f._cachePath()) != nil {
 			f.o = nil // it has the old name, and the listing leaves changed files alone
 		}
@@ -225,7 +225,7 @@ func (f *File) renameDir(oldPath, newPath string, pause *vfscache.Pause) {
 	}
 	var err error
 	if d.vfs.cache != nil {
-		err = d.vfs.cache.DirRenameFile(cachePath, path.Join(newPath+rest, path.Base(cachePath)), pause, commit)
+		err = d.vfs.cache.DirRenameFile(cachePath, path.Join(newPath, path.Base(cachePath)), pause, commit)
 	} else {
 		err = commit(func() error { return nil })
 	}
