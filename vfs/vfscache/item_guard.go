@@ -106,7 +106,7 @@ func (item *Item) _newUploadGeneration() {
 	item.admissionFrozen = false
 }
 
-// errAdmissionRenewed makes the queue send the file again.
+// errAdmissionRenewed makes _store send the file again.
 var errAdmissionRenewed = errors.New("vfs cache: a new upload of the file begins")
 
 // _renewAdmission replaces an admission that no attempt can go on with, so that it

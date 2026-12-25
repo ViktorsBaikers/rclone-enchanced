@@ -1410,7 +1410,15 @@ func (nameTakenError) UploadConflict() bool { return true }
 // the new remote object. objOld is the old object if known.
 //
 // Call with lock held
-func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
+func (item *Item) _store(ctx context.Context, storeFn StoreFn) error {
+	err := item._storeOnce(ctx, storeFn)
+	if errors.Is(err, errAdmissionRenewed) {
+		err = item._storeOnce(ctx, storeFn)
+	}
+	return err
+}
+
+func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
 
 	if item.unlinked {

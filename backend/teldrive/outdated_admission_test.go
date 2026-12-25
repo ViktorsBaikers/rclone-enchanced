@@ -40,8 +40,10 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 		edit      bool                            // the film was there before and is changed in part
 		newer     bool                            // the server has a file from someone else
 		aborts    int                             // which fail
+		noDelay   bool                            // the next start has no write-back delay, so that nothing tries again
 	}{
 		{name: "longer", change: grow},
+		{name: "longer, no delay", change: grow, noDelay: true},
 		{name: "longer, stored", change: grow, completed: true},
 		{name: "longer, abort fails", change: grow, aborts: 3},
 		{name: "edited, longer", change: grow, edit: true},
@@ -66,9 +68,9 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 			} else {
 				s.failPart = func(int, int) bool { return lost() }
 			}
-			mount := func(option func(f *Fs)) *vfs.VFS {
+			mount := func(option func(f *Fs), writeBack time.Duration) *vfs.VFS {
 				ctx, opt := wrapContext(t), vfscommon.Opt
-				opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, rclonefs.Duration(20*time.Millisecond)
+				opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, rclonefs.Duration(writeBack)
 				f := s.plain(ctx, "", false)
 				if option != nil {
 					option(f)
@@ -79,7 +81,7 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 			if tc.edit {
 				s.store("", "film", time.Unix(1000, 0), bytes.Clone(data))
 			}
-			v := mount(nil)
+			v := mount(nil, 20*time.Millisecond)
 			defer func() { v.Shutdown() }()
 			if tc.edit {
 				copy(data, "new ")
@@ -126,7 +128,11 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			v = mount(tc.option)
+			writeBack := 20 * time.Millisecond
+			if tc.noDelay {
+				writeBack = 0
+			}
+			v = mount(tc.option, writeBack)
 			node, err := v.Stat("film")
 			require.NoError(t, err, "the mount does not show the file")
 			assert.EqualValues(t, len(data), node.Size())
