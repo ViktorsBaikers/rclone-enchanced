@@ -184,6 +184,25 @@ func TestFileSetModTimeKeepsCache(t *testing.T) {
 // With --no-modtime a file has the time of its directory on the remote. What
 // the VFS does in the directory changes the time of the directory, not the time
 // of the files in it.
+// The object of a file with unsent changes may be replaced already by an upload
+// whose answer is lost. Its new time goes with the changes.
+func TestFileSetModTimeOfUnsentFile(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(time.Second)
+	r, vfs := newTestVFSOpt(t, &opt)
+	r.WriteObject(context.Background(), "file", "old", t1)
+	require.NoError(t, vfs.WriteFile("file", []byte("new"), 0o666))
+	obj, err := r.Fremote.NewObject(context.Background(), "file")
+	require.NoError(t, err)
+	require.NoError(t, obj.Remove(context.Background()))
+
+	require.NoError(t, vfs.Chtimes("file", t2, t2))
+	info, err := vfs.Stat("file")
+	require.NoError(t, err)
+	assert.True(t, info.ModTime().Equal(t2))
+}
+
 func TestFileNoModTime(t *testing.T) {
 	ctx := context.Background()
 	opt := vfscommon.Opt

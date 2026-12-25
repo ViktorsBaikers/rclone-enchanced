@@ -690,6 +690,10 @@ func (f *File) SetModTime(modTime time.Time) error {
 
 	// Only update the ModTime when there are no writers, setObject will do it
 	if !f._writingInProgress() {
+		if f.d.vfs.cache != nil && f.d.vfs.cache.DirtyItem(f._cachePath()) != nil {
+			f.pendingModTime = time.Time{} // the upload takes it along, and f.o may be replaced already
+			return nil
+		}
 		return f._applyPendingModTime()
 	}
 
