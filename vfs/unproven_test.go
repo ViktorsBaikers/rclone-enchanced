@@ -242,8 +242,8 @@ func TestRenameOfFileChangedOnRemote(t *testing.T) {
 
 // rclone 1.76.1 saves the metadata of a file that is written again when it is cut,
 // and then only when it is closed. A kill in between leaves the size after the cut,
-// so nothing after that is from the file on the remote. If nothing of that is in the
-// file, it was cut off while it was written anew, and stays in the cache.
+// so nothing after that is from the file on the remote. A file which is longer was
+// cut off while it was written, and stays in the cache.
 func TestKilledWhileRewriting(t *testing.T) {
 	for _, tt := range []struct {
 		name, data string
@@ -253,7 +253,7 @@ func TestKilledWhileRewriting(t *testing.T) {
 	}{
 		{name: "cut to nothing", data: "short", want: "short", held: true},
 		{name: "longer than before", data: "longer contents", want: "longer contents", held: true},
-		{name: "cut to a part", data: "\x00\x00\x00ABC", saved: 3, want: "012ABC"},
+		{name: "cut to a part", data: "\x00\x00\x00ABC", saved: 3, want: "012ABC", held: true},
 		{name: "changed inside", data: "\x00\x00\x00ABC\x00\x00\x00\x00", saved: 10, want: "0123456789"}, // it does not say what was written
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -284,10 +284,10 @@ func TestKilledWhileRewriting(t *testing.T) {
 				assert.Equal(t, "0123456789", getRemote(t, r, "f"))
 				kept, err := os.ReadFile(data)
 				require.NoError(t, err)
-				assert.Equal(t, tt.data, string(kept))
+				assert.Equal(t, tt.want, string(kept))
 				saved, err := os.ReadFile(meta)
 				require.NoError(t, err)
-				assert.Regexp(t, `"CutOff":\s*true`, string(saved))
+				assert.Regexp(t, `"(CutOff|Unclosed)":\s*true`, string(saved))
 			}
 		})
 	}

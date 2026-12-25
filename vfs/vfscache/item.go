@@ -368,16 +368,16 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
-	beyond := false
+	beyond, gap := false, false
 	if info.Legacy {
 		// rclone 1.76.1 saves the parts only at the close. At each start it opens and
 		// closes the file, which sets the size and the time to those of the file and
 		// the metadata, but keeps the parts.
-		unclosed = end == 0 && (later || len(recorded) == 0 && !fi.ModTime().Equal(info.ModTime)) ||
-			info.Size > end && !recorded.Present(ranges.Range{Pos: end, Size: info.Size - end})
+		unclosed = end == 0 && (later || len(recorded) == 0 && !fi.ModTime().Equal(info.ModTime))
+		gap = info.Size > end && !recorded.Present(ranges.Range{Pos: end, Size: info.Size - end})
 		beyond = len(recorded) > 0 && recorded[len(recorded)-1].End() > info.Size
 	}
-	if !unclosed && !beyond && !info.CutOff && !rebooted {
+	if !unclosed && !beyond && !gap && !info.CutOff && !rebooted {
 		return
 	}
 	fd, err := os.Open(osPath)
@@ -389,7 +389,11 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 			unclosed = unclosed || rebooted && !found.Present(r)
 		}
 		// It also records too much if a file was made longer, which leaves a hole at the end.
-		unclosed = unclosed || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
+		gap = gap || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
+		if gap && end > 0 {
+			info.Unclosed = true // the remote has the start of it
+		}
+		unclosed = unclosed || gap && end == 0
 		if err == nil && (unclosed || info.CutOff) {
 			info.CutOff, info.Rs = true, found
 			item._logCutOff()
