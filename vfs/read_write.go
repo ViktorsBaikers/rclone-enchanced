@@ -138,6 +138,7 @@ func (fh *RWFileHandle) openPending() (err error) {
 	}
 	defer log.Trace(fh.logPrefix(), "")("err=%v", &err)
 
+	fh.file.refresh() // by its old name the object looks like another version or can't be read
 	if err := fh.file.findObject(); err != nil && (err != ENOENT || fh.flags&os.O_CREATE == 0) {
 		return err
 	}
