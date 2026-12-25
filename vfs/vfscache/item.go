@@ -25,6 +25,7 @@ import (
 	"github.com/rclone/rclone/vfs/vfscache/downloaders"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/shirou/gopsutil/v4/host"
 )
 
 // NB as Cache and Item are tightly linked it is necessary to have a
@@ -285,6 +286,10 @@ func newItem(c *Cache, name string) (item *Item) {
 		item.info.Size = fi.Size()
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: fi.Size()})
 		if end, ok := item._sourceEnd(); ok && err == nil {
+			if item.info.Legacy {
+				started, err := host.BootTime()
+				rebooted = err != nil || fi.ModTime().Before(time.Unix(int64(started), 0))
+			}
 			if end == 0 || item.info.Legacy || item.info.CutOff {
 				item._checkCutOff(osPath, fi, later, rebooted)
 			}

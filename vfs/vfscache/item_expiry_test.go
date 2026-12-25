@@ -346,7 +346,8 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 		{name: "new with a hole, older rclone", older: true, write: sized, holes: true},
 		{name: "new with a hole, closed", closed: true, write: sized, sent: true},
 		{name: "new with a hole, closed, power cut", closed: true, reboot: true, write: sized, holes: true},
-		{name: "new with a hole, closed, older rclone", older: true, closed: true, write: sized, holes: true},
+		{name: "new with a hole, closed, older rclone", older: true, closed: true, write: sized, sent: true},
+		{name: "new with a hole, closed, older rclone, power cut", older: true, closed: true, reboot: true, write: sized, holes: true},
 		{name: "new, closed, power cut", closed: true, reboot: true, write: half, sent: true},
 		{name: "over another", base: true, write: half},
 		{name: "over another, older rclone", base: true, older: true, write: half},
@@ -395,7 +396,13 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				changeMeta(t, filepath.Join(image, metaRoot, "file"), legacy)
 			}
 			if test.reboot {
-				changeMeta(t, filepath.Join(image, metaRoot, "file"), map[string]any{"Boot": "earlier"})
+				before := time.Now().Add(-10000 * time.Hour) // the machine started later
+				require.NoError(t, os.Chtimes(filepath.Join(image, root, "file"), before, before))
+				fields := map[string]any{"ModTime": before}
+				if !test.older {
+					fields["Boot"] = "earlier"
+				}
+				changeMeta(t, filepath.Join(image, metaRoot, "file"), fields)
 			}
 			remote := func() string {
 				body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
@@ -548,11 +555,11 @@ func TestHardStopWithWaitingFile(t *testing.T) {
 					}
 					r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
 					var o fs.Object
-					before := ""
+					old := ""
 					if base {
 						var err error
-						before = strings.Repeat("O", 2*size)
-						r.WriteObject(context.Background(), "file", before, time.Now().Add(-100*time.Hour))
+						old = strings.Repeat("O", 2*size)
+						r.WriteObject(context.Background(), "file", old, time.Now().Add(-100*time.Hour))
 						o, err = c.fremote.NewObject(context.Background(), "file")
 						require.NoError(t, err)
 					}
@@ -572,13 +579,13 @@ func TestHardStopWithWaitingFile(t *testing.T) {
 					data, meta := rel(c.toOSPath("file")), rel(c.toOSPathMeta("file"))
 					fields := map[string]any{"Boot": "earlier"}
 					if older {
-						fields = legacy
+						fields = maps.Clone(legacy)
 					}
+					before := time.Now().Add(-10000 * time.Hour) // the machine started later
+					fields["ModTime"] = before
 					changeMeta(t, meta, fields)
-					fi, err := os.Stat(data)
-					require.NoError(t, err)
 					test.data(t, data)
-					require.NoError(t, os.Chtimes(data, fi.ModTime(), fi.ModTime()))
+					require.NoError(t, os.Chtimes(data, before, before))
 					test.meta(t, meta)
 
 					log := captureLog(t, slog.LevelError)
@@ -597,7 +604,7 @@ func TestHardStopWithWaitingFile(t *testing.T) {
 							require.True(t, body == string(got))
 							continue
 						}
-						require.True(t, before == string(got), "the remote has %d bytes", len(got))
+						require.True(t, old == string(got), "the remote has %d bytes", len(got))
 						if base && test.name == "metadata missing" {
 							assert.Equal(t, 1, log.count("removing the cached data"))
 							continue // as the remote has the file
