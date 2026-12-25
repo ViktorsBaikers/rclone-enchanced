@@ -652,8 +652,9 @@ can be lost or incomplete, as on a local disk.
 If rclone or the machine stops while a program writes a file, the cache has only
 a part of it. An upload could replace a good version on the remote, so rclone
 holds such a file: the mount shows it, but it is not uploaded. Each start logs an
-error, the stop says how many there are, and `rclone rc vfs/queue` lists them
-with the reason in `held`:
+error, and the stop says how many there are. If the mount runs with `--rc`,
+`rclone rc vfs/queue` lists them at any time, with the reason in `held`. The
+error is:
 
 ```text
 ERROR : dir/file.mkv: vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (45Mi, the remote keeps the version before it): copy it again, or if you know that it is complete, copy it to another name and move that over it; deleting it here also deletes the version on the remote
@@ -663,9 +664,11 @@ It is uploaded once a program has completed it, and the log says so:
 
 - the file is copied again, or saved by a program that first cuts it to nothing;
 - it is longer than when it was found, as after a download that was resumed;
-- the parts that were missing are written, as by a torrent client.
+- the parts that were missing are written, as by a torrent client. If the
+  program had reserved them with zeros, it takes at least 1 MiB of them.
 
-Other writes, such as a new tag, stay in the cache, and the file stays held.
+Other writes, such as a new tag, or a cut to nothing alone, stay in the cache,
+and the file stays held. The log says that too.
 Only a file that a program was changing in place, where the rest comes from the
 remote, is uploaded after any write.
 
