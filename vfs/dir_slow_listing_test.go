@@ -249,3 +249,28 @@ func TestOwnChangeDuringListing(t *testing.T) {
 		require.Equal(t, want, slowNames(t, v))
 	})
 }
+
+// A listing overtaken by a later one stays overtaken after a forget: it does
+// not show the folder without a file which the mount created meanwhile.
+func TestForgetKeepsListingOvertaken(t *testing.T) {
+	eachSlowVFS(t, func(t *testing.T, r *fstest.Run, f *slowListFs, v *VFS) {
+		require.Equal(t, []string{"old"}, slowNames(t, v))
+		slow := v.root.cachedDir("p/slow")
+		v.root.invalidateDir("p/slow")
+		taken := make(chan chan struct{}, 20)
+		f.taken.Store(&taken)
+		older := make(chan []string, 1)
+		go func() { older <- slowNames(t, v) }()
+		release := <-taken
+		f.taken.Store(nil)
+		next, err := v.Stat("p/next")
+		require.NoError(t, err)
+		inTime(t, "rename in", func() error { return next.(*Dir).Rename("file", "in", slow) })
+		v.root.invalidateDir("p/slow")
+		require.Equal(t, []string{"in", "old"}, slowNames(t, v))
+		slow.ForgetAll()
+		close(release)
+		require.Equal(t, []string{"in", "old"}, <-older)
+		require.Equal(t, []string{"in", "old"}, slowNames(t, v))
+	})
+}

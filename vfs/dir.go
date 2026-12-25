@@ -47,7 +47,7 @@ type Dir struct {
 	seen    bool                 // the root was listed and the VFS did not remove it since
 	own     map[string]time.Time // when the VFS last changed an entry on the remote - may be nil
 	missing bool                 // the missing root was logged
-	forgot  time.Time            // when own was last forgotten; an older listing is not used
+	forgot  time.Time            // a listing which started before is not used, as what tells its age was forgotten
 	expired time.Time            // when somebody last asked to read again; an older listing is not fresh
 
 	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
@@ -254,6 +254,9 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	if !hasVirtual {
 		d._forgetListing()
 		d._expire()
+		if d.merged != nil && d.merged.started.After(d.forgot) {
+			d.forgot = d.merged.started // an older listing is still overtaken
+		}
 		d.merged = nil
 		d.items = make(map[string]Node)
 		if len(d.own) != 0 {
