@@ -1470,17 +1470,13 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 			fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 			return err
 		}
-		// DirMove merges into an existing directory and overwrites its files.
+		// Only an empty directory is replaced, and it goes first: DirMove would
+		// merge both file by file and delete the directory of unsent files.
 		if node, err := destDir.stat(newName); err == nil && node != oldNode {
 			if target, ok := node.(*Dir); ok {
-				empty, err := target.isEmpty()
-				if err != nil {
+				if err := target.Remove(); err != nil {
 					fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 					return err
-				}
-				if !empty {
-					fs.Errorf(oldPath, "Dir.Rename: %q is not empty", newPath)
-					return ENOTEMPTY
 				}
 			}
 		}

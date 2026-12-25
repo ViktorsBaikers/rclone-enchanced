@@ -468,6 +468,36 @@ func TestWriteBackOfTouchedFile(t *testing.T) {
 	}
 }
 
+// A folder is renamed over an empty one while the mount uploads a file in it.
+// It stays the same folder on the server, with its shares, not a merged copy.
+func TestWriteBackOfFolderOverEmptyOne(t *testing.T) {
+	s := newWrapServer(t)
+	sending, renamed := make(chan struct{}), make(chan struct{})
+	goOn := sync.OnceFunc(func() { close(sending) })
+	s.onPart = func(_, _ int) {
+		goOn()
+		<-renamed
+	}
+	v, _ := writeBackMount(t, s, func() {})
+	s.loseDone = nil
+	require.NoError(t, v.Mkdir("from", 0o700))
+	require.NoError(t, v.Mkdir("to", 0o700))
+	data := bytes.Repeat([]byte("film"), tdhash.BlockSize/2)
+	require.NoError(t, v.WriteFile("from/film", data, 0o600))
+	<-sending
+	s.mu.Lock()
+	id := s.at("from").Id
+	s.mu.Unlock()
+	require.NoError(t, v.Rename("from", "to"))
+	close(renamed)
+	_, err := v.Stat("to/film")
+	require.NoError(t, err)
+	s.eventually("to/film", data)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Equal(t, id, s.at("to").Id)
+}
+
 // One file is written again at random moments with the same size and time, by a
 // mount that restarts, on a server that loses requests and answers. Whatever
 // happens, the last content arrives, after the older ones, and replaces them.
