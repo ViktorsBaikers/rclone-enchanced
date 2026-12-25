@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"bazil.org/fuse"
 	_ "github.com/rclone/rclone/backend/local"
@@ -72,6 +73,66 @@ func TestOpenFlags(t *testing.T) {
 			for _, fh := range handles {
 				require.NoError(t, fh.Release(context.Background(), nil))
 			}
+			assert.Empty(t, fsys.openFiles.files)
+		})
+	}
+}
+
+// A program that opens a file right after it has written it gets a handle with
+// the page cache, though the kernel sends the release of the writer late.
+func TestOpenWaitsForRelease(t *testing.T) {
+	f, err := fs.NewFs(context.Background(), t.TempDir())
+	require.NoError(t, err)
+	vfsOpt := vfscommon.Opt
+	vfsOpt.CacheMode = vfscommon.CacheModeFull
+	v := vfs.New(context.Background(), f, &vfsOpt)
+	defer v.Shutdown()
+	for _, test := range []struct {
+		name           string
+		flush, more    bool // the writer is closed once, and writes again then
+		release        bool
+		direct, atOnce bool
+	}{
+		{name: "closed", flush: true, release: true},
+		{name: "one of two descriptors closed", flush: true, direct: true},
+		{name: "writes after that", flush: true, more: true, direct: true, atOnce: true},
+		{name: "open", direct: true, atOnce: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fsys := NewFS(v, &mountlib.Options{})
+			open := func(flags fuse.OpenFlags) (*FileHandle, bool) {
+				h, err := v.OpenFile("file", int(flags)|os.O_CREATE, 0600)
+				require.NoError(t, err)
+				var resp fuse.OpenResponse
+				return fsys.newHandle(h, flags, &resp), resp.Flags&fuse.OpenDirectIO != 0
+			}
+			w, direct := open(fuse.OpenWriteOnly)
+			require.True(t, direct)
+			if test.flush {
+				require.NoError(t, w.Flush(context.Background(), nil))
+			}
+			if test.more {
+				require.NoError(t, w.Write(context.Background(), &fuse.WriteRequest{Data: []byte("x")}, &fuse.WriteResponse{}))
+			}
+			var wg sync.WaitGroup
+			release := func() { assert.NoError(t, w.Release(context.Background(), nil)) }
+			if test.release {
+				wg.Go(func() {
+					time.Sleep(releaseWait / 5)
+					release()
+				})
+			}
+			start := time.Now()
+			r, direct := open(fuse.OpenReadOnly)
+			assert.Equal(t, test.direct, direct)
+			if test.atOnce {
+				assert.Less(t, time.Since(start), releaseWait)
+			}
+			wg.Wait()
+			if !test.release {
+				release()
+			}
+			require.NoError(t, r.Release(context.Background(), nil))
 			assert.Empty(t, fsys.openFiles.files)
 		})
 	}

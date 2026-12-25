@@ -5,6 +5,7 @@ package mount
 import (
 	"context"
 	"io"
+	"sync/atomic"
 
 	"bazil.org/fuse"
 	fusefs "bazil.org/fuse/fs"
@@ -15,7 +16,8 @@ import (
 // FileHandle is an open for read file handle on a File
 type FileHandle struct {
 	vfs.Handle
-	released func() // tells openFiles that the kernel has no such handle any more
+	released func()      // tells openFiles that the kernel has no such handle any more
+	flushed  atomic.Bool // no write came since a program closed a descriptor of it
 }
 
 // Check interface satisfied
@@ -40,6 +42,7 @@ var _ fusefs.HandleWriter = (*FileHandle)(nil)
 // Write data to the file handle
 func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *fuse.WriteResponse) (err error) {
 	defer log.Trace(fh, "len=%d, offset=%d", len(req.Data), req.Offset)("written=%d, err=%v", &resp.Size, &err)
+	fh.flushed.Store(false)
 	n, err := fh.Handle.WriteAt(req.Data, req.Offset)
 	if err != nil {
 		return translateError(err)
@@ -68,6 +71,7 @@ var _ fusefs.HandleFlusher = (*FileHandle)(nil)
 // some writes, or that if will be called at all.
 func (fh *FileHandle) Flush(ctx context.Context, req *fuse.FlushRequest) (err error) {
 	defer log.Trace(fh, "")("err=%v", &err)
+	fh.flushed.Store(true)
 	return translateError(fh.Handle.Flush())
 }
 
