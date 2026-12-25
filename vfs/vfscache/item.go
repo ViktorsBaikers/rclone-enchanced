@@ -1583,6 +1583,13 @@ func (item *Item) _waitDisk() {
 	item.disk.Unlock() //nolint:staticcheck // only to wait
 }
 
+// inGrace reports whether nobody uses the item, but its file is not closed yet.
+func (item *Item) inGrace() bool {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.opens == 0 && (item.graceTimer != nil || item.closing != nil)
+}
+
 // endGrace closes an item in its grace period now, and waits for uploads which
 // fetch missing parts. Later they would write their metadata over that of the
 // next cache in the same directory. The cache has to be canceled.
@@ -2483,12 +2490,20 @@ func (item *Item) setModTime(modTime time.Time) {
 	// defer log.Trace(item.name, "modTime=%v", modTime)("")
 	item.mu.Lock()
 	item._setObject(item.o, false)
-	item._setModTime(modTime)
+	if state, ok := item._admissionStateLocked(); ok && state.RequestKey != "" && item.info.Dirty && !item.guardActive {
+		// The upload that has begun names the old time, and every further
+		// attempt would be refused as one of another file.
+		item._newUploadGeneration()
+		if item.storeCancel != nil {
+			item.storeCancel()
+		}
+	}
 	item.info.ModTime = modTime
-	err := item._save()
+	err := item._save() // before the file, so that a kill leaves no old upload with the new time
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: setModTime: failed to save item info: %v", err)
 	}
+	item._setModTime(modTime)
 	item.mu.Unlock()
 }
 

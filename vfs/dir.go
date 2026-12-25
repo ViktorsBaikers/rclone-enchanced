@@ -1556,6 +1556,16 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 			fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 			return err
 		}
+		// Only an empty directory is replaced, and it goes first: DirMove would
+		// merge both file by file and delete the directory of unsent files.
+		if node, err := destDir.stat(newName); err == nil && node != oldNode {
+			if target, ok := node.(*Dir); ok {
+				if err := target.Remove(); err != nil {
+					fs.Errorf(oldPath, "Dir.Rename error: %v", err)
+					return err
+				}
+			}
+		}
 		srcRemote := x.Remote()
 		dstRemote := newPath
 		var pause *vfscache.Pause

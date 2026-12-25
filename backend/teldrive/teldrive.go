@@ -1381,6 +1381,11 @@ func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInf
 	}
 }
 
+func nameTaken(err error) bool {
+	apiErr := (*apiError)(nil)
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "conflict"
+}
+
 func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, dstDirectoryID string) error {
 	if srcDirectoryID == dstDirectoryID {
 		if srcLeaf == dstLeaf {
@@ -1406,7 +1411,7 @@ func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, d
 	encodedDst := f.opt.Enc.FromStandardName(dstLeaf)
 	if len(collisions) > 0 {
 		err := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedDst}, id)
-		if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "conflict" {
+		if nameTaken(err) {
 			return f.moveBothTaken(ctx, id, encodedSrc, encodedDst, srcDirectoryID, dstDirectoryID)
 		}
 		if err != nil {
@@ -1421,6 +1426,9 @@ func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, d
 		return nil
 	}
 	if err := f.moveFileToParent(ctx, id, dstDirectoryID); err != nil {
+		if nameTaken(err) { // since the lookup
+			return f.moveBothTaken(ctx, id, encodedSrc, encodedDst, srcDirectoryID, dstDirectoryID)
+		}
 		return fmt.Errorf("couldn't move file: %w", err)
 	}
 	if err := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedDst}, id); err != nil {

@@ -564,6 +564,51 @@ func (c *Cache) toOSPathMeta(name string) string {
 	return filepath.Join(c.metaRoot, toOSPath(name))
 }
 
+// _makeRoom removes what a deleted folder left in the cache where the file name
+// goes, or a deleted file where a folder above it goes. Unsent changes stay. It
+// reports whether the lock was released meanwhile.
+//
+// call with cache mutex locked
+func (c *Cache) _makeRoom(name string) (released bool) {
+	var old []*Item
+	fi, err := os.Lstat(c.toOSPath(name))
+	if err != nil {
+		for dir := vfscommon.FindParent(name); dir != ""; dir = vfscommon.FindParent(dir) {
+			if item := c.item[dir]; item != nil {
+				old = append(old, item)
+			}
+		}
+	} else if fi.IsDir() {
+		for below, item := range c.item {
+			if strings.HasPrefix(below, name+"/") {
+				old = append(old, item)
+			}
+		}
+	}
+	for _, item := range old {
+		if item.inGrace() {
+			released = true
+			c.mu.Unlock()
+			item.endGrace()
+			c.mu.Lock()
+		}
+		if c.item[item.GetName()] == item {
+			c.removeNotInUse(item, 0, false)
+		}
+	}
+	if err == nil && fi.IsDir() {
+		c.purgeEmptyDirs(name, false)
+	}
+	return released
+}
+
+// makeRoom is _makeRoom without the lock held.
+func (c *Cache) makeRoom(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c._makeRoom(clean(name))
+}
+
 // _get gets name from the cache or creates a new one
 //
 // It returns the item and found as to whether this item was found in
@@ -573,22 +618,27 @@ func (c *Cache) toOSPathMeta(name string) string {
 //
 // must be called with mu held
 func (c *Cache) _get(name string) (item *Item, found bool) {
-	for c.moving[name] {
-		c.moved.Wait()
+	for {
+		for c.moving[name] {
+			c.moved.Wait()
+		}
+		item = c.item[name]
+		found = item != nil
+		if c._isUnsettled(name) {
+			item = &Item{c: c, name: name}
+			item.cond = sync.Cond{L: &item.mu}
+			item._unreadableMeta(errMoveUnknown)
+			return item, false
+		}
+		if found {
+			return item, true
+		}
+		if !c._makeRoom(name) {
+			item = newItem(c, name)
+			c.item[name] = item
+			return item, false
+		}
 	}
-	item = c.item[name]
-	found = item != nil
-	if c._isUnsettled(name) {
-		item = &Item{c: c, name: name}
-		item.cond = sync.Cond{L: &item.mu}
-		item._unreadableMeta(errMoveUnknown)
-		return item, false
-	}
-	if !found {
-		item = newItem(c, name)
-		c.item[name] = item
-	}
-	return item, found
 }
 
 // beginMove waits until no other move of one of the names runs. The caller has
@@ -1309,6 +1359,7 @@ func (c *Cache) DirRenameFile(name string, newName string, pause *Pause, commit 
 // rename renames the item in the cache. overwrites says that newName can be a
 // file on the remote.
 func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, pause *Pause, commit renameCommit) (err error) {
+	c.makeRoom(newName)
 	for {
 		c.mu.Lock()
 		item := c.item[name]

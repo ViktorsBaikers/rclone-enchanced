@@ -655,18 +655,21 @@ func (b *b3LogBuffer) Reset() {
 
 var (
 	b3LogSink  = &b3LogBuffer{}
-	b3LogOnce  sync.Once
 	b3LogGuard sync.Mutex
 )
 
-// b3CaptureLogs installs the test logger once and serialises capture windows.
-// Resetting the global logger per test raced with worker goroutines still
-// logging, so the sink is reset instead of the logger.
+// Setting the global logger while a goroutine of an earlier test still logs is
+// a data race, so the test logger is installed before the first test. It is also
+// the default one, which other tests put back after they used their own.
+func init() {
+	handler := slog.NewTextHandler(b3LogSink, &slog.HandlerOptions{Level: slog.LevelDebug})
+	fs.SetLogger(handler)
+	slog.SetDefault(slog.New(handler))
+}
+
+// b3CaptureLogs serialises capture windows and starts each one empty.
 func b3CaptureLogs(t *testing.T) *b3LogBuffer {
 	t.Helper()
-	b3LogOnce.Do(func() {
-		fs.SetLogger(slog.NewTextHandler(b3LogSink, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	})
 	b3LogGuard.Lock()
 	b3LogSink.Reset()
 	t.Cleanup(func() { b3LogGuard.Unlock() })

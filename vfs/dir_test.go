@@ -1093,6 +1093,28 @@ func TestDirCacheTimeZeroNewFile(t *testing.T) {
 	assert.Less(t, f.calls.Load()-before, int64(50))
 }
 
+func TestDirRenameOverDir(t *testing.T) {
+	r, vfs := newTestVFS(t)
+	features := r.Fremote.Features()
+	if features.DirMove == nil && features.Move == nil && features.Copy == nil {
+		t.Skip("can't rename directories")
+	}
+	ctx := context.Background()
+	from := r.WriteObject(ctx, "from/file", "new", t1)
+	to := r.WriteObject(ctx, "to/file", "old!", t2)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+
+	assert.Equal(t, ENOTEMPTY, root.Rename("from", "to", root))
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{from, to}, []string{"from", "to"}, r.Fremote.Precision())
+
+	_, err = root.Mkdir("empty")
+	require.NoError(t, err)
+	require.NoError(t, root.Rename("from", "empty", root))
+	from.Path = "empty/file"
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{from, to}, []string{"empty", "to"}, r.Fremote.Precision())
+}
+
 // The files that wait for their upload stay visible in a directory that is
 // moved into another one, whatever happens to that one.
 func TestDirRenameKeepsUnsentFiles(t *testing.T) {

@@ -431,6 +431,91 @@ func writeBackOfFileInUse(t *testing.T, restored bool) {
 	}
 }
 
+// A program sets the time of a file while the mount uploads it. The file still
+// arrives, with that time, also if rclone ends in between.
+func TestWriteBackOfTouchedFile(t *testing.T) {
+	for _, restarts := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restarts=%t", restarts), func(t *testing.T) {
+			s := newWrapServer(t)
+			sending := make(chan struct{})
+			goOn := sync.OnceFunc(func() { close(sending) })
+			touched := make(chan struct{})
+			s.onPart = func(_, _ int) {
+				goOn()
+				<-touched
+			}
+			v, restart := writeBackMount(t, s, func() {})
+			s.loseDone, s.dropDone = nil, nil
+			data := bytes.Repeat([]byte("film"), tdhash.BlockSize/2)
+			require.NoError(t, v.WriteFile("film", data, 0o600))
+			<-sending
+			want := time.Unix(2000, 0)
+			require.NoError(t, v.Chtimes("film", want, want))
+			close(touched)
+			if restarts {
+				v = restart()
+			}
+			s.eventually("film", data)
+			require.Eventually(t, func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return s.at("film").ModTime.Equal(want)
+			}, 5*time.Second, 20*time.Millisecond)
+			fi, err := v.Stat("film")
+			require.NoError(t, err)
+			assert.Equal(t, want.Unix(), fi.ModTime().Unix())
+		})
+	}
+}
+
+// A folder is renamed over an empty one while the mount uploads a file in it.
+// It stays the same folder on the server, with its shares, not a merged copy.
+func TestWriteBackOfFolderOverEmptyOne(t *testing.T) {
+	s := newWrapServer(t)
+	sending, renamed := make(chan struct{}), make(chan struct{})
+	goOn := sync.OnceFunc(func() { close(sending) })
+	s.onPart = func(_, _ int) {
+		goOn()
+		<-renamed
+	}
+	v, _ := writeBackMount(t, s, func() {})
+	s.loseDone = nil
+	require.NoError(t, v.Mkdir("from", 0o700))
+	require.NoError(t, v.Mkdir("to", 0o700))
+	data := bytes.Repeat([]byte("film"), tdhash.BlockSize/2)
+	require.NoError(t, v.WriteFile("from/film", data, 0o600))
+	<-sending
+	s.mu.Lock()
+	id := s.at("from").Id
+	s.mu.Unlock()
+	require.NoError(t, v.Rename("from", "to"))
+	close(renamed)
+	_, err := v.Stat("to/film")
+	require.NoError(t, err)
+	s.eventually("to/film", data)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Equal(t, id, s.at("to").Id)
+}
+
+// A film is replaced on the server just after a program closed it. The next
+// program gets the new one, although the mount still has the old one at hand.
+func TestReadOfReplacedFile(t *testing.T) {
+	s := newWrapServer(t)
+	v, _ := writeBackMount(t, s, func() {})
+	for i, data := range [][]byte{bytes.Repeat([]byte("old"), 100_000), []byte("new"), bytes.Repeat([]byte("third"), 100_000)} {
+		s.mu.Lock()
+		s.store("", "film", time.Unix(int64(1000+i), 0), data)
+		s.mu.Unlock()
+		root, err := v.Root()
+		require.NoError(t, err)
+		root.ForgetAll()
+		got, err := v.ReadFile("film")
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(data, got), "version %d", i)
+	}
+}
+
 // One file is written again at random moments with the same size and time, by a
 // mount that restarts, on a server that loses requests and answers. Whatever
 // happens, the last content arrives, after the older ones, and replaces them.

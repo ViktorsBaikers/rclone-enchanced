@@ -16,6 +16,8 @@ import (
 	_ "github.com/rclone/rclone/backend/local" // import the local backend
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
@@ -887,4 +889,87 @@ func TestCacheDirRenameLateName(t *testing.T) {
 	size, err := now.GetSize()
 	require.NoError(t, err)
 	require.Equal(t, int64(12), size)
+}
+
+// A file and a folder change places under one name, on the remote or here.
+func TestCacheFileAndFolderChangePlaces(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.HandleCaching = 0
+	opt.WriteBack = fs.Duration(time.Hour)
+	_, c := newTestCacheOpt(t, opt)
+	write := func(name, contents string) error {
+		item, err := c.OpenHandle(c.HandleItem(name, nil, true), func() fs.Object { return nil }, nil)
+		if err != nil {
+			return err
+		}
+		_, err = item.WriteAt([]byte(contents), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		c.ReleaseHandle(item)
+		return nil
+	}
+	clean := func(name string) {
+		item := c.Item(name)
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		item.info.Dirty = false
+	}
+
+	require.NoError(t, write("a/b/file", "in a folder"))
+	assert.Error(t, write("a", "unsent changes stay"))
+	assertPathExist(t, c.toOSPath("a/b/file"))
+	assert.True(t, c.Remove("a") || !c.has("a"))
+	clean("a/b/file")
+	require.NoError(t, write("a", "now a file"))
+	assert.False(t, c.has("a/b/file"))
+
+	clean("a")
+	require.NoError(t, write("a/b/file", "a folder again"))
+	assert.False(t, c.has("a"))
+
+	require.NoError(t, write("old", "renamed"))
+	clean("a/b/file")
+	require.NoError(t, c.Rename("old", "a", nil))
+	assert.Equal(t, int64(7), assertPathExist(t, c.toOSPath("a")).Size())
+
+	require.NoError(t, write("moved/file", "unsent"))
+	for _, record := range []func(*Pause) error{
+		func(pause *Pause) error {
+			return pause.RecordMove("moved/file", "a/file", object.NewMemoryObject("moved/file", time.Now(), []byte("unsent")), false)
+		},
+		func(pause *Pause) error { return pause.RecordDirMove("moved", "a/moved") },
+	} {
+		clean("a")
+		pause := c.PauseUploads("moved/file")
+		assert.NoError(t, record(pause))
+		pause.dropRecord()
+		pause.Resume()
+		assert.False(t, c.has("a"))
+		require.NoError(t, write("a", "a file again"))
+	}
+}
+
+// The same for what was read just before, which is still open in the grace period.
+func TestCacheFileAndFolderChangePlacesInGracePeriod(t *testing.T) {
+	r, c := newItemTestCacheHandleCaching(t, time.Minute)
+	read := func(name string) {
+		contents, obj, item := newFile(t, r, c, name)
+		require.NoError(t, item.Open(obj))
+		buf := make([]byte, len(contents))
+		_, err := item.ReadAt(buf, 0)
+		require.NoError(t, err)
+		assert.Equal(t, contents, string(buf))
+		require.NoError(t, item.Close(nil))
+	}
+	read("a/b/file")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	read("a")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	read("a/b/file")
+	read("other")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	require.NoError(t, c.Rename("other", "a", nil))
+	assert.False(t, c.has("a/b/file"))
+	assertPathExist(t, c.toOSPath("a"))
 }
