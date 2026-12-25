@@ -322,6 +322,9 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			existingParent = err == nil
 			if errors.Is(err, fs.ErrorDirNotFound) {
 				leaf, directoryID, err = o.fs.dirCache.FindPath(ctx, remote, true)
+				if err == nil && admission.store != nil { // a mount makes each folder at once
+					fs.Logf(remote, "the folder %q was not on the remote any more, so it was made again for this file", path.Dir(path.Join(o.fs.root, remote)))
+				}
 			}
 			return err
 		})
@@ -372,12 +375,17 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			if err := o.restartUpload(ctx, admission, selected.uploadID, why); err != nil {
 				return nil, err
 			}
+		case admission.foreign && errors.Is(err, errSessionMissing):
+			return nil, errAdmissionOutdated
 		case admission.store != nil && errors.Is(err, errSessionMissing):
 			// A command holds the file until it ends; the journal of a mount would
 			// hold it for ever.
 			info, err := o.presentUpload(ctx, selected.uploadID, *request, leaf, directoryID)
 			if err != nil {
-				return nil, o.folderGone(admission, remote, "not_found", err)
+				if apiErrorCode(err) == "not_found" {
+					err = o.folderGone(remote, err)
+				}
+				return nil, err
 			}
 			if info != nil {
 				info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
@@ -390,8 +398,12 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			if err := o.restartUpload(ctx, admission, selected.uploadID, "has ended"); err != nil {
 				return nil, err
 			}
+		case admission.store != nil && err == errAdmissionConflict: // the session has other data than its request
+			return nil, errAdmissionOutdated
+		case admission.store != nil && apiErrorCode(err) == "upload_parent_unavailable":
+			return nil, o.folderLost(ctx, remote, directoryID, true, err)
 		default:
-			return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
+			return nil, err
 		}
 		selected, fresh = admission.snapshot(), true
 		request = selected.request
@@ -421,10 +433,17 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			fs.Logf(o.fs, "upload session has ended before it was used: a new session begins")
 			return nil, fserrors.RetryError(err)
 		}
-		if fresh && refusedOutright(err, attempts) {
+		refused := fresh && refusedOutright(err, attempts)
+		if refused {
 			admission.finish(false)
 		}
-		return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
+		switch code := apiErrorCode(err); {
+		case admission.store != nil && (refused && code == "not_found" || code == "upload_parent_unavailable"):
+			// If the server knows the request, its session has no part and never gets
+			// one, as nobody knows its name, also if the folder was restored.
+			err = o.folderLost(ctx, remote, directoryID, code != "not_found", err)
+		}
+		return nil, err
 	}
 	if err := admission.SelectUploadID(ctx, session.ID); err != nil {
 		return nil, err
@@ -451,13 +470,37 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 	return info, err
 }
 
-// folderGone names the folder of remote in err if err has the code that says it
-// is deleted. The journal of a mount keeps the id of that folder, so the file is
-// not sent to a new one of the same name either.
-func (o *Object) folderGone(admission *uploadAdmission, remote, code string, err error) error {
-	if status := (*apiError)(nil); admission.store == nil || !errors.As(err, &status) || status.Code != code {
+// folderLost returns the error for a stored request whose folder, directoryID, is
+// deleted on the server. A mount sends the file in a new request, which makes
+// the folder again, unless that is the root folder of this remote. session
+// reports that the request has a session; the mount ends it first, and so the
+// server tells whether it has stored the file.
+func (o *Object) folderLost(ctx context.Context, remote, directoryID string, session bool, err error) error {
+	dir, isRoot := path.Dir(remote), false
+	if dir == "." {
+		dir, isRoot = "", true
+	}
+	pathErr := o.fs.retryNamespace(ctx, func() (err error) {
+		if isRoot {
+			_, err = o.fs.dirCache.RootID(ctx, false)
+			return err
+		}
+		return o.fs.refreshPath(ctx, dir)
+	})
+	id, _ := o.fs.dirCache.Get(dir)
+	switch {
+	case errors.Is(pathErr, fs.ErrorDirNotFound), pathErr == nil && (session || id != directoryID):
+		return errAdmissionOutdated
+	case pathErr == nil && !isRoot: // it is there, so err has another cause
 		return err
 	}
+	return o.folderGone(remote, err)
+}
+
+// folderGone names the folder of remote in err, which says that it is deleted.
+// The journal of a mount keeps the id of that folder, so the file is not sent to
+// a new one of the same name either.
+func (o *Object) folderGone(remote string, err error) error {
 	return fmt.Errorf("the folder %q of this file was deleted on the server: restart rclone, then move the file to another folder of the mount, or write it again: %w",
 		path.Dir(path.Join(o.fs.root, remote)), err)
 }

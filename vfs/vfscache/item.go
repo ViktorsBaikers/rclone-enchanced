@@ -1,6 +1,7 @@
 package vfscache
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -114,6 +115,7 @@ type Item struct {
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
 	syncErr           error        // the last failure to sync the data, for the next fsync of a program
+	syncFailed        bool         // a sync of the data failed, and the next one says nothing about what was lost then
 	savedInfo         *Info        // what the metadata of a changed file on the disk is
 	savedSynced       bool         // whether a power cut leaves savedInfo there
 	loadedInfo        *Info        // what it was at the start, until the first save
@@ -124,6 +126,10 @@ type Item struct {
 	disk              sync.RWMutex // read locked by saveRead and downloads while they write without mu, see _waitDisk
 	savingRead        bool         // saveRead is at work
 	cuts              int64        // number of times the size of the file was set
+	heldSize          string       // of the file when it was found cut off, until that is over
+	saidHeld          bool         // said that a write did not end that
+	filled            int64        // zeros of such a file that a program has replaced since
+	wrote             bool         // a program has written to the file since it was cut to nothing
 }
 
 // Info is persisted to backing store
@@ -138,6 +144,8 @@ type Info struct {
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
+	CutAt            int64           `json:",omitempty"` // size of the file then, without zeros added since, or -1 if parts were missing, see _rewritten. Without CutOff it is an edit in place, see _isCutOff
+	Lost             bool            `json:",omitempty"` // the missing parts can have been written, and the machine has lost them
 	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
@@ -214,9 +222,10 @@ func (info *Info) clean() {
 }
 
 var (
-	errCutOff   = errors.New("vfs cache: rclone or the machine stopped before this file was written in full")
-	errUnlinked = errors.New("vfs cache: file was removed or replaced before this handle used it")
-	errStale    = errors.New("vfs cache: file was replaced on the remote while it was open")
+	errCutOff           = errors.New("vfs cache: rclone or the machine stopped before this file was written in full")
+	errHeldCutOff error = &writeback.HeldError{Reason: errCutOff.Error()}
+	errUnlinked         = errors.New("vfs cache: file was removed or replaced before this handle used it")
+	errStale            = errors.New("vfs cache: file was replaced on the remote while it was open")
 )
 
 // fsync is replaced in tests.
@@ -281,7 +290,6 @@ func newItem(c *Cache, name string) (item *Item) {
 	}
 
 	// The close sets the time of the data file to ModTime.
-	leftOut := false
 	later := statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(cmp.Or(item.info.Changed, item.info.ATime))
 	if !guarded && item.info.Dirty && item.info.Fingerprint == "" {
 		// It never had a remote version, so all that is in the file was written
@@ -294,6 +302,9 @@ func newItem(c *Cache, name string) (item *Item) {
 		if !guarded && err == nil && item.info.Dirty && fi.Size() < item.info.Size {
 			err = &shortDataError{size: fi.Size(), recorded: item.info.Size}
 		}
+		if item.info.CutAt != 0 && fi.Size() > item.info.Size {
+			item.info.Unclosed = true // a kill came before CutAt was saved
+		}
 		item.info.Size = fi.Size()
 		recorded := item.info.Rs
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: fi.Size()})
@@ -304,7 +315,7 @@ func newItem(c *Cache, name string) (item *Item) {
 			}
 			unsynced := rebooted && (synced.IsZero() || changeTime(fi).After(synced))
 			if end == 0 || item.info.Legacy || item.info.CutOff {
-				leftOut = item._checkCutOff(osPath, fi, recorded, later, unsynced)
+				item._checkCutOff(osPath, fi, recorded, later, rebooted, unsynced)
 			}
 			if item.info.CutOff {
 				// What is missing stays so.
@@ -316,7 +327,7 @@ func newItem(c *Cache, name string) (item *Item) {
 				size := item.info.Size
 				item.info.SourceEnd = &size
 				if size == 0 { // a program was writing it anew
-					item._checkCutOff(osPath, fi, recorded, later, unsynced)
+					item._checkCutOff(osPath, fi, recorded, later, rebooted, unsynced)
 				}
 			}
 		}
@@ -350,6 +361,7 @@ func newItem(c *Cache, name string) (item *Item) {
 		if end, _ := item._sourceEnd(); item._isCutOff() {
 			item.loadedInfo = nil // the close changes the time of the data
 			if !item.info.CutOff {
+				item.info.CutAt = item.info.Size
 				item._logCutOff()
 			}
 		} else if later && (rebooted || item.info.Legacy) {
@@ -358,8 +370,6 @@ func newItem(c *Cache, name string) (item *Item) {
 		} else if fromOlder && end > 0 && item.info.SourceEnd == nil {
 			fs.Logf(name, "vfs cache: rclone 1.76.1 changed this file (%v): if a program was editing it in place when rclone stopped, it has only a part of the changes, so compare it after the upload", fs.SizeSuffix(fi.Size()))
 			item.loadedInfo = nil
-		} else if leftOut {
-			item.loadedInfo = nil // it was seen in times that a start changes
 		}
 		if item.info.Changed.After(now) {
 			item.info.Changed = now // the clock was wrong, or is
@@ -371,13 +381,14 @@ func newItem(c *Cache, name string) (item *Item) {
 // _checkCutOff looks for a file that rclone or the machine stopped in the middle
 // of writing, as far as the disk tells. An upload would only do harm, so it is not
 // sent until a program has written it again. later says that its data is younger
-// than its metadata, and unsynced that the machine has started since and nothing
-// says that the data was on the disk. recorded are the parts in the metadata, also
-// those behind the end of the file. It reports whether parts are missing that a
-// program left out.
+// than its metadata, rebooted that the machine has started since, and unsynced that
+// nothing says that the data was on the disk then. recorded are the parts in the
+// metadata, also those behind the end of the file. A program can have left out the
+// missing parts, but without a sync nothing tells that from a power cut: a start
+// changes the times of all files here.
 //
 // Call with the lock held.
-func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, unsynced bool) (leftOut bool) {
+func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, rebooted, unsynced bool) {
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
@@ -391,7 +402,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 		beyond = len(recorded) > 0 && recorded[len(recorded)-1].End() > info.Size
 	}
 	if !unclosed && !beyond && !gap && !info.CutOff && !unsynced {
-		return false
+		return
 	}
 	fd, err := os.Open(osPath)
 	if err == nil {
@@ -407,8 +418,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 				fs.Logf(nil, "vfs cache: the file system of the cache does not tell which data a power cut has cost, so files that are not uploaded yet are uploaded without this check")
 			})
 		} else if missing {
-			leftOut = item.c.writtenLongBefore(fi)
-			unclosed = unclosed || !leftOut
+			unclosed = true
 		}
 		// It also records too much if a file was made longer, which leaves a hole at the end.
 		gap = gap || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
@@ -417,14 +427,20 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 		}
 		unclosed = unclosed || gap && end == 0
 		if err == nil && (unclosed || info.CutOff) {
+			if info.CutAt == 0 || info.Unclosed { // else it was closed since then
+				info.CutAt = info.Size
+				if !found.Present(ranges.Range{Pos: 0, Size: info.Size}) {
+					info.CutAt = -1
+				}
+			}
 			info.CutOff, info.Rs = true, found
+			info.Lost = info.Lost || info.Legacy || rebooted
 			item._logCutOff()
 		}
 	}
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to look for missing parts: %v", err)
 	}
-	return leftOut
 }
 
 // _isCutOff reports whether a stop cut off the last writing of the file, which holds
@@ -433,7 +449,83 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 //
 // Call with the lock held.
 func (item *Item) _isCutOff() bool {
-	return item.info.CutOff || item.info.Unclosed && !item.modified && !item.guardActive
+	return item.info.CutOff || (item.info.CutAt != 0 || item.info.Unclosed && !item.modified) && !item.guardActive
+}
+
+// cutOffReason returns why the file is held if it was cut off, or "".
+func (item *Item) cutOffReason() string {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if !item._isCutOff() {
+		return ""
+	}
+	return errCutOff.Error()
+}
+
+// minFilled is more than the zeros that files have as room for tags, and than a tag
+// at the end.
+const minFilled = 1 << 20
+
+// _rewritten reports whether a program has written a file that was cut off again: the
+// parts that were missing are there, or it is longer than it was by minFilled. A cut
+// to nothing takes CutAt back. Some programs write zeros first where the data will be,
+// so what is missing can be zeros too. Other writes, as of a tag, do not make it
+// complete, and nothing but that cut does for an edit in place, which can be a mix of
+// two files however long it gets.
+//
+// Call with the lock held.
+func (item *Item) _rewritten() bool {
+	size, cutAt := item.info.Size, item.info.CutAt
+	if !item.info.CutOff || !item._present() {
+		return false
+	}
+	return cutAt <= 0 && size > cutAt || size-cutAt >= minFilled || item.filled >= minFilled
+}
+
+// _leftZeros is called when the file gets longer by the zeros from pos to end. In a
+// file with CutOff they are missing parts, as it was not written in full before.
+//
+// Call with the lock held.
+func (item *Item) _leftZeros(pos, end int64) {
+	if !item.info.CutOff || item.info.CutAt == 0 && item.wrote { // or a program left them out in a new copy
+		item._written(pos, end-pos)
+	}
+}
+
+// fillsZeros reports whether b replaces nothing but zeros in the file.
+func (item *Item) fillsZeros(b []byte, off int64) bool {
+	old := make([]byte, len(b))
+	n, _ := item.fd.ReadAt(old, off)
+	zeros := make([]byte, len(b))
+	return n == len(b) && bytes.Equal(old, zeros) && !bytes.Equal(b, zeros)
+}
+
+// _cutOffAdvice says how the file gets to the remote. A copy in the mount fails where
+// parts are missing.
+//
+// Call with the lock held.
+func (item *Item) _cutOffAdvice() string {
+	advice := "copy it again, or if you know that it is complete, "
+	if item.info.CutOff && !item._present() {
+		return advice + fmt.Sprintf("copy %q to a place outside of the mount, and that copy over this file", item.c.toOSPath(item.name))
+	}
+	return advice + "copy it to another name and move that over it"
+}
+
+// _logWritten says what the writes to a file that was cut off have led to.
+//
+// Call with the lock held.
+func (item *Item) _logWritten() {
+	size := fs.SizeSuffix(item.info.Size)
+	if item.heldSize == "" {
+		return
+	} else if !item._isCutOff() {
+		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has gone on with it or written it again, so it is uploaded (%v)", item.heldSize, size)
+		item.heldSize = ""
+	} else if !item.saidHeld {
+		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not show that it is complete, so it is still not uploaded (%v): %s", item.heldSize, size, item._cutOffAdvice())
+		item.saidHeld = true
+	}
 }
 
 // _logCutOff says why the file is not uploaded.
@@ -441,6 +533,7 @@ func (item *Item) _isCutOff() bool {
 // Call with the lock held.
 func (item *Item) _logCutOff() {
 	size, missing := item.info.Size, ""
+	item.heldSize, item.saidHeld, item.filled = fs.SizeSuffix(size).String(), false, 0
 	for _, part := range item.info.Rs.FindAll(ranges.Range{Pos: 0, Size: size}) {
 		if len(missing) > 200 {
 			missing += " and more"
@@ -449,12 +542,15 @@ func (item *Item) _logCutOff() {
 			missing += fmt.Sprintf(", bytes %d to %d are missing", part.R.Pos, part.R.End()-1)
 		}
 	}
-	deleted := ""
+	deleted := "; if the remote has a file with this name, deleting this one here also deletes that one"
 	if item.info.Fingerprint != "" {
 		missing += ", the remote keeps the version before it"
 		deleted = "; deleting it here also deletes the version on the remote"
 	}
-	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): copy it again%s", fs.SizeSuffix(size), missing, deleted)
+	if !item.info.CutOff {
+		deleted += "; a program was changing it in place, so its size does not show whether it is complete"
+	}
+	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): %s%s", fs.SizeSuffix(size), missing, item._cutOffAdvice(), deleted)
 }
 
 // _dataMissing drops an unguarded dirty item whose data file is gone: there is
@@ -511,7 +607,7 @@ var cutOffMark = ranges.Range{Pos: -1}
 // but rclone 1.76.1 keeps the part until the file is cut to nothing, and the ones
 // that know MutationMarker keep that until the file is written.
 func (info *Info) addMarks() {
-	if (info.CutOff || info.Unclosed) && len(info.UploadGuard) == 0 {
+	if (info.CutOff || info.Unclosed || info.CutAt != 0) && len(info.UploadGuard) == 0 {
 		info.Rs = append(ranges.Ranges{cutOffMark}, info.Rs...)
 		info.MutationMarker = mutationMarkerPending
 	}
@@ -526,7 +622,7 @@ func (info *Info) readMarks() {
 	if len(info.Rs) > 0 && info.Rs[0] == cutOffMark {
 		marked, info.Rs = true, info.Rs[1:]
 	}
-	info.Unclosed = info.Unclosed || marked && info.Dirty && !info.CutOff
+	info.Unclosed = info.Unclosed || marked && info.Dirty && !info.CutOff && info.CutAt == 0
 }
 
 func (info *Info) read(osPathMeta string) (exists bool, err error) {
@@ -650,6 +746,7 @@ func (item *Item) _fsync(release bool) (err error) {
 			item.synced = max(item.synced, changes)
 			return nil
 		} else if !errors.Is(err, os.ErrClosed) { // which is a close meanwhile
+			item.syncFailed = true
 			item.syncErr = fmt.Errorf("vfs cache item: failed to sync data: %w", err)
 			return item.syncErr
 		}
@@ -699,24 +796,38 @@ func (item *Item) _saveSynced(sync bool) (err error) {
 //
 // call with the lock held
 func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
-	err = item.c.withReserve(func() error {
-		tmp, err = item._writeInfoOnce(info, sync)
-		return err
-	})
-	return tmp, err
+	return item._infoWriter(info, sync)()
 }
 
+// _infoWriter returns _writeInfo for a call without the lock.
+//
 // call with the lock held
-func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
+func (item *Item) _infoWriter(info Info, sync bool) func() (string, error) {
 	info.Run = item.c.run
 	info.addMarks()
-	if !item._unsynced() {
+	if !item._unsynced() && !item.syncFailed {
 		info.Synced = time.Now()
 	}
-	if err = createDir(item.c.metaTmp); err != nil {
+	// An open file without contents has none to lose, and each start can
+	// hold up all who create files until the file system has committed.
+	start := item.fd == nil || info.Size > 0 || item._replacesRemote()
+	c := item.c
+	return func() (tmp string, err error) {
+		err = c.withReserve(func() error {
+			tmp, err = c.writeInfo(info, sync, start)
+			return err
+		})
+		return tmp, err
+	}
+}
+
+// writeInfo writes info to a temporary file. Without sync, start makes the disk
+// begin with it.
+func (c *Cache) writeInfo(info Info, sync, start bool) (tmp string, err error) {
+	if err = createDir(c.metaTmp); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
 	}
-	out, err := os.CreateTemp(item.c.metaTmp, ".admission-*")
+	out, err := os.CreateTemp(c.metaTmp, ".admission-*")
 	if err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to write metadata: %w", err)
 	}
@@ -735,9 +846,7 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 		if err = fsync(out); err != nil {
 			return "", fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
 		}
-	} else if item.fd == nil || info.Size > 0 || item._replacesRemote() {
-		// An open file without contents has none to lose, and each start can
-		// hold up all who create files until the file system has committed.
+	} else if start {
 		startWrite(out)
 	}
 	if err = out.Close(); err != nil {
@@ -841,10 +950,10 @@ func (item *Item) Flush() {
 	if !item.info.Unclosed || !item.info.Dirty || !item.modified || item.guardActive {
 		return
 	}
-	if item.info.CutOff && item._present() { // it was written again
-		item.info.Unclosed, item.info.CutOff = false, false
+	if cutOff, cutAt, lost := item.info.CutOff, item.info.CutAt, item.info.Lost; (cutOff || cutAt != 0) && item._rewritten() {
+		item.info.Unclosed, item.info.CutOff, item.info.CutAt, item.info.Lost = false, false, 0, false
 		if item._save() != nil {
-			item.info.Unclosed, item.info.CutOff = true, true
+			item.info.Unclosed, item.info.CutOff, item.info.CutAt, item.info.Lost = true, cutOff, cutAt, lost
 		}
 	} else if item._append(appended{Closed: true}) == nil {
 		item.info.Unclosed = false
@@ -1038,6 +1147,7 @@ func (item *Item) Truncate(size int64) (err error) {
 	// start, so the metadata gets the new size first. The ranges follow later,
 	// as the end stays cached until the file is cut.
 	shrink, unclosed := size < oldSize && !item.guardActive, item.info.Unclosed
+	missing := item.info.CutAt < 0 && !item._present()
 	if shrink {
 		item.info.Size, item.info.Unclosed = size, true
 		item.shrinking = true
@@ -1068,6 +1178,10 @@ func (item *Item) Truncate(size int64) (err error) {
 	}
 
 	changed := true
+	if size == 0 {
+		item.info.CutOff = item.info.CutOff || item.info.CutAt != 0
+		item.info.CutAt, item.info.Lost, item.wrote = 0, false, false
+	}
 	if end, ok := item._sourceEnd(); !item.guardActive && (!ok || size < end) {
 		item.info.SourceEnd = &size
 	}
@@ -1075,11 +1189,14 @@ func (item *Item) Truncate(size int64) (err error) {
 		// Truncate extends the file in which case all new bytes are
 		// read as zeros. In this case we must show we have written to
 		// the new parts of the file.
-		item._written(oldSize, size-oldSize)
+		item._leftZeros(oldSize, size)
 		item.changed = ranges.Range{Pos: oldSize, Size: size - oldSize}
 	} else if size < oldSize {
 		// Truncate shrinks the file so clip the downloaded ranges
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: size})
+		if missing && size > 0 && item._present() {
+			item.info.CutAt = size // what was missing is cut off, not written
+		}
 	} else {
 		changed = item.o == nil
 	}
@@ -1435,7 +1552,15 @@ func (nameTakenError) UploadConflict() bool { return true }
 // the new remote object. objOld is the old object if known.
 //
 // Call with lock held
-func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
+func (item *Item) _store(ctx context.Context, storeFn StoreFn) error {
+	err := item._storeOnce(ctx, storeFn)
+	if errors.Is(err, errAdmissionRenewed) {
+		err = item._storeOnce(ctx, storeFn)
+	}
+	return err
+}
+
+func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
 
 	if item.unlinked {
@@ -1556,12 +1681,15 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		ci.NameTransform = nil
 	}
 	name := item.name
-	if state, _ := item._admissionStateLocked(); item.info.Conflict && state.RequestKey == "" {
-		// A rename has dropped the request which the remote refused.
-		unlockMutexForCall(&item.mu, func() { _, err = item.c.fremote.NewObject(ctx, name) })
-		if err == nil {
+	if state, _ := item._admissionStateLocked(); item.info.Conflict {
+		// A rename has dropped the request which the remote refused, or the other
+		// file is still there, unless it is what an upload of this one has stored.
+		var there fs.Object
+		unlockMutexForCall(&item.mu, func() { there, err = item.c.fremote.NewObject(ctx, name) })
+		if err == nil && (state.RequestKey == "" || there.Size() != cacheObj.Size() ||
+			there.ModTime(ctx).Sub(cacheObj.ModTime(ctx)).Abs() > item.c.fremote.Precision()) {
 			return nameTakenError{}
-		} else if !errors.Is(err, fs.ErrorObjectNotFound) {
+		} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
 			return fmt.Errorf("vfs cache: failed to look for another file with this name: %w", err)
 		} else if err = current(); err != nil {
 			return err
@@ -1590,6 +1718,9 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 	if err := current(); err != nil {
 		return err
+	}
+	if errors.Is(err, fs.ErrUploadAdmissionOutdated) && !item.guardActive {
+		return cmp.Or(item._renewAdmission(ctx), errAdmissionRenewed)
 	}
 	if err != nil {
 		if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
@@ -1790,6 +1921,7 @@ func (item *Item) saveRead() {
 	info.Rs = slices.Clone(info.Rs)
 	item.savedInfo, item.loadedInfo, item.savedRead = nil, nil, info.Rs.Size()
 	item.savingRead = true
+	write := item._infoWriter(info, false)
 	item.disk.RLock()
 	var err error
 	defer func() {
@@ -1799,7 +1931,7 @@ func (item *Item) saveRead() {
 	unlockMutexForCall(&item.mu, func() {
 		defer item.disk.RUnlock()
 		var tmp string
-		if tmp, err = item._writeInfo(info, false); err == nil {
+		if tmp, err = write(); err == nil {
 			if err = os.Rename(tmp, osPathMeta); err != nil {
 				err = errors.Join(err, os.Remove(tmp))
 			}
@@ -1927,7 +2059,10 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	}
 	if item.modified {
 		item.info.Unclosed = false
-		item.info.CutOff = item.info.CutOff && !item._present()
+		if item._rewritten() {
+			item.info.CutOff, item.info.CutAt, item.info.Lost = false, 0, false
+		}
+		item._logWritten()
 	}
 	closed()
 
@@ -2043,7 +2178,7 @@ func (item *Item) reload(ctx context.Context) error {
 	if _, aware := item.c.fremote.(fs.UploadAdmissionChecker); aware {
 		state, err := store.LoadUploadAdmission(ctx)
 		if err != nil {
-			return fmt.Errorf("reload: upload journal is unavailable: %w", err)
+			return errors.Join(fmt.Errorf("reload: upload journal is unavailable: %w", err), item.addVirtual())
 		}
 		item.mu.Lock()
 		begun = state.RequestKey != ""
@@ -2057,6 +2192,15 @@ func (item *Item) reload(ctx context.Context) error {
 		sourceRemote := cacheObj.Remote()
 		lookupCtx := fs.WithUploadAdmissionDiscovery(ctx, cacheObj.Fs(), &sourceRemote)
 		obj, lookupErr = item.c.fremote.NewObject(lookupCtx, name)
+		if errors.Is(lookupErr, fs.ErrUploadAdmissionOutdated) {
+			item.mu.Lock()
+			err := item._renewAdmission(ctx)
+			item.mu.Unlock()
+			if err == nil {
+				return item.reload(ctx)
+			}
+			lookupErr = &fs.UploadAdmissionError{Err: err}
+		}
 		if lookupErr != nil && (fs.IsUploadAdmissionError(lookupErr) || !errors.Is(lookupErr, fs.ErrorObjectNotFound)) {
 			if proceed, err := item.lookupFailed(ctx, lookupErr); !proceed {
 				return err
@@ -2067,7 +2211,7 @@ func (item *Item) reload(ctx context.Context) error {
 	item.mu.Lock()
 	renamed := item.name != name
 	if !renamed && !begun && obj != nil {
-		item._checkNewer(obj)
+		item._checkNewer(obj, false)
 	}
 	if obj != nil || errors.Is(lookupErr, fs.ErrorObjectNotFound) {
 		item.compared = time.Now()
@@ -2092,7 +2236,7 @@ func (item *Item) reload(ctx context.Context) error {
 	// close the file to execute the writeback if needed
 	err = item.Close(nil)
 	if err != nil {
-		return err
+		return errors.Join(err, item.addVirtual()) // without write-back this was the upload
 	}
 	item.mu.Lock()
 	id := item.writeBackID
@@ -2102,10 +2246,11 @@ func (item *Item) reload(ctx context.Context) error {
 }
 
 // _checkNewer holds the upload of a file which waited while rclone did not run if
-// someone else has stored o since, which is a later version.
+// someone else has stored o since, which is a later version. sent says that an
+// upload of this file has begun, so that o is not one which the file replaced.
 //
 // Call with the lock held.
-func (item *Item) _checkNewer(o fs.Object) {
+func (item *Item) _checkNewer(o fs.Object, sent bool) {
 	f, ctx := item.c.fremote, item.c.ctx
 	if item.info.Legacy && item.info.Size == 0 && o.Size() > 0 {
 		// After a hard stop rclone 1.76.1 leaves the same as of a file which was emptied.
@@ -2119,13 +2264,13 @@ func (item *Item) _checkNewer(o fs.Object) {
 	}
 	// Without a fingerprint a rename can have put the file over this version, and
 	// only what is known of the time of the last start tells more.
-	replaced := item.info.Fingerprint == "" && item.info.Legacy ||
+	replaced := item.info.Fingerprint == "" && (item.info.Legacy || sent) ||
 		item.info.Fingerprint != "" && !sameVersion(item.info.Fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
 	if replaced && o.ModTime(ctx).After(last.Add(f.Precision())) {
 		item.info.Conflict = true
 	}
 	if item.info.Conflict {
-		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and then restart rclone",
+		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and it is uploaded within 5 minutes",
 			fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
 	}
 }
@@ -2153,7 +2298,7 @@ func (item *Item) _compareWithRemote(ctx context.Context) (o fs.Object, err erro
 	} else if !item.waited || item.name != name {
 		return nil, errors.New("vfs cache: file was changed or renamed meanwhile")
 	}
-	item._checkNewer(o)
+	item._checkNewer(o, false)
 	if item.info.CutOff {
 		return nil, item._save()
 	} else if item.info.Conflict {
@@ -2230,7 +2375,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 			if item.info.Dirty && !item.guardActive {
 				item.info.SourceEnd = new(int64) // a file made here
 			}
-			item.info.Fingerprint = remoteFingerprint
+			if state, _ := item._admissionStateLocked(); !item.info.Dirty || item.guardActive || state.RequestKey == "" {
+				item.info.Fingerprint = remoteFingerprint
+			} // else o can be newer than the upload that has begun, which _renewAdmission has to find out
 		}
 		if item.guardActive && item.info.Dirty {
 			// A dirty guarded generation owns its backing bytes and identity.
@@ -2704,10 +2851,10 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		size = item.info.Size - offset
 	}
 	if r := (ranges.Range{Pos: offset, Size: size}); item.info.CutOff {
-		if size > 0 && !item.info.Rs.Present(r) {
+		if size > 0 && item.info.Lost && !item.info.Rs.Present(r) {
 			return errCutOff
 		}
-		return nil // the remote never had any of it
+		return nil // the remote never had any of it, and what no program wrote are zeros
 	}
 	// Check to see if we are about to request data beyond of the size of
 	// the remote object. This can happen if the the cached range metadata
@@ -2989,8 +3136,11 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 	}
 	item._waitDisk()
 	item.writing = ranges.Range{Pos: off, Size: int64(len(b))}
+	cutOff := item.info.CutOff
 	item.mu.Unlock()
 	// Do the writing with Item.mu unlocked
+	fills := cutOff && item.fillsZeros(b, off)
+	zeros := cutOff && bytes.Count(b, []byte{0}) == len(b)
 	n, err = item.fd.WriteAt(b, off)
 	if err == nil && n != len(b) {
 		err = fmt.Errorf("short write: tried to write %d but only %d written", len(b), n)
@@ -2998,14 +3148,21 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 	item.mu.Lock()
 	item.changes++
 	if n > 0 {
+		if fills {
+			item.filled += int64(n)
+		}
 		start, end := min(off, item.info.Size), off+int64(n)
 		item.changed = ranges.Range{Pos: start, Size: end - start}
 		item._written(off, int64(n))
 		// Writing off the end of the file so need to make some
 		// zeroes.  we do this by showing that we have written to the
 		// new parts of the file.
+		item.wrote = true
 		if off > item.info.Size {
-			item._written(item.info.Size, off-item.info.Size)
+			item._leftZeros(item.info.Size, off)
+		}
+		if cutAt := item.info.CutAt; zeros && cutAt > 0 {
+			item.info.CutAt += max(0, end-max(off, item.info.Size, cutAt))
 		}
 		// Update size
 		if end > item.info.Size {

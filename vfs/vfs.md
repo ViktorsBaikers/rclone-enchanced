@@ -109,6 +109,12 @@ seconds. If rclone is quit or dies with files that haven't been
 uploaded, these will be uploaded next time rclone is run with the same
 flags.
 
+A file that a program was still writing when rclone or the machine stopped is
+not uploaded, as it could replace a good version on the remote. The mount shows
+it, and each start logs an error which says how to get it uploaded: copy it
+again, or if it is complete, copy it to another name and move that over it.
+Deleting it in the mount also deletes the file with this name on the remote.
+
 If using `--vfs-cache-max-size` or `--vfs-cache-min-free-space` note
 that the cache may exceed these quotas for two reasons. Firstly
 because it is only checked every `--vfs-cache-poll-interval`. Secondly

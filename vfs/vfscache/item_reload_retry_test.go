@@ -135,7 +135,7 @@ func TestConflictHoldSurvivesRenames(t *testing.T) {
 		return strings.Contains(c.HeldItem("a.txt"), reason)
 	}, 15*time.Second, 5*time.Millisecond)
 	assert.True(t, c.HeldInTree("a.txt"))
-	assert.Equal(t, 1, logs.lines("ERROR", reason+"; the remote has another file with this name; this one is not sent before rclone restarts"))
+	assert.Equal(t, 1, logs.lines("ERROR", reason+"; the remote has another file with this name; this one is not sent before you rename it or delete the other one on the remote"))
 
 	require.NoError(t, c.Rename("a.txt", "b.txt", nil))
 	write("c.txt", "other")
@@ -153,51 +153,4 @@ func TestConflictHoldSurvivesRenames(t *testing.T) {
 	got, err := os.ReadFile(c.toOSPath("b.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "held bytes", string(got))
-}
-
-// sanitizedConflictFs is a conflict remote that asks for sanitized
-// write-back logs, as the teldrive backend does.
-type sanitizedConflictFs struct{ conflictPutFs }
-
-func (*sanitizedConflictFs) SanitizeWriteBackLogs() bool { return true }
-
-// Write-back failure logs keep upstream's name and error text unless the
-// remote asks for sanitized logs.
-func TestWritebackLogsSanitizedOnlyOnRequest(t *testing.T) {
-	for _, sanitized := range []bool{false, true} {
-		t.Run(fmt.Sprint(sanitized), func(t *testing.T) {
-			logs := captureErrors(t)
-			_, c := newWrappedCache(t, func(inner fs.Fs) fs.Fs {
-				if sanitized {
-					return &sanitizedConflictFs{conflictPutFs{Fs: inner}}
-				}
-				return &conflictPutFs{Fs: inner}
-			}, 10*time.Millisecond)
-			item, _ := c.get("secret-name.txt")
-			require.NoError(t, item.Open(nil))
-			_, err := item.WriteAt([]byte("bytes"), 0)
-			require.NoError(t, err)
-			require.NoError(t, item.Close(nil))
-			require.Eventually(t, func() bool { return logs.count("failed to upload try #1") == 1 }, 10*time.Second, 5*time.Millisecond)
-			line := func(s string) bool {
-				return logs.lines("ERROR", "failed to upload try #1") == 1 && writebackLine(logs, s)
-			}
-			assert.Equal(t, !sanitized, line("secret-name.txt"))
-			assert.Equal(t, !sanitized, line("committed conflict"))
-			assert.Equal(t, sanitized, line("queue item"))
-			assert.Equal(t, sanitized, line("upload conflicts with a committed result"))
-		})
-	}
-}
-
-// writebackLine reports whether the first write-back failure line contains s.
-func writebackLine(l *lockedLog, s string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, line := range strings.Split(l.buf.String(), "\n") {
-		if strings.Contains(line, "failed to upload try #1") {
-			return strings.Contains(line, s)
-		}
-	}
-	return false
 }

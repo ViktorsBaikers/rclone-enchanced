@@ -973,6 +973,16 @@ type UploadAdmissionChecker interface {
 	CheckUploadAdmission(context.Context, Object, string) (bool, error)
 }
 
+// ErrUploadAdmissionOutdated reports that the stored admission was made for other
+// data or with other options, so that no attempt can go on with it.
+var ErrUploadAdmissionOutdated = errors.New("the file, its folder or the options have changed since its upload began")
+
+// UploadAdmissionEnder ends the upload of the admission stored in the context.
+// Only nil says that it can not change the destination any more.
+type UploadAdmissionEnder interface {
+	EndUploadAdmission(context.Context) error
+}
+
 // UploadAdmissionError prevents fallback and cleanup from discarding uncertain work.
 type UploadAdmissionError struct {
 	Err error

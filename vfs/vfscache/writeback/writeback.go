@@ -6,13 +6,9 @@ import (
 	"container/heap"
 	"context"
 	"errors"
-	"fmt"
-	iofs "io/fs"
-	"net"
 	"sort"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -71,26 +67,6 @@ type WriteBack struct {
 	suspended bool // no upload starts, see Suspend
 
 	terminalStops bool // fatal and backend cancellations stop an item; only with guarded upload
-	sanitizeLogs  bool // log queue ids and logCause instead of names and raw errors
-}
-
-// SetSanitizedLogs makes failure logs name the queue item and a neutral
-// cause instead of the file name and the raw error. Only a remote that asks
-// for it sets this; otherwise logs are upstream's.
-func (wb *WriteBack) SetSanitizedLogs(on bool) {
-	wb.mu.Lock()
-	wb.sanitizeLogs = on
-	wb.mu.Unlock()
-}
-
-// _logArgs returns the subject and cause to log for a failure of wbItem.
-//
-// call with lock held
-func (wb *WriteBack) _logArgs(wbItem *writeBackItem, err error) (subject any, cause any) {
-	if wb.sanitizeLogs {
-		return fmt.Sprintf("queue item %d", wbItem.id), logCause(err)
-	}
-	return wbItem.name, err
 }
 
 // SetTerminalStops makes a fatal error or a backend-returned cancellation
@@ -144,8 +120,9 @@ type writeBackItem struct {
 	putFn     PutFn              // To write the object data
 	tries     int                // number of times we have tried to upload
 	delay     time.Duration      // delay between upload attempts
-	held      string             // non-empty means non-runnable, never retried
+	held      string             // non-empty means non-runnable, only retried by lookAgain
 	conflicts int                // consecutive upload conflicts
+	again     *time.Timer        // runs lookAgain
 	lastErr   string             // text of the last logged failure
 }
 
@@ -490,18 +467,30 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			wbItem.conflicts++
 			if wbItem.conflicts >= maxUploadConflicts {
 				err = &HeldError{Reason: conflictHoldReason}
-				advice = "; the remote has another file with this name; this one is not sent before rclone restarts, so rename it or delete the other one on the remote, and then restart rclone; writing it again replaces the other one"
+				advice = "; the remote has another file with this name; this one is not sent before you rename it or delete the other one on the remote, and then within 5 minutes; writing it again replaces the other one"
 			}
 		} else {
-			wbItem.conflicts = 0
+			wbItem.held = ""
+			if wbItem.conflicts < maxUploadConflicts || errors.Is(err, ErrHeld) { // else lookAgain got no answer
+				wbItem.conflicts = 0
+			}
 		}
 		if errors.Is(err, ErrHeld) {
 			wbItem.lastErr = ""
 			// A held generation is a durable disposition, not a transient
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
-			subject, _ := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: upload held: %v%s", err, advice)
+			log := fs.Errorf
+			if wbItem.conflicts >= maxUploadConflicts {
+				if wbItem.conflicts > maxUploadConflicts {
+					log = fs.Debugf
+				}
+				if wbItem.again != nil {
+					wbItem.again.Stop()
+				}
+				wbItem.again = time.AfterFunc(maxUploadDelay, func() { wb.lookAgain(wbItem) })
+			}
+			log(wbItem.name, "vfs cache: upload held: %v%s", err, advice)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -517,8 +506,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			terminal = true
 		}
 		if terminal {
-			subject, cause := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: upload aborted terminally: %v", cause)
+			fs.Errorf(wbItem.name, "vfs cache: upload aborted terminally: %v", err)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -532,11 +520,9 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			wbItem.lastErr = ""
 		} else if msg := err.Error(); msg != wbItem.lastErr {
 			wbItem.lastErr = msg
-			subject, cause := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, cause)
+			fs.Errorf(wbItem.name, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, err)
 		} else {
-			subject, _ := wb._logArgs(wbItem, err)
-			fs.Debugf(subject, "vfs cache: upload failed again try #%d, will retry in %v", wbItem.tries, wbItem.delay)
+			fs.Debugf(wbItem.name, "vfs cache: upload failed again try #%d, will retry in %v", wbItem.tries, wbItem.delay)
 		}
 		// push the item back on the queue for retry, never sooner than
 		// minRetryDelay so --vfs-write-back 0 cannot spin
@@ -551,37 +537,22 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	close(wbItem.done)
 }
 
+// lookAgain tries an item once more which conflicts hold, as they can be solved on
+// the remote or by a rename.
+func (wb *WriteBack) lookAgain(wbItem *writeBackItem) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wb.ctx.Err() == nil && wb.lookup[wbItem.id] == wbItem && wbItem.held != "" && wbItem.conflicts >= maxUploadConflicts && !wbItem.uploading {
+		wb._requeue(wbItem)
+		wb.items._update(wbItem, time.Now())
+		wb._resetTimer()
+	}
+}
+
 // IsConflict reports whether the remote has another file than the uploaded one.
 func IsConflict(err error) bool {
 	var conflict interface{ UploadConflict() bool }
 	return errors.As(err, &conflict) && conflict.UploadConflict()
-}
-
-// logCause names an upload failure without file names or server messages.
-func logCause(err error) string {
-	var netErr net.Error
-	var pathErr *iofs.PathError
-	var errno syscall.Errno
-	switch {
-	case IsConflict(err):
-		return conflictHoldReason
-	case errors.Is(err, context.Canceled):
-		return "context canceled"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "context deadline exceeded"
-	case fserrors.IsFatalError(err):
-		return "fatal error"
-	case errors.As(err, &netErr) && netErr.Timeout():
-		return "timeout"
-	case errors.As(err, &pathErr):
-		return pathErr.Op + ": " + logCause(pathErr.Err)
-	case errors.As(err, &errno):
-		return errno.Error()
-	}
-	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(err) {
-		err = inner
-	}
-	return fmt.Sprintf("%T", err)
 }
 
 // Held returns the held reason of the queued item id, or "".
@@ -712,6 +683,10 @@ func (wb *WriteBack) Queue() []QueueInfo {
 
 	// Lookup all the items in no particular order
 	for _, wbItem := range wb.lookup {
+		held := wbItem.held
+		if held == "" && wbItem.conflicts >= maxUploadConflicts {
+			held = conflictHoldReason // until the server answers something else
+		}
 		items = append(items, QueueInfo{
 			Name:      wbItem.name,
 			ID:        wbItem.id,
@@ -720,7 +695,7 @@ func (wb *WriteBack) Queue() []QueueInfo {
 			Tries:     wbItem.tries,
 			Delay:     wbItem.delay.Seconds(),
 			Uploading: wbItem.uploading,
-			Held:      wbItem.held,
+			Held:      held,
 		})
 	}
 

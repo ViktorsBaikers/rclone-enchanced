@@ -14,7 +14,6 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/ranges"
-	"github.com/rclone/rclone/vfs/vfscache/writeback"
 )
 
 type reloadRetryKey struct{}
@@ -165,7 +164,7 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 		}
 	}
 	if item._isCutOff() {
-		return &writeback.HeldError{Reason: errCutOff.Error()}
+		return errHeldCutOff
 	}
 	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {
 		return nil
@@ -264,7 +263,7 @@ func (item *Item) _checkCopyOfOld(ctx context.Context) error {
 	}
 	item.info.Legacy = false
 	if found {
-		item.info.CutOff = true
+		item.info.CutAt = item.info.Size // what a program adds makes it a mix
 		item._logCutOff()
 		return item._save()
 	}

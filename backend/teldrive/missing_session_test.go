@@ -5,7 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,19 +148,25 @@ func TestMissingSessionOtherAnswers(t *testing.T) {
 // again. The answer to its first upload is lost, and then change runs with the
 // lock of s.
 func writeBackMount(t *testing.T, s *wrapServer, change func()) (v *vfs.VFS, restart func() *vfs.VFS) {
-	b3CaptureLogs(t) // no other logger while a mount runs
-	cacheDir := config.GetCacheDir()
-	require.NoError(t, config.SetCacheDir(t.TempDir()))
-	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
 	s.loseDone = func(int) bool {
 		s.loseDone = nil
 		change()
 		return true
 	}
+	return mountOf(t, s, "")
+}
+
+// mountOf returns a mount of the folder root of s with an empty cache, and what
+// starts it again.
+func mountOf(t *testing.T, s *wrapServer, root string) (v *vfs.VFS, restart func() *vfs.VFS) {
+	b3CaptureLogs(t) // no other logger while a mount runs
+	cacheDir := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
 	mount := func() *vfs.VFS {
 		ctx, opt := wrapContext(t), vfscommon.Opt
 		opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(20*time.Millisecond)
-		return vfs.New(ctx, s.plain(ctx, "", false), &opt)
+		return vfs.New(ctx, s.plain(ctx, root, false), &opt)
 	}
 	v = mount()
 	t.Cleanup(func() { v.Shutdown() })
@@ -276,6 +288,225 @@ func TestWriteBackFolderGone(t *testing.T) {
 			remote, data, err := act(v)
 			require.NoError(t, err)
 			s.eventually(remote, data)
+		})
+	}
+}
+
+// The folder of a changed file is deleted on the server, which the mount does
+// not know. The file is sent to a new folder of the same name, or to the old one
+// if that is back, with the first session ended.
+func TestWriteBackFolderAgain(t *testing.T) {
+	own, changed := []byte("own data"), []byte("changed")
+	const name = "top/dir/film"
+	for _, tc := range []struct {
+		name     string
+		folder   string // that is deleted
+		begun    bool   // the upload has a session
+		restart  bool   // the request is in the journal only
+		restored bool
+	}{
+		{name: "changed", folder: "top/dir"},
+		{name: "parent", folder: "top"},
+		{name: "restart", folder: "top/dir", restart: true},
+		{name: "session", folder: "top/dir", begun: true},
+		{name: "session, restart", folder: "top", begun: true, restart: true},
+		{name: "session, restored", folder: "top/dir", begun: true, restored: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put(name, 0, own)
+			v, restart := mountOf(t, s, "")
+			_, err := v.ReadFile(name)
+			require.NoError(t, err)
+			s.mu.Lock()
+			old := s.at(tc.folder).Id
+			switch {
+			case tc.begun:
+				s.failPart = func(int, int) bool { return true }
+			case tc.restart:
+				s.refuse = func(string) int { return http.StatusForbidden }
+			default:
+				s.trash(old)
+			}
+			s.mu.Unlock()
+			require.NoError(t, v.WriteFile(name, changed, 0o600))
+			if tc.begun || tc.restart {
+				eventuallyQueued(t, v, func(q writeback.QueueInfo) bool { return q.Tries > 0 && !q.Uploading })
+				if tc.restart {
+					v.Shutdown()
+				}
+				s.mu.Lock()
+				s.trash(old)
+				s.failPart, s.refuse = nil, nil
+				if tc.restored {
+					s.sessions[s.order[0]].State, s.sessions[s.order[0]].lost = "aborted", true
+					s.files[old].Status = "active"
+				}
+				s.mu.Unlock()
+				if tc.restart {
+					restart()
+				}
+			}
+			s.eventually(name, changed)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			assert.Equal(t, tc.restored, s.at(tc.folder).Id == old)
+			wanted := []string{"completed"}
+			if tc.begun {
+				wanted = []string{"aborted", "completed"}
+			}
+			var states []string
+			for _, id := range s.order {
+				states = append(states, s.sessions[id].State)
+			}
+			assert.Equal(t, wanted, states)
+			assert.NotContains(t, b3LogSink.String(), "was deleted on the server")
+			assert.Equal(t, !tc.restored, strings.Contains(b3LogSink.String(), "was made again for this file"))
+		})
+	}
+}
+
+// The folder of a film that waits was deleted, and another one of the same name
+// has a film of someone else. That one came later, although its time is older, so
+// the film of the mount does not replace it.
+func TestWriteBackFolderReplaced(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		stored, change bool // the first upload has stored the film; it is longer after the restart
+	}{{name: "session"}, {name: "session, longer", change: true}, {name: "stored, longer", stored: true, change: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put("dir", 0, nil)
+			tried := make(chan struct{}, 1000)
+			lost := func() bool { tried <- struct{}{}; return true }
+			if tc.stored {
+				s.loseDone = func(int) bool { return lost() }
+			} else {
+				s.failPart = func(int, int) bool { return lost() }
+			}
+			v, restart := mountOf(t, s, "")
+			require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
+			<-tried
+			v.Shutdown()
+			s.mu.Lock()
+			s.loseDone, s.failPart = nil, nil
+			s.trash(s.at("dir").Id)
+			s.mu.Unlock()
+			s.put("dir", 0, nil)
+			s.mu.Lock()
+			other := s.store(s.at("dir").Id, "film", time.Unix(1000, 0), []byte("other"))
+			s.mu.Unlock()
+			if tc.change {
+				require.NoError(t, filepath.WalkDir(filepath.Join(config.GetCacheDir(), "vfs"), func(path string, _ iofs.DirEntry, err error) error {
+					if filepath.Base(path) == "film" {
+						return os.WriteFile(path, []byte("own data, longer"), 0o600)
+					}
+					return err
+				}))
+			}
+			eventuallyQueued(t, restart(), func(q writeback.QueueInfo) bool { return q.Held != "" })
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			assert.Equal(t, other.Id, s.at("dir/film").Id)
+		})
+	}
+}
+
+// The answer to the only creation is lost, and then the folder is deleted. The
+// session of that request never gets a part, so the file is sent in another one.
+func TestWriteBackFolderGoneAfterLostAnswer(t *testing.T) {
+	for _, restored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restored=%v", restored), func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put("dir", 0, nil)
+			s.loseNew = func(string) bool {
+				s.loseNew = nil
+				old := s.at("dir").Id
+				s.trash(old)
+				if restored {
+					s.sessions[s.order[0]].State, s.sessions[s.order[0]].lost = "aborted", true
+					s.files[old].Status = "active"
+				}
+				return true
+			}
+			v, _ := mountOf(t, s, "")
+			require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
+			s.eventually("dir/film", []byte("own data"))
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			assert.Len(t, s.order, 2)
+			assert.Len(t, s.stored, 1)
+		})
+	}
+}
+
+// The root folder of a mount is deleted on the server. It is not made again
+// while the mount runs, and the error names it.
+func TestWriteBackRootGone(t *testing.T) {
+	for _, file := range []string{"film", "dir/film"} {
+		t.Run(file, func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put("root/"+file, 0, []byte("own data"))
+			v, restart := mountOf(t, s, "root")
+			_, err := v.ReadFile(file)
+			require.NoError(t, err)
+			s.mu.Lock()
+			s.trash(s.at("root").Id)
+			s.mu.Unlock()
+			require.NoError(t, v.WriteFile(file, []byte("changed"), 0o600))
+			eventuallyQueued(t, v, func(q writeback.QueueInfo) bool { return q.Tries > 1 && !q.Uploading })
+			require.Contains(t, b3LogSink.String(), `of this file was deleted on the server`)
+			s.mu.Lock()
+			assert.Nil(t, s.at("root"))
+			assert.Empty(t, s.order)
+			s.mu.Unlock()
+			restart()
+			s.eventually("root/"+file, []byte("changed"))
+		})
+	}
+}
+
+// The log of a mount names the file that was not sent and the reason, but no
+// key, no channel and no query of an address.
+func TestWriteBackErrorNamesFile(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	for reason, answer := range map[string]http.HandlerFunc{
+		`/parts/1\": EOF`: func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "4711", r.URL.Query().Get("channelId"))
+			panic(http.ErrAbortHandler)
+		},
+		closed.URL + `\": dial tcp`: func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, closed.URL+"/planted?token=planted#planted", http.StatusTemporaryRedirect)
+		},
+		"failed to parse Location header (hidden)": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "http://user:planted@[/?token=planted")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		},
+		"503 (busy): busy": func(w http.ResponseWriter, r *http.Request) {
+			apiErrorReply(w, http.StatusServiceUnavailable, "busy")
+		},
+	} {
+		t.Run(reason, func(t *testing.T) {
+			s := newWrapServer(t)
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut || !strings.HasPrefix(reason, "/parts") && !strings.HasPrefix(reason, "503") && strings.HasSuffix(r.URL.Path, "/uploads") {
+					answer(w, r)
+					return
+				}
+				s.ServeHTTP(w, r)
+			}))
+			t.Cleanup(front.Close)
+			s.url = front.URL
+			v, _ := mountOf(t, s, "")
+			v.Fs().(*Fs).opt.ChannelID = 4711
+			require.NoError(t, v.WriteFile("film", []byte("own data"), 0o600))
+			eventuallyQueued(t, v, func(q writeback.QueueInfo) bool { return q.Tries > 0 && !q.Uploading })
+			log := b3LogSink.String()
+			assert.Regexp(t, `level=ERROR msg="vfs cache: failed to upload try #1, [^\n]*`+regexp.QuoteMeta(reason)+`[^\n]* object=film`, log)
+			for _, secret := range []string{s.key, "4711", "planted"} {
+				assert.NotContains(t, log, secret)
+			}
 		})
 	}
 }

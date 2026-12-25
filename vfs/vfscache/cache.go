@@ -34,7 +34,6 @@ import (
 	"github.com/rclone/rclone/lib/systemd"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
-	"github.com/shirou/gopsutil/v4/host"
 )
 
 // NB as Cache and Item are tightly linked it is necessary to have a
@@ -75,7 +74,6 @@ type Cache struct {
 	syncKick      chan struct{}      // toSync has items
 	syncDelay     time.Duration      // how long to collect items
 	noHoles       sync.Once          // says that the file system does not know its holes
-	lastChange    time.Time          // when it was last changed before the machine started, set once
 	reserveMu     sync.Mutex         // protects the reserve file
 	hasCleaner    atomic.Bool        // the cleaner runs
 	mu            sync.Mutex         // protects the following variables
@@ -225,22 +223,18 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	if guard, ok := fremote.(fs.GuardedWriteFs); ok && guard.GuardedWriteEnabled() {
 		c.writeback.SetTerminalStops(true)
 	}
-	if s, ok := fremote.(interface{ SanitizeWriteBackLogs() bool }); ok && s.SanitizeWriteBackLogs() {
-		c.writeback.SetSanitizedLogs(true)
-	}
 
 	if err = c.finishSaves(); err != nil {
 		return nil, fmt.Errorf("failed to clear metadata temporary directory: %w", err)
 	}
 
 	// load in the cache and metadata off disk
-	c.lastChange = c.findLastChange() // which the reload changes
-	c.writeback.Suspend()             // until all are known, as the oldest goes first
+	c.writeback.Suspend() // until all are known, as the oldest goes first
 	err = c.reload(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cache: %w", err)
 	}
-	unsent := c.unsent()
+	unsent, _ := c.unsent()
 	if due, next := c.writeback.Resume(); unsent != "" {
 		then := ""
 		if next > 0 {
@@ -295,7 +289,13 @@ func (c *Cache) Stats() (out rc.Params) {
 // Queue returns info about the Cache
 func (c *Cache) Queue() (out rc.Params) {
 	out = make(rc.Params)
-	out["queue"] = c.writeback.Queue()
+	queue := c.writeback.Queue()
+	for i := range queue {
+		if item := c.DirtyItem(queue[i].Name); item != nil && queue[i].Held == "" {
+			queue[i].Held = item.cutOffReason() // or it is only known once the upload is due
+		}
+	}
+	out["queue"] = queue
 	return out
 }
 
@@ -770,6 +770,21 @@ func (c *Cache) InConflict(name string) bool {
 	return item.info.Conflict
 }
 
+// CompletesCutOff reports whether newName is held for nothing else than that it was
+// cut off, and name is a complete file which can replace it.
+func (c *Cache) CompletesCutOff(name, newName string) bool {
+	if c.HeldItem(newName) != errHeldCutOff.Error() {
+		return false
+	}
+	item := c.DirtyItem(name)
+	if item == nil {
+		return true
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return !item.info.Unclosed && !item._isCutOff()
+}
+
 func (c *Cache) heldItem(name string, reason func(*Item) string) string {
 	name = clean(name)
 	if c.isUnsettled(name) {
@@ -931,14 +946,19 @@ func (c *Cache) Wait() {
 		item.endGrace()
 		item.saveRead()
 	}
-	if unsent := c.unsent(); unsent != "" {
-		fs.Logf(c.fremote, "vfs cache: %s, they stay in the cache and are uploaded after the next start", unsent)
+	if unsent, held := c.unsent(); unsent != "" {
+		then := "are uploaded after the next start"
+		if held > 0 {
+			then = "the others " + then
+		}
+		fs.Logf(c.fremote, "vfs cache: %s, they stay in the cache and %s", unsent, then)
 	}
 }
 
-// unsent says how many files have changes that are not uploaded yet, if any.
-func (c *Cache) unsent() (text string) {
-	files, cutOff, size := 0, 0, fs.SizeSuffix(0)
+// unsent says how many files have changes that are not uploaded yet, if any. The
+// ones that were cut off wait for a new copy.
+func (c *Cache) unsent() (text string, cutOff int) {
+	files, size := 0, fs.SizeSuffix(0)
 	c.mu.Lock()
 	items := slices.Collect(maps.Values(c.item))
 	c.mu.Unlock()
@@ -959,7 +979,7 @@ func (c *Cache) unsent() (text string) {
 	if cutOff > 0 {
 		text += fmt.Sprintf(" (%d of them are not complete and wait for a new copy)", cutOff)
 	}
-	return text
+	return text, cutOff
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.
@@ -1653,35 +1673,6 @@ func (c *Cache) walk(dir string, fn func(osPath string, fi os.FileInfo, name str
 
 		return fn(osPath, fi, name)
 	})
-}
-
-// findLastChange returns when the cache was last changed before the machine
-// started, or zero if that is not known.
-func (c *Cache) findLastChange() (last time.Time) {
-	boot, err := host.BootTime()
-	if err != nil {
-		return last
-	}
-	started := time.Unix(int64(boot), 0)
-	for _, dir := range []string{c.root, c.metaRoot} {
-		err = errors.Join(err, c.walk(dir, func(_ string, fi os.FileInfo, _ string) error {
-			if changed := changeTime(fi); changed.After(last) && changed.Before(started) {
-				last = changed
-			}
-			return nil
-		}))
-	}
-	if err != nil {
-		fs.Debugf(c.fremote, "vfs cache: failed to look for the last change: %v", err)
-	}
-	return last
-}
-
-// writtenLongBefore reports whether the machine still ran so long after the last
-// change of a file that the system has written it to the disk by itself, which
-// it does after half a minute. Holes in it were made by a program then.
-func (c *Cache) writtenLongBefore(fi os.FileInfo) bool {
-	return c.lastChange.Sub(changeTime(fi)) > 5*time.Minute
 }
 
 // reload walks the cache loading metadata files

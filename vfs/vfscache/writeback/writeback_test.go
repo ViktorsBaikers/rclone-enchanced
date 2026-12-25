@@ -1,6 +1,7 @@
 package writeback
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"crypto/sha256"
@@ -15,7 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"slices"
@@ -1214,7 +1217,6 @@ func TestWritebackRetryFloor(t *testing.T) {
 	opt := vfscommon.Opt
 	opt.WriteBack = 0
 	wb := New(ctx, &opt)
-	wb.SetSanitizedLogs(true)
 
 	var mu sync.Mutex
 	calls := 0
@@ -1234,20 +1236,23 @@ func TestWritebackRetryFloor(t *testing.T) {
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	errorsLogged, debugLogged := 0, 0
+	named := false
 	for _, r := range sink.records {
 		switch {
 		case r.Level == slog.LevelError && strings.Contains(r.Message, "failed to upload"):
 			errorsLogged++
+			assert.Contains(t, r.Message, "permanent failure")
+			r.Attrs(func(a slog.Attr) bool {
+				named = named || a.Key == "object" && a.Value.String() == "floor"
+				return true
+			})
 		case r.Level == slog.LevelDebug && strings.Contains(r.Message, "failed again"):
 			debugLogged++
 		}
 	}
 	assert.Equal(t, 1, errorsLogged)
+	assert.True(t, named)
 	assert.Equal(t, got-1, debugLogged)
-	for _, r := range sink.records {
-		assert.NotContains(t, r.Message, "floor", "no file name in logs")
-		assert.NotContains(t, r.Message, "permanent failure", "no raw error text in logs")
-	}
 	queue := wb.Queue()
 	require.Len(t, queue, 1)
 	assert.Empty(t, queue[0].Held, "a non-conflict error is never held")
@@ -1296,4 +1301,53 @@ func TestWritebackHoldsAfterRepeatedConflict(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a new write must run a conflict-held item again")
 	}
+}
+
+// An item that conflicts hold is tried again every 5 minutes, with one line in the
+// log for all of them, so it is sent when the other file has gone from the remote.
+func TestWritebackLooksAgainAfterConflict(t *testing.T) {
+	var log bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	synctest.Test(t, func(t *testing.T) {
+		wb, cancel := newTestWriteBack(t)
+		defer cancel()
+		var calls atomic.Int32
+		var gone, away atomic.Bool
+		id := wb.Add(0, "conflict", 4, true, func(context.Context) error {
+			calls.Add(1)
+			if gone.Load() {
+				return nil
+			} else if away.Load() {
+				return errors.New("no answer")
+			}
+			return uploadConflictError{}
+		})
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.EqualValues(t, 3, calls.Load())
+		for i := range 12 {
+			require.NotEmpty(t, wb.Held(id))
+			if i == 6 {
+				wb.Rename(id, "renamed")
+			}
+			time.Sleep(maxUploadDelay)
+			synctest.Wait()
+			assert.EqualValues(t, 4+i, calls.Load())
+		}
+		away.Store(true)
+		time.Sleep(maxUploadDelay + time.Minute)
+		synctest.Wait()
+		assert.Greater(t, calls.Load(), int32(16))
+		assert.NotEmpty(t, wb.Queue()[0].Held)
+		away.Store(false)
+		time.Sleep(maxUploadDelay)
+		synctest.Wait()
+		require.NotEmpty(t, wb.Held(id), "after one answer")
+		assert.Equal(t, 1, strings.Count(log.String(), "upload held"))
+		gone.Store(true)
+		time.Sleep(maxUploadDelay)
+		synctest.Wait()
+		assert.Empty(t, wb.Queue())
+	})
 }

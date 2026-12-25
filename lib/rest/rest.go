@@ -327,7 +327,7 @@ func StripHeadersOnCrossHostRedirectFn(headers ...string) func(req *http.Request
 			return err
 		}
 		if redirectLeavesHost(req, via) {
-			fs.Debugf(nil, "redirect to %s leaves %s: not sending %s", req.URL.Redacted(), via[0].URL.Redacted(), strings.Join(headers, ", "))
+			fs.Debugf(nil, "redirect to %s leaves %s: not sending %s", req.URL.Host, via[0].URL.Host, strings.Join(headers, ", "))
 			for _, header := range headers {
 				if strings.HasPrefix(header, "*") {
 					delete(req.Header, header[1:])

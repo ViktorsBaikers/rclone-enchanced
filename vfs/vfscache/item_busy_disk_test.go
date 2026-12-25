@@ -214,6 +214,35 @@ func TestBusyDiskDirtyBeforeTheFirstByte(t *testing.T) {
 	require.NoError(t, item.Close(nil))
 }
 
+// What is saved while a program begins to change the file does not come from the
+// item without its lock, which the race detector sees.
+func TestBusyDiskSaveTakesNothingLater(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	ctx := context.Background()
+	r.WriteObject(ctx, "f", "contents", time.Now().Add(-time.Hour))
+	obj, err := c.fremote.NewObject(ctx, "f")
+	require.NoError(t, err)
+	item, _ := c.get("f")
+	require.NoError(t, item.Open(obj))
+	_, _, err = item.WriteAtNoOverwrite([]byte("contents"), 0)
+	require.NoError(t, err)
+	oldStart, oldSync := startWrite, fsync
+	defer func() { startWrite, fsync = oldStart, oldSync }()
+	startWrite = func(*os.File) { time.Sleep(50 * time.Millisecond) }
+	fsync = func(*os.File) error { return nil }
+	saved := make(chan struct{})
+	go func() { defer close(saved); item.saveRead() }()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.savingRead
+	}, 10*time.Second, time.Millisecond)
+	_, err = item.WriteAt([]byte("X"), 0)
+	require.NoError(t, err)
+	<-saved
+	require.NoError(t, item.Close(nil))
+}
+
 // A download which is under way when the file is cut neither makes it longer
 // again nor counts as cached, and a write in the same place comes after it.
 func TestBusyDiskDownloadIsUndone(t *testing.T) {

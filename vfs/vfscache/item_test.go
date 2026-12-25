@@ -1586,6 +1586,12 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 				after.RequestKey, after.UploadID = original.RequestKey, original.UploadID
 				require.Equal(t, original, after)
 				require.Equal(t, info.Fingerprint, afterInfo.Fingerprint)
+			} else if mode == "lost_create_ack_restart" {
+				// The session whose name was lost can not get a part, so a new one begins.
+				require.NotEqual(t, original.RequestKey, after.RequestKey)
+				require.Empty(t, after.UploadID)
+				require.Greater(t, x.creates, created)
+				require.Zero(t, x.puts)
 			} else {
 				require.Equal(t, original, after)
 				require.Equal(t, created, x.creates)

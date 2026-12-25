@@ -575,6 +575,92 @@ state/                 the original cache root
 Take the files you need from `held/`. Delete the target directory yourself when
 you no longer need it.
 
+### Files that are held as not complete
+
+If rclone or the machine stops while a program writes a file, the cache has only
+a part of it. An upload could replace a good version on the remote, so rclone
+holds such a file: the mount shows it, but it is not uploaded. Each start logs an
+error, and the stop says how many there are. If the mount runs with `--rc`,
+`rclone rc vfs/queue` lists them at any time, with the reason in `held`. The
+error is:
+
+```text
+ERROR : dir/file.mkv: vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (45Mi, the remote keeps the version before it): copy it again, or if you know that it is complete, copy it to another name and move that over it; deleting it here also deletes the version on the remote
+```
+
+A new copy of the file from its source works, but not with `rsync --inplace` or
+another program that does not cut the file to nothing first. A complete file that
+is moved over it works too. The rest depends on how the file was written:
+
+| Held file | Uploaded by itself once | If you know that it is complete |
+|---|---|---|
+| New, or cut to nothing and written again, as by `cp` | it is at least 1 MiB longer than when it was found, as after a download that was resumed | way 1 |
+| Its size was set first, or it lost data in a power cut: parts are missing | all missing parts are written, as by a torrent client | way 2, as the error names the parts and a path |
+| Its program first wrote zeros where the data will be, as `aria2c` can do | at least 1 MiB of the zeros is replaced | way 1 |
+| Changed in place, as by `rsync --inplace` or a torrent client over an older file, or a download that goes on with a file which was uploaded already | never: it can be a mix of two files, whatever is added | way 1 |
+
+The log says when a file is uploaded after all, and when a write was not enough.
+These leave a file held:
+
+- a new tag, also at its end, or another small change, a new time or a new name;
+- the end of a resumed download, if less than 1 MiB of it was left: use way 1;
+- a cut, also to nothing, without data written after it;
+- a larger size without the data for it. The added part then counts as missing;
+- for a file changed in place, all writes until it is cut to nothing, as nothing
+  shows which changes are missing.
+
+So two programs can complete a file that was changed in place, and it is still held:
+
+- a download that goes on where it stopped, as with `wget -c`, `curl -C -` or
+  `rsync --append`, if the first part of the file had been uploaded already;
+- a second `rsync --inplace` from the source.
+
+Use way 1 when the program has ended without an error.
+
+What several programs add to one of the other kinds counts together, also with
+restarts of rclone between them. Replaced zeros only count until rclone is started
+again. If rclone stops again while a program writes the file, it counts from the
+size at that stop. A download that was resumed and then stopped by its own program
+counts as completed after 1 MiB, though it is not.
+
+A held file can be complete, for example if its program had not closed it yet.
+For the first kind in the table, compare its size with the source, or play its
+end. The other kinds have their full size from the start, so compare the
+contents with the source, as with `cmp`. The error names missing parts and says
+if a program was changing the file in place. If you do not know how it was
+written, the size is not enough. If it is not complete, or you are not sure,
+copy it again from its source.
+
+Way 1: run in its folder in the mount:
+
+```sh
+cp X X.new && mv X.new X
+```
+
+Way 2, only if the error names a path in the cache directory: `cp` in the mount
+can say "Input/output error" here. A program can leave empty parts in a complete
+file, but they can also be what a power cut has cost. After a power cut a
+torrent client stops with this error too when it checks the file: let it
+download to another folder, and copy that file over this one. Copy the file from
+that path to a place outside of the mount, and that copy over the file in the
+mount:
+
+```sh
+cp '<path in the cache directory>' <other folder>/X && cp <other folder>/X X
+```
+
+Never do that with a file for which the error names no path: the cache can have
+only a part of it.
+
+Do not delete a held file in the mount to get rid of it: if the remote has a
+file with this name, that is deleted too.
+
+Two other kinds of files also wait in the cache. Their errors name the way out:
+
+- the remote has another file with this name: rename this one or delete the
+  other one on the remote, and then restart rclone;
+- data whose metadata can not be read, see above.
+
 ## Limitations
 
 Invalid UTF-8 bytes will be replaced as they can't be used in JSON

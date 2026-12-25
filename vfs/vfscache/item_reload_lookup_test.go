@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -140,7 +141,7 @@ func TestNewerRemoteIsNotReplacedByWaitingFile(t *testing.T) {
 				require.Eventually(t, func() bool {
 					uploading, queued := c.writeback.Stats()
 					queue := c.writeback.Queue()
-					return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
+					return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0 && !queue[0].Uploading)
 				}, 10*time.Second, time.Millisecond)
 				got, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "full.txt"))
 				require.NoError(t, err)
@@ -340,4 +341,33 @@ func TestItemCompletedUploadIsSentOnce(t *testing.T) {
 	assert.LessOrEqual(t, puts, 1)
 	assert.False(t, item.IsDirty())
 	checkObject(t, r, "part.txt", "ABCDE56789")
+}
+
+// A dirty file is listed also if it cannot be sent at the start.
+func TestItemReloadListsHeldFile(t *testing.T) {
+	for name, extra := range map[string]string{
+		"cut off":          `,"CutOff":true,"SourceEnd":0`,
+		"unreadable claim": `,"UploadGeneration":"g","UploadAdmission":{"Generation":"g","unknown":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, c := newWrappedCache(t, func(inner fs.Fs) fs.Fs { return &checkerFs{Fs: inner} }, 0)
+			writeDirtyEntry(t, c, "held.txt", "held bytes", 10, 10, "")
+			meta := filepath.Join(c.metaRoot, "held.txt")
+			body, err := os.ReadFile(meta)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(meta, []byte(strings.TrimSuffix(string(body), "}")+extra+"}"), 0o600))
+			require.NoError(t, c.reload(context.Background()))
+			assert.Equal(t, []avInfo{{Remote: "held.txt", Size: 10}}, avInfos.get())
+			item, found := c.get("held.txt")
+			require.True(t, found)
+			assert.True(t, item.IsDirty())
+		})
+	}
+}
+
+// checkerFs reads the stored admissions, as TelDrive does.
+type checkerFs struct{ fs.Fs }
+
+func (f *checkerFs) CheckUploadAdmission(context.Context, fs.Object, string) (bool, error) {
+	return false, nil
 }
