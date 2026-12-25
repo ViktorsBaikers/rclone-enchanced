@@ -623,29 +623,48 @@ func TestDirRemoveName(t *testing.T) {
 
 // A mount goes on using a file it knows after its directory was forgotten
 func TestDirRenameAfterForget(t *testing.T) {
-	ctx := context.Background()
-	r, vfs := newTestVFS(t)
-	if f := r.Fremote.Features(); f.DirMove == nil && f.Move == nil && f.Copy == nil {
-		t.Skip("can't rename directories")
+	for _, rename := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rename=%v", rename), func(t *testing.T) {
+			ctx := context.Background()
+			opt := vfscommon.Opt
+			opt.CacheMode = vfscommon.CacheModeFull
+			opt.WriteBack = fs.Duration(time.Hour)
+			r, vfs := newTestVFSOpt(t, &opt)
+			if f := r.Fremote.Features(); f.DirMove == nil && f.Move == nil && f.Copy == nil {
+				t.Skip("can't rename directories")
+			}
+			r.WriteObject(ctx, "dir/file", "one", t1)
+			root, err := vfs.Root()
+			require.NoError(t, err)
+			dir, err := vfs.Stat("dir")
+			require.NoError(t, err)
+			file, err := vfs.Stat("dir/file")
+			require.NoError(t, err)
+
+			dir.(*Dir).ForgetAll()
+			if rename {
+				require.NoError(t, root.Rename("dir", "dir2", root))
+			}
+
+			require.NoError(t, file.SetModTime(t2))
+			fd, err := file.Open(os.O_WRONLY | os.O_APPEND)
+			require.NoError(t, err)
+			_, err = fd.Write([]byte("+two"))
+			require.NoError(t, err)
+			assert.Equal(t, int64(7), file.Size())
+			require.NoError(t, fd.Close())
+			assert.Equal(t, int64(7), file.Size())
+			fd, err = file.Open(os.O_RDONLY)
+			require.NoError(t, err)
+			got, err := io.ReadAll(fd)
+			assert.NoError(t, err)
+			assert.Equal(t, "one+two", string(got))
+			require.NoError(t, fd.Close())
+			node, err := vfs.Stat(file.Path())
+			require.NoError(t, err)
+			require.NoError(t, node.Remove()) // or the end waits for its upload
+		})
 	}
-	r.WriteObject(ctx, "dir/file", "one", t1)
-	root, err := vfs.Root()
-	require.NoError(t, err)
-	dir, err := vfs.Stat("dir")
-	require.NoError(t, err)
-	file, err := vfs.Stat("dir/file")
-	require.NoError(t, err)
-
-	dir.(*Dir).ForgetAll()
-	require.NoError(t, root.Rename("dir", "dir2", root))
-
-	require.NoError(t, file.SetModTime(t2))
-	fd, err := file.Open(os.O_RDONLY)
-	require.NoError(t, err)
-	got, err := io.ReadAll(fd)
-	assert.NoError(t, err)
-	assert.Equal(t, "one", string(got))
-	require.NoError(t, fd.Close())
 }
 
 // A mount goes on using the nodes it knows below a renamed directory
