@@ -1553,7 +1553,6 @@ func (nameTakenError) UploadConflict() bool { return true }
 //
 // Call with lock held
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) error {
-	err := item._storeOnce(ctx, storeFn)
 	for { // or it goes to the old name of the directory
 		pause := item.c.pausedDir(item.name)
 		if pause == nil || item.admissionChanging && item.pause != pause {
@@ -1570,6 +1569,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) error {
 			return err
 		}
 	}
+	err := item._storeOnce(ctx, storeFn)
 	if errors.Is(err, errAdmissionRenewed) {
 		err = item._storeOnce(ctx, storeFn)
 	}
@@ -3397,6 +3397,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		item.info.Unclosed = false // until the next write, as programs rename what is complete
 		err = item._saveSynced(false)
 	}
+	mayTake := overwrites
 	overwrites = overwrites || newObj == nil && item._replacesRemote() // moved with its folder
 	item._setObject(newObj, true)
 	if item.info.Dirty {
@@ -3430,7 +3431,6 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	item.waited = item.waited && err != nil // a program chose the new name
 	item.admissionChanging = false
 	item.cond.Broadcast()
-	mayTake := overwrites
 	item.mu.Unlock()
 	if err == nil {
 		item.c.writeback.Rename(id, newName)
@@ -3564,6 +3564,9 @@ func (item *Item) swap(name, newName, record string, overwrites bool, pause *Pau
 	if record == "" && (item.fd != nil || item._exists()) {
 		return nil, errDataAppeared // or it would stay behind under the old name
 	}
+	if replaced != nil && !overwrites && replaced.info.Dirty {
+		return nil, fmt.Errorf("vfs cache item: %q has changes of its own that are not uploaded", newName)
+	}
 	if record != "" {
 		held := false
 		if replaced != nil {
@@ -3596,8 +3599,6 @@ func (item *Item) swap(name, newName, record string, overwrites bool, pause *Pau
 			c._detach(replaced, "replaced by another file")
 		}
 		pause.dropRecord()
-	}
-		return nil, fmt.Errorf("vfs cache item: %q has changes of its own that are not uploaded", newName)
 	}
 	if replaced != nil {
 		replaced._stopSaveTimer()

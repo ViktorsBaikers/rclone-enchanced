@@ -1582,10 +1582,6 @@ func (d *Dir) RemoveName(name string, isDir bool) error {
 	return node.Remove()
 }
 
-// Rename the file
-//
-// It returns EINVAL if newName isn't a single safe path element.
-func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 // expect keeps leaf, which a rename will give to an entry, out of listings until
 // done is called. Without an entry then, as the rename failed, the next reader
 // lists the directory again.
@@ -1607,6 +1603,10 @@ func (d *Dir) expect(leaf string) (done func()) {
 	}
 }
 
+// Rename the file
+//
+// It returns EINVAL if newName isn't a single safe path element.
+func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	// fs.Debugf(d, "BEFORE\n%s", d.dump())
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
@@ -1676,11 +1676,11 @@ func (d *Dir) expect(leaf string) (done func()) {
 				}
 			}
 		}
+		defer destDir.expect(newName)()
 		srcRemote := x.Remote()
 		dstRemote := newPath
 		var pause *vfscache.Pause
 		if d.vfs.cache != nil {
-		defer destDir.expect(newName)()
 			pause = d.vfs.cache.PauseDirUploads(oldPath)
 			defer pause.Resume()
 			if err = pause.RecordDirMove(oldPath, newPath); err != nil {

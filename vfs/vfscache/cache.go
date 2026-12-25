@@ -1448,12 +1448,12 @@ func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *R
 			if created = c.item[name] != nil; created {
 				return errUnlinked
 			}
-			if replaced = c.item[newName]; replaced != nil {
-				replaced.mu.Lock()
-				defer replaced.mu.Unlock()
 			if !overwrites {
 				return nil // whatever has the new name belongs there
 			}
+			if replaced = c.item[newName]; replaced != nil {
+				replaced.mu.Lock()
+				defer replaced.mu.Unlock()
 				c._detach(replaced, "replaced by another file")
 			}
 			pause.dropRecord()
