@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -170,32 +171,35 @@ func TestMountOnLivingMountAsksNoRemote(t *testing.T) {
 	require.NoError(t, conn.Close())
 }
 
-func TestMountSeveralAtOnce(t *testing.T) {
+// mountAtOnce mounts on all dirs at the same time and unmounts what it got.
+func mountAtOnce(t *testing.T, dirs ...string) (mounted int) {
+	var wg sync.WaitGroup
+	mounts := make([]*mountlib.MountPoint, len(dirs))
+	for i, dir := range dirs {
+		mnt := newMount(t, dir)
+		wg.Go(func() {
+			if _, err := mnt.Mount(); err != nil {
+				t.Logf("%s: %v", filepath.Base(dir), err)
+				return
+			}
+			mounts[i] = mnt
+		})
+	}
+	wg.Wait()
+	mounts = slices.DeleteFunc(mounts, func(mnt *mountlib.MountPoint) bool { return mnt == nil })
+	// If they lie on top of each other, each unmount takes away the top one,
+	// so none may wait for its own end before all are unmounted.
+	for _, mnt := range mounts {
+		require.NoError(t, mnt.Unmount())
+	}
+	for _, mnt := range mounts {
+		require.NoError(t, mnt.Wait())
+	}
+	return len(mounts)
+}
+
+func TestMountBelowOneFolderAtOnce(t *testing.T) {
 	skipWithoutFUSE(t)
-	start := func(dirs ...string) (mounted []*mountlib.MountPoint) {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		for _, dir := range dirs {
-			mnt := newMount(t, dir)
-			wg.Go(func() {
-				if _, err := mnt.Mount(); err == nil {
-					mu.Lock()
-					mounted = append(mounted, mnt)
-					mu.Unlock()
-				} else {
-					t.Logf("%s: %v", filepath.Base(dir), err)
-				}
-			})
-		}
-		wg.Wait()
-		return mounted
-	}
-	end := func(mounted []*mountlib.MountPoint) {
-		for _, mnt := range mounted {
-			require.NoError(t, mnt.Unmount())
-			require.NoError(t, mnt.Wait())
-		}
-	}
 	for range 10 {
 		above := t.TempDir()
 		dirs := []string{filepath.Join(above, "a"), filepath.Join(above, "b"), filepath.Join(above, "c")}
@@ -203,13 +207,14 @@ func TestMountSeveralAtOnce(t *testing.T) {
 			require.NoError(t, os.Mkdir(dir, 0o700))
 			deadMount(t, dir, "rclone")
 		}
-		mounted := start(dirs...)
-		end(mounted)
-		require.Len(t, mounted, len(dirs), "below one folder")
+		require.Equal(t, len(dirs), mountAtOnce(t, dirs...))
+	}
+}
 
+func TestMountAtOnePlaceAtOnce(t *testing.T) {
+	skipWithoutFUSE(t)
+	for range 10 {
 		dir := t.TempDir()
-		mounted = start(dir, dir, dir, dir, dir, dir)
-		end(mounted)
-		require.Len(t, mounted, 1, "at one place")
+		require.Equal(t, 1, mountAtOnce(t, dir, dir, dir, dir, dir, dir))
 	}
 }
