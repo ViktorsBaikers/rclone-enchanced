@@ -518,3 +518,24 @@ func TestRenameWhileReplacedVersionIsRead(t *testing.T) {
 	assert.Equal(t, "b", readLetters(t, reader, size+1))
 	closeHandle(t, c, reader)
 }
+
+// A changed film is not cached whole when another one replaces it, which is then
+// moved away. Its missing parts do not come from that one, though its ID finds it.
+func TestReadChangedFileOfMovedVersion(t *testing.T) {
+	const size = 8 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	c.opt.WriteBack = fs.Duration(time.Hour)
+	var ci *fs.ConfigInfo
+	c.ctx, ci = fs.AddConfig(c.ctx)
+	ci.BufferSize, c.opt.ChunkSize = 64<<10, 64<<10
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+	item := openVersion(t, c, c.HandleItem("film", 1, false), older)
+	_, err := item.WriteAt([]byte("mine"), 0)
+	require.NoError(t, err)
+	older.gone.Store(true)
+	require.NoError(t, item.Close(nil))
+	item = openVersion(t, c, item, newer)
+	_, err = item.ReadAt(make([]byte, 4096), size/2)
+	assert.ErrorContains(t, err, "no longer has the version")
+	require.NoError(t, item.Close(nil))
+}

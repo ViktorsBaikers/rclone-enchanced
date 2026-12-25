@@ -98,7 +98,7 @@ func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClos
 		o, err := s.item.c.fremote.NewObject(ctx, s.Remote())
 		gone := errors.Is(err, fs.ErrorObjectNotFound)
 		if ider, ok := s.Object.(fs.IDer); gone && ok && ider.ID() != "" {
-			gone, err = false, nil // the ID may find it
+			gone, err = !sameVersion(fingerprint, fs.Fingerprint(ctx, s.Object, true)), nil // the ID may find it
 		} else if err == nil {
 			gone = !sameVersion(fingerprint, fs.Fingerprint(ctx, o, s.item.c.opt.FastFingerprint))
 		}
