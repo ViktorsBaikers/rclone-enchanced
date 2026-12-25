@@ -1323,6 +1323,9 @@ func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (e
 
 	// Rename the items
 	for _, itemName := range c.below(oldDirName) {
+		if c.dropUnused(itemName) {
+			continue // or it would replace the item that has the new name already
+		}
 		newPath := newDirName + itemName[len(oldDirName):]
 		renameErr := c.rename(itemName, newPath, nil, nil, false, pause, func(swap func() error) error { return swap() })
 		if renameErr != nil {
@@ -1335,6 +1338,24 @@ func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (e
 
 	fs.Infof(oldDirName, "vfs cache: renamed dir in cache to %q", newDirName)
 	return err
+}
+
+// dropUnused forgets the item of name if it is nothing but the name. Somebody who
+// asked for a file under its old name just after a rename leaves one behind.
+func (c *Cache) dropUnused(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item := c.item[name]
+	if item == nil {
+		return true
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.handles != 0 || item.opens != 0 || item.info.Dirty || item.fd != nil || item._exists() {
+		return false
+	}
+	delete(c.item, name)
+	return true
 }
 
 // below returns the names of the items in the directory dir, which ends in a

@@ -106,7 +106,7 @@ func (f *File) handleItem(flags int) (item *vfscache.Item, exists bool, err erro
 	}
 	cache, name := f.d.vfs.cache, f._cachePath()
 	item = cache.Item(name)
-	exists = f.o != nil || (item.Exists() && !item.WrittenBack())
+	exists = f.o != nil || item.Exists() && (item.IsDirty() || !item.WrittenBack())
 
 	// if O_CREATE and O_EXCL are set and if path already exists, then return EEXIST
 	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {

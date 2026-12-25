@@ -867,3 +867,24 @@ func TestCacheCleanedIsLoggedForNews(t *testing.T) {
 	assert.Equal(t, 4, cleaned(), "an hour later")
 	assert.Equal(t, 4, cleaned(), "nothing new")
 }
+
+// Somebody asks for an unsent file under its old name between the rename of the
+// file and that of the rest of the directory.
+func TestCacheDirRenameLateName(t *testing.T) {
+	_, c := newTestCache(t)
+	item, _ := c.get("a/f")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("not sent yet"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	require.NoError(t, c.DirRenameFile("a/f", "b/f", nil, func(swap func() error) error { return swap() }))
+	require.False(t, c.Exists("a/f"))
+	require.NoError(t, c.DirRename("a", "b", nil))
+	now, found := c.get("b/f")
+	require.True(t, found)
+	require.True(t, now.Exists(), "the data of the unsent file are gone")
+	require.True(t, now == item)
+	size, err := now.GetSize()
+	require.NoError(t, err)
+	require.Equal(t, int64(12), size)
+}

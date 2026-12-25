@@ -1118,10 +1118,23 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 			item.mu.Unlock()
 			_ = dls.Close(nil)
 			item.mu.Lock()
+			// A rename or a removal may have crossed this.
+			if item.unlinked {
+				item.opens--
+				return item._openUnlinked(o)
+			}
+			if osPath, err = item.c.createItemDir(item.name); err != nil {
+				item.opens--
+				return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
+			}
 		}
 		// _checkObject sized the old fd, so size the new file here
 		// or GetSize reads 0 and ReadAt returns unfetched zeros.
-		err = item._truncateToCurrentSize()
+		if o != nil {
+			err = item._truncate(o.Size())
+		} else {
+			err = item._truncateToCurrentSize()
+		}
 		if err != nil {
 			item.opens--
 			return fmt.Errorf("vfs cache item: recreate cache file failed: %w", err)
@@ -2874,8 +2887,19 @@ func (item *Item) move(name, newName string, sync bool, pause *Pause, commit ren
 		return nil, err
 	}
 	err = commit(func() (err error) {
-		replaced, err = item.swap(name, newName, record, pause)
-		return err
+		for {
+			if replaced, err = item.swap(name, newName, record, pause); err != errDataAppeared {
+				return err
+			}
+			hasData = true
+			item.mu.Lock()
+			saves = item.saves
+			record, err = item._recordMove(name, newName, sync, pause)
+			item.mu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
 	})
 	if err != nil {
 		if record != "" {
@@ -2938,8 +2962,12 @@ func (item *Item) _record(info Info, sync bool, record string) (string, error) {
 	return record, nil
 }
 
+// errDataAppeared says that the item was opened after the look for its data.
+var errDataAppeared = errors.New("vfs cache item: opened during a move")
+
 // swap moves the data of the item, if there is a record, to newName and gives
-// it that name. It returns the item which had the name before, if any.
+// it that name. It returns the item which had the name before, if any. If there
+// is data without a record it returns errDataAppeared.
 func (item *Item) swap(name, newName, record string, pause *Pause) (replaced *Item, err error) {
 	c := item.c
 	c.mu.Lock()
@@ -2952,6 +2980,9 @@ func (item *Item) swap(name, newName, record string, pause *Pause) (replaced *It
 	defer item.mu.Unlock()
 	if item.unlinked {
 		return nil, errUnlinked
+	}
+	if record == "" && (item.fd != nil || item._exists()) {
+		return nil, errDataAppeared // or it would stay behind under the old name
 	}
 	if record != "" {
 		held := false
