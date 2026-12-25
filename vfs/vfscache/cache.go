@@ -1575,10 +1575,12 @@ func (pause *Pause) Resume() {
 	}
 }
 
-// SetModTime should be called to set the modification time of the cache file
-func (c *Cache) SetModTime(name string, modTime time.Time) {
+// SetModTime should be called to set the modification time of the cache file. o
+// is the file on the remote now, if there is one: the item can have an object
+// with the name from before a move, and that can't be read any more.
+func (c *Cache) SetModTime(name string, modTime time.Time, o fs.Object) {
 	item, _ := c.get(name)
-	item.setModTime(modTime)
+	item.setModTime(modTime, o)
 }
 
 // CleanUp empties the cache of everything

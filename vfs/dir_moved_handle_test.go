@@ -107,3 +107,28 @@ func TestFileReplacedAfterForget(t *testing.T) {
 		})
 	}
 }
+
+// A new time after the directory was moved doesn't take the file from its
+// handles.
+func TestSetModTimeAfterDirRename(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	reader, err := v.OpenFile("a/f", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	b := make([]byte, 10)
+	_, err = reader.ReadAt(b, 0)
+	require.NoError(t, err)
+	require.NoError(t, v.Rename("a", "b"))
+	node, err := v.Stat("b/f")
+	require.NoError(t, err)
+	require.NoError(t, node.SetModTime(t1))
+	h, err := v.OpenFile("b/f", os.O_RDWR, 0)
+	require.NoError(t, err)
+	_, err = h.WriteAt([]byte("B"), 1)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	_, err = reader.ReadAt(b, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "0B23456789", string(b))
+	require.NoError(t, reader.Close())
+}

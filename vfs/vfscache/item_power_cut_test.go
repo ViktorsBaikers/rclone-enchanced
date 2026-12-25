@@ -199,7 +199,7 @@ func TestPowerCutWhileChanging(t *testing.T) {
 			}
 			time.Sleep(saveInterval + 100*time.Millisecond)
 		}, write(1000, 30000)},
-		"set_time": {write(100, 0), func(t *testing.T, item *Item) { item.setModTime(old) }},
+		"set_time": {write(100, 0), func(t *testing.T, item *Item) { item.setModTime(old, nil) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)

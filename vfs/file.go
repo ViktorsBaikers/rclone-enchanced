@@ -719,7 +719,7 @@ func (f *File) SetModTime(modTime time.Time) error {
 
 	// set the time of the file in the cache
 	if f.d.vfs.cache != nil && f.d.vfs.cache.Exists(f._cachePath()) {
-		f.d.vfs.cache.SetModTime(f._cachePath(), f.pendingModTime)
+		f.d.vfs.cache.SetModTime(f._cachePath(), f.pendingModTime, f.o)
 	}
 
 	// Only update the ModTime when there are no writers, setObject will do it
@@ -790,7 +790,7 @@ func (f *File) _applyPendingModTime() error {
 			// The cache fingerprint predates the new modtime, so refresh
 			// it or the next open discards the cached data as stale.
 			if f.d.vfs.cache != nil && f.d.vfs.cache.Exists(f._cachePath()) {
-				f.d.vfs.cache.SetModTime(f._cachePath(), modTime)
+				f.d.vfs.cache.SetModTime(f._cachePath(), modTime, o)
 			}
 		case fs.ErrorCantSetModTime, fs.ErrorCantSetModTimeWithoutDelete:
 			// do nothing, in order to not break "touch somefile" if it exists already
