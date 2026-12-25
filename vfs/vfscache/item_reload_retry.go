@@ -263,7 +263,7 @@ func (item *Item) _checkCopyOfOld(ctx context.Context) error {
 	}
 	item.info.Legacy = false
 	if found {
-		item.info.CutOff, item.info.CutAt = true, item.info.Size
+		item.info.CutAt = item.info.Size // what a program adds makes it a mix
 		item._logCutOff()
 		return item._save()
 	}

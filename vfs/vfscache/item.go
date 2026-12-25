@@ -141,7 +141,7 @@ type Info struct {
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
-	CutAt            int64           `json:",omitempty"` // size of the file then, without zeros added since, or -1 if parts were missing, see _rewritten and _isCutOff
+	CutAt            int64           `json:",omitempty"` // size of the file then, without zeros added since, or -1 if parts were missing, see _rewritten. Without CutOff it is an edit in place, see _isCutOff
 	Lost             bool            `json:",omitempty"` // the missing parts can have been written, and the machine has lost them
 	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
@@ -358,9 +358,7 @@ func newItem(c *Cache, name string) (item *Item) {
 		if end, _ := item._sourceEnd(); item._isCutOff() {
 			item.loadedInfo = nil // the close changes the time of the data
 			if !item.info.CutOff {
-				if item.info.Unclosed { // else it was closed since then
-					item.info.CutAt = item.info.Size
-				}
+				item.info.CutAt = item.info.Size
 				item._logCutOff()
 			}
 		} else if later && (rebooted || item.info.Legacy) {
@@ -469,28 +467,25 @@ const minFilled = 1 << 20
 // parts that were missing are there, or it is longer than it was by minFilled. A cut
 // to nothing takes CutAt back. Some programs write zeros first where the data will be,
 // so what is missing can be zeros too. Other writes, as of a tag, do not make it
-// complete.
+// complete, and nothing but that cut does for an edit in place, which can be a mix of
+// two files however long it gets.
 //
 // Call with the lock held.
 func (item *Item) _rewritten() bool {
 	size, cutAt := item.info.Size, item.info.CutAt
-	if item.info.CutOff && !item._present() {
+	if !item.info.CutOff || !item._present() {
 		return false
 	}
 	return cutAt <= 0 && size > cutAt || size-cutAt >= minFilled || item.filled >= minFilled
 }
 
 // _leftZeros is called when the file gets longer by the zeros from pos to end. In a
-// file with CutOff they are missing parts, as it was not written in full before. In
-// an edit in place nothing tells them from data later, so CutAt moves with them.
+// file with CutOff they are missing parts, as it was not written in full before.
 //
 // Call with the lock held.
 func (item *Item) _leftZeros(pos, end int64) {
 	if !item.info.CutOff || item.info.CutAt == 0 && item.wrote { // or a program left them out in a new copy
 		item._written(pos, end-pos)
-	}
-	if cutAt := item.info.CutAt; cutAt != 0 && !item.info.CutOff {
-		item.info.CutAt += max(0, end-max(pos, cutAt))
 	}
 }
 
@@ -525,7 +520,7 @@ func (item *Item) _logWritten() {
 		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has gone on with it or written it again, so it is uploaded (%v)", item.heldSize, size)
 		item.heldSize = ""
 	} else if !item.saidHeld {
-		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not complete it, so it is still not uploaded (%v): %s", item.heldSize, size, item._cutOffAdvice())
+		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not show that it is complete, so it is still not uploaded (%v): %s", item.heldSize, size, item._cutOffAdvice())
 		item.saidHeld = true
 	}
 }
@@ -3068,11 +3063,11 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 	}
 	item._waitDisk()
 	item.writing = ranges.Range{Pos: off, Size: int64(len(b))}
-	cutOff, held := item.info.CutOff, item._isCutOff()
+	cutOff := item.info.CutOff
 	item.mu.Unlock()
 	// Do the writing with Item.mu unlocked
 	fills := cutOff && item.fillsZeros(b, off)
-	zeros := held && bytes.Count(b, []byte{0}) == len(b)
+	zeros := cutOff && bytes.Count(b, []byte{0}) == len(b)
 	n, err = item.fd.WriteAt(b, off)
 	if err == nil && n != len(b) {
 		err = fmt.Errorf("short write: tried to write %d but only %d written", len(b), n)
