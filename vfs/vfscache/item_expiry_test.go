@@ -608,6 +608,11 @@ func TestCutOffFileIsReleased(t *testing.T) {
 		{name: "resumed", first: part, steps: []func(item *Item) error{write("N", size/2, size/2)}, sent: "resumed"},
 		{name: "resumed, killed", first: part, steps: []func(item *Item) error{write("N", size/2, size/2)}, kill: true, sent: "resumed"},
 		{name: "resumed after a tag", first: part, steps: []func(item *Item) error{write("N", 0, 200), write("N", size/2, size/2)}, sent: "resumed"},
+		{name: "made longer", first: part, steps: []func(item *Item) error{cut(2 * size), write("T", 0, 200)}},
+		{name: "made longer and resumed in part", first: part, steps: []func(item *Item) error{both(cut(4*size), write("N", size/2, 2*size))}},
+		{name: "made longer and resumed", first: part, steps: []func(item *Item) error{both(cut(2*size), write("N", size/2, size)), write("N", size*3/2, size/2)}, sent: "zeros"},
+		{name: "end written first", first: part, steps: []func(item *Item) error{write("N", 2*size-128, 128)}},
+		{name: "end written first, resumed", first: part, steps: []func(item *Item) error{both(write("N", 2*size-128, 128), write("N", size/2, size*3/2-128))}, sent: "zeros"},
 		{name: "saved in place", first: part, steps: []func(item *Item) error{both(cut(0), write("N", 0, 5))}, sent: "short"},
 		{name: "saved in place, killed", first: part, steps: []func(item *Item) error{both(cut(0), write("N", 0, 5))}, kill: true, sent: "short"},
 		{name: "cut, later written", first: part, steps: []func(item *Item) error{cut(0), write("N", 0, 5)}, sent: "short"},
@@ -1009,14 +1014,47 @@ func TestCutOffEditIsNotSent(t *testing.T) {
 			assert.Equal(t, old, remote())
 		})
 	}
-	withImage(t, c, image, func(c *Cache) {
-		item, _ := c.get("file")
-		require.NoError(t, item.Open(o))
-		_, err := item.WriteAt([]byte("NEW VERSION"), 4)
-		require.NoError(t, err)
-		require.NoError(t, item.Close(nil))
-		require.Eventually(t, func() bool { return remote() == "the NEW VERSION of the file" }, 10*time.Second, time.Millisecond)
-	})
+	// Nor does one that changes some of it, as nobody knows what is still missing.
+	for _, test := range []struct {
+		text string
+		pos  int64
+		cut  bool
+		grow int64
+		want string
+	}{
+		{text: "TAG", pos: 0, want: old},
+		{text: "TAG", pos: 0, want: old},
+		{grow: 40, want: old},
+		{cut: true, want: old},
+		{text: "copied again", cut: true, want: "copied again"},
+	} {
+		withImage(t, c, image, func(c *Cache) {
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(o))
+			if test.cut {
+				require.NoError(t, item.Truncate(0))
+			}
+			if test.grow > 0 {
+				require.NoError(t, item.Truncate(test.grow))
+			}
+			if test.text != "" {
+				_, err := item.WriteAt([]byte(test.text), test.pos)
+				require.NoError(t, err)
+			}
+			item.Flush()
+			killed := killImage(t)
+			require.NoError(t, item.Close(nil))
+			withImage(t, c, killed, func(c *Cache) {
+				item, _ := c.get("file")
+				assert.Equal(t, test.want == old, item.cutOffReason() != "")
+			})
+			if test.want == old {
+				time.Sleep(50 * time.Millisecond)
+				assert.NotEmpty(t, item.cutOffReason())
+			}
+			require.Eventually(t, func() bool { return remote() == test.want }, 10*time.Second, time.Millisecond)
+		})
+	}
 }
 
 // Other versions of rclone do not know what marks a file as cut off, but it is still

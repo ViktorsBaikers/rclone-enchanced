@@ -732,7 +732,7 @@ func (c *Cache) CompletesCutOff(name, newName string) bool {
 	}
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	return !item.info.CutOff && !item.info.Unclosed
+	return !item.info.Unclosed && !item._isCutOff()
 }
 
 func (c *Cache) heldItem(name string, reason func(*Item) string) string {

@@ -140,7 +140,7 @@ type Info struct {
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
-	CutAt            int64           `json:",omitempty"` // size of the file then, or -1 if parts were missing, see _rewritten
+	CutAt            int64           `json:",omitempty"` // size of the file then, or -1 if parts were missing, see _rewritten and _isCutOff
 	Lost             bool            `json:",omitempty"` // the missing parts can have been written, and the machine has lost them
 	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
@@ -354,6 +354,9 @@ func newItem(c *Cache, name string) (item *Item) {
 		if end, _ := item._sourceEnd(); item._isCutOff() {
 			item.loadedInfo = nil // the close changes the time of the data
 			if !item.info.CutOff {
+				if item.info.Unclosed { // else it was closed since then
+					item.info.CutAt = item.info.Size
+				}
 				item._logCutOff()
 			}
 		} else if later && (rebooted || item.info.Legacy) {
@@ -441,7 +444,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 //
 // Call with the lock held.
 func (item *Item) _isCutOff() bool {
-	return item.info.CutOff || item.info.Unclosed && !item.modified && !item.guardActive
+	return item.info.CutOff || (item.info.CutAt != 0 || item.info.Unclosed && !item.modified) && !item.guardActive
 }
 
 // cutOffReason returns why the file is held if it was cut off, or "".
@@ -465,6 +468,21 @@ const minFilled = 1 << 20
 // Call with the lock held.
 func (item *Item) _rewritten() bool {
 	return item._present() && (item.info.Size > item.info.CutAt || item.filled >= minFilled)
+}
+
+// _leftZeros is called when the file gets longer by the zeros from pos to end. In a
+// file with CutOff they are missing parts, as it was not written in full before.
+//
+// Call with the lock held.
+func (item *Item) _leftZeros(pos, end int64) {
+	if item.info.CutOff && item.info.CutAt != 0 {
+		item.info.CutAt = -1
+		return
+	}
+	item._written(pos, end-pos)
+	if item.info.CutAt != 0 { // an edit in place
+		item.info.CutAt = max(item.info.CutAt, end)
+	}
 }
 
 // fillsZeros reports whether b replaces nothing but zeros in the file.
@@ -494,7 +512,7 @@ func (item *Item) _logWritten() {
 	size := fs.SizeSuffix(item.info.Size)
 	if item.heldSize == "" {
 		return
-	} else if !item.info.CutOff {
+	} else if !item._isCutOff() {
 		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has gone on with it or written it again, so it is uploaded (%v)", item.heldSize, size)
 		item.heldSize = ""
 	} else if !item.saidHeld {
@@ -517,7 +535,7 @@ func (item *Item) _logCutOff() {
 			missing += fmt.Sprintf(", bytes %d to %d are missing", part.R.Pos, part.R.End()-1)
 		}
 	}
-	deleted := ""
+	deleted := "; if the remote has a file with this name, deleting this one here also deletes that one"
 	if item.info.Fingerprint != "" {
 		missing += ", the remote keeps the version before it"
 		deleted = "; deleting it here also deletes the version on the remote"
@@ -579,7 +597,7 @@ var cutOffMark = ranges.Range{Pos: -1}
 // but rclone 1.76.1 keeps the part until the file is cut to nothing, and the ones
 // that know MutationMarker keep that until the file is written.
 func (info *Info) addMarks() {
-	if (info.CutOff || info.Unclosed) && len(info.UploadGuard) == 0 {
+	if (info.CutOff || info.Unclosed || info.CutAt != 0) && len(info.UploadGuard) == 0 {
 		info.Rs = append(ranges.Ranges{cutOffMark}, info.Rs...)
 		info.MutationMarker = mutationMarkerPending
 	}
@@ -1139,6 +1157,7 @@ func (item *Item) Truncate(size int64) (err error) {
 
 	changed := true
 	if size == 0 {
+		item.info.CutOff = item.info.CutOff || item.info.CutAt != 0
 		item.info.CutAt, item.info.Lost = 0, false
 	}
 	if end, ok := item._sourceEnd(); !item.guardActive && (!ok || size < end) {
@@ -1148,7 +1167,7 @@ func (item *Item) Truncate(size int64) (err error) {
 		// Truncate extends the file in which case all new bytes are
 		// read as zeros. In this case we must show we have written to
 		// the new parts of the file.
-		item._written(oldSize, size-oldSize)
+		item._leftZeros(oldSize, size)
 		item.changed = ranges.Range{Pos: oldSize, Size: size - oldSize}
 	} else if size < oldSize {
 		// Truncate shrinks the file so clip the downloaded ranges
@@ -1983,6 +2002,8 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 		item.info.Unclosed = false
 		if item.info.CutOff && item._rewritten() {
 			item.info.CutOff, item.info.CutAt, item.info.Lost = false, 0, false
+		} else if !item.info.CutOff && item.info.Size > item.info.CutAt {
+			item.info.CutAt = 0
 		}
 		item._logWritten()
 	}
@@ -3066,7 +3087,7 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 		// zeroes.  we do this by showing that we have written to the
 		// new parts of the file.
 		if off > item.info.Size {
-			item._written(item.info.Size, off-item.info.Size)
+			item._leftZeros(item.info.Size, off)
 		}
 		// Update size
 		if end > item.info.Size {

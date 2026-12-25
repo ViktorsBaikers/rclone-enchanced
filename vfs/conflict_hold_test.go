@@ -1,9 +1,11 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,4 +132,30 @@ func TestRenameOverCutOffFile(t *testing.T) {
 		assert.True(t, isHeld(name)())
 	}
 	assert.Len(t, queued(v), 3)
+}
+
+// A new file that was cut off gets the name of a file on the remote, and nothing
+// in the cache tells of that one. Its line says what a delete does.
+func TestCutOffFileRenamedOverRemoteFile(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	r.WriteObject(context.Background(), "film", "good", time.Now().Add(-time.Hour))
+	mustWrite(t, v, "part", os.O_CREATE|os.O_WRONLY, "half")
+	v.Shutdown()
+	osPath := filepath.Join(config.GetCacheDir(), "vfsMeta", r.Fremote.Name(), filepath.FromSlash(r.Fremote.Root()), "part")
+	body, err := os.ReadFile(osPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(osPath, []byte(strings.Replace(string(body), "{", `{"CutOff":true,`, 1)), 0o600))
+	v = restartVFS(t, v)
+	require.NoError(t, v.Rename("part", "film"))
+	var logged bytes.Buffer
+	fs.SetLogger(slog.NewTextHandler(&logged, nil))
+	t.Cleanup(func() { fs.SetLogger(slog.Default().Handler()) })
+	v = restartVFS(t, v)
+	fs.SetLogger(slog.Default().Handler())
+	assert.Contains(t, logged.String(), "move that over it; if the remote has a file with this name, deleting this one here also deletes that one")
+	assert.Equal(t, "half", mustRead(t, v, "film"))
+	remote := filepath.Join(r.Fremote.Root(), "film")
+	assert.FileExists(t, remote)
+	require.NoError(t, v.Remove("film"))
+	assert.NoFileExists(t, remote)
 }
