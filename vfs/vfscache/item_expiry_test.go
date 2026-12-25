@@ -609,8 +609,14 @@ func TestKillWhileWritingAnew(t *testing.T) {
 				return previous(f)
 			}
 			require.NoError(t, item.Open(o))
+			item.mu.Lock()
+			begin, err := item._beginWrite()
+			require.NoError(t, err)
+			images = append(images, state{killImage(t), closed})
+			require.NoError(t, item._finishWrite(begin, false))
+			item.mu.Unlock()
 			require.NoError(t, item.Truncate(0))
-			_, err := item.WriteAt([]byte(body), 0)
+			_, err = item.WriteAt([]byte(body), 0)
 			require.NoError(t, err)
 			item.Flush()
 			closed = true

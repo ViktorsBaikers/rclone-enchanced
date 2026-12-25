@@ -858,6 +858,7 @@ func (item *Item) _beginWrite() (bool, error) {
 		}
 	}
 	item.info.Dirty = true
+	item.info.Unclosed = item.info.Unclosed || !item.writeWasDirty && !item.guardActive
 	// Retain the old admission until bytes actually change. A crash here must
 	// not replay an old clean flag over newly written source bytes.
 	if !item.writeWasDirty || item.admissionUnsaved {
