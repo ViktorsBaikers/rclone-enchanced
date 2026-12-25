@@ -140,7 +140,7 @@ func TestNewerRemoteIsNotReplacedByWaitingFile(t *testing.T) {
 				require.Eventually(t, func() bool {
 					uploading, queued := c.writeback.Stats()
 					queue := c.writeback.Queue()
-					return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
+					return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0 && !queue[0].Uploading)
 				}, 10*time.Second, time.Millisecond)
 				got, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "full.txt"))
 				require.NoError(t, err)

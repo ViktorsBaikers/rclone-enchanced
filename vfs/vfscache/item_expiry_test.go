@@ -302,7 +302,7 @@ func TestNewerRemoteIsNotReplacedAfterStart(t *testing.T) {
 					require.Eventually(t, func() bool {
 						uploading, queued := c.writeback.Stats()
 						queue := c.writeback.Queue()
-						return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
+						return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0 && !queue[0].Uploading)
 					}, 10*time.Second, time.Millisecond)
 				})
 				body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
@@ -520,7 +520,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 					require.Eventually(t, func() bool {
 						uploading, queued := c.writeback.Stats()
 						queue := c.writeback.Queue()
-						return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
+						return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0 && !queue[0].Uploading)
 					}, 10*time.Second, time.Millisecond)
 					if test.sent {
 						assert.Equal(t, start, remote()[:size/2])
@@ -1081,7 +1081,7 @@ func TestCutOffFileAfterOtherVersions(t *testing.T) {
 						require.Eventually(t, func() bool {
 							uploading, queued := c.writeback.Stats()
 							queue := c.writeback.Queue()
-							return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
+							return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0 && !queue[0].Uploading)
 						}, 10*time.Second, time.Millisecond)
 						assert.Equal(t, test.sent == "", c.DirtyItem("file") != nil)
 					})
