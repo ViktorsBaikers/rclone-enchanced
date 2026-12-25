@@ -1495,6 +1495,13 @@ func (item *Item) saveRead() {
 	}
 }
 
+// inGrace reports whether nobody uses the item, but its file is not closed yet.
+func (item *Item) inGrace() bool {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.opens == 0 && (item.graceTimer != nil || item.closing != nil)
+}
+
 // endGrace closes an item in its grace period now, and waits for uploads which
 // fetch missing parts. Later they would write their metadata over that of the
 // next cache in the same directory. The cache has to be canceled.

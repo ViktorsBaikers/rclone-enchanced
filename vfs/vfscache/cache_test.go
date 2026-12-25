@@ -17,6 +17,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
@@ -926,4 +927,28 @@ func TestCacheFileAndFolderChangePlaces(t *testing.T) {
 		assert.False(t, c.has("a"))
 		require.NoError(t, write("a", "a file again"))
 	}
+}
+
+// The same for what was read just before, which is still open in the grace period.
+func TestCacheFileAndFolderChangePlacesInGracePeriod(t *testing.T) {
+	r, c := newItemTestCacheHandleCaching(t, time.Minute)
+	read := func(name string) {
+		contents, obj, item := newFile(t, r, c, name)
+		require.NoError(t, item.Open(obj))
+		buf := make([]byte, len(contents))
+		_, err := item.ReadAt(buf, 0)
+		require.NoError(t, err)
+		assert.Equal(t, contents, string(buf))
+		require.NoError(t, item.Close(nil))
+	}
+	read("a/b/file")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	read("a")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	read("a/b/file")
+	read("other")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	require.NoError(t, c.Rename("other", "a", nil))
+	assert.False(t, c.has("a/b/file"))
+	assertPathExist(t, c.toOSPath("a"))
 }
