@@ -1036,7 +1036,7 @@ func (dl *downloader) makeRoom() {
 		after = makeRoomFullAfter
 	}
 	if time.Since(dl.wanted) >= after {
-		dl._endReadAhead()
+		dl._endReadAhead(0)
 	}
 }
 
@@ -1052,18 +1052,24 @@ func (dls *Downloaders) Pause(closed time.Time) {
 		dl.mu.Lock()
 		if !dl.wanted.After(closed) && !dl.again { // else a reader is back already
 			dl.paused = true
-			dl._endReadAhead()
+			waited := int64(0) // else nothing wakes dl for a read that waits already
+			for _, w := range dls.waiters {
+				if w.r.Pos < dl.maxOffset {
+					waited = max(waited, w.r.End())
+				}
+			}
+			dl._endReadAhead(waited)
 		}
 		dl.mu.Unlock()
 	}
 }
 
-// _endReadAhead asks for nothing more. What the streams have asked for already
-// is kept, and the next read here goes on.
+// _endReadAhead asks for nothing more after least. What the streams have asked
+// for already is kept, and the next read here goes on.
 //
 // Call with the mutex held
-func (dl *downloader) _endReadAhead() {
-	end := dl.offset
+func (dl *downloader) _endReadAhead(least int64) {
+	end := max(dl.offset, least)
 	if dl.ahead != nil {
 		end = max(end, dl.ahead.Asked())
 		dl.ahead.Limit(end)
