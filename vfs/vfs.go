@@ -1076,7 +1076,7 @@ func (vfs *VFS) RemoveLocalVirtual(remote string) {
 	delete(dir.local, leaf)
 	dir._deleteVirtual(leaf)
 	delete(dir.items, leaf)
-	dir.read = time.Time{}
+	dir._expire()
 }
 
 // Readlink returns the destination of the named symbolic link.

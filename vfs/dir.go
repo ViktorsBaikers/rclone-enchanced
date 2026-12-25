@@ -14,6 +14,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/dirtree"
+	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
@@ -36,15 +37,17 @@ type Dir struct {
 	parent  *Dir         // parent, nil for root
 	path    string
 	entry   fs.Directory
-	read    time.Time           // time directory entry last read
-	items   map[string]Node     // directory entries - can be empty but not nil
-	virtual map[string]vState   // virtual directory entries - may be nil
-	local   map[string]struct{} // local-only entries which shadow the remote
-	listing *dirRead
+	read    time.Time            // time directory entry last read
+	items   map[string]Node      // directory entries - can be empty but not nil
+	virtual map[string]vState    // virtual directory entries - may be nil
+	local   map[string]struct{}  // local-only entries which shadow the remote
+	listing *dirRead             // the running listing, if any
+	merged  *dirRead             // the listing which items show, nil if they were forgotten
 	seen    bool                 // the root was listed and the VFS did not remove it since
 	own     map[string]time.Time // when the VFS last changed an entry on the remote - may be nil
 	missing bool                 // the missing root was logged
 	forgot  time.Time            // when own was last forgotten; an older listing is not used
+	expired time.Time            // when somebody last asked to read again; an older listing is not fresh
 
 	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime       time.Time
@@ -94,9 +97,10 @@ func (d *Dir) cacheCleanup() {
 
 	d.mu.Lock()
 	_, stale := d._age(when)
+	listing := d.listing != nil // which sets the timer again
 	d.mu.Unlock()
 
-	if stale {
+	if stale && !listing {
 		d.ForgetAll()
 	}
 }
@@ -248,7 +252,8 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	hasVirtual = d.hasVirtual()
 	if !hasVirtual {
 		d._forgetListing()
-		d.read = time.Time{}
+		d._expire()
+		d.merged = nil
 		d.items = make(map[string]Node)
 		if len(d.own) != 0 {
 			d.own, d.forgot = nil, time.Now()
@@ -281,8 +286,8 @@ func (d *Dir) invalidateDir(absPath string) {
 		dir.mu.Lock()
 		if !dir.read.IsZero() {
 			fs.Debugf(dir.path, "invalidating directory cache")
-			dir.read = time.Time{}
 		}
+		dir._expire()
 		dir.mu.Unlock()
 	}
 }
@@ -385,7 +390,7 @@ func (d *Dir) renameTree(dirPath string) {
 		d.path = dirPath
 		d.parent.items[name(d.path)] = d
 		d.entry = fs.NewDirCopy(d.vfs.ctx, d.entry).SetRemote(dirPath)
-		d.read = time.Time{} // the objects of its files have the old name
+		d._expire() // the objects of its files have the old name
 	}
 
 	// Do the same to any child directories
@@ -431,7 +436,7 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	d.entry = fsDir
 	d.path = fsDir.Remote()
 	newPath := d.path
-	d.read = time.Time{}
+	d._expire()
 	d.mu.Unlock()
 
 	// Rename any remaining items in the tree that we couldn't forget
@@ -605,47 +610,55 @@ func (d *Dir) DelVirtual(leaf string) {
 	d.delObject(leaf)
 }
 
-// read the directory and sets d.items - must be called with the lock held
-func (d *Dir) _readDir() (err error) {
-	when := time.Now()
-	age, stale, epoch := d._readState(when)
-	if !stale {
-		return nil
-	}
-	if age != 0 {
-		fs.Debugf(d.path, "Re-reading directory (%v old)", age)
-	}
-	dirPath := d.path
-	scoped := d.vfs.namespace != nil
-	if scoped {
-		if pending := d.listing; pending != nil && d.vfs.namespace._joinable(pending, dirPath) {
-			d.mu.Unlock()
-			select {
-			case <-pending.done:
-			case <-d.vfs.ctx.Done():
-				d.mu.Lock()
-				return d.vfs.ctx.Err()
-			}
-			d.mu.Lock()
-			if pending.err != nil {
-				return pending.err
-			}
-			if _, stale, _ := d._readState(time.Now()); stale {
-				return errDirReadInvalidated
-			}
+// _readDir reads the directory and sets d.items unless they are fresh. Call with
+// d.mu held; it is released while the remote is asked, so that a slow folder
+// holds up nobody else. Readers of one folder share a listing.
+func (d *Dir) _readDir() error {
+	for {
+		when := time.Now()
+		age, stale, epoch := d._readState(when)
+		if !stale {
 			return nil
 		}
-		pending := &dirRead{path: dirPath, epoch: epoch, done: make(chan struct{})}
-		d.listing = pending
-		defer func() {
-			pending.err = err
-			if d.listing == pending {
-				d.listing = nil
+		read := d.listing
+		if read == nil || !d._joinable(read) {
+			if age != 0 {
+				fs.Debugf(d.path, "Re-reading directory (%v old)", age)
 			}
-			close(pending.done)
-		}()
+			read = &dirRead{path: d.path, epoch: epoch, started: when, done: make(chan struct{})}
+			d.listing = read
+			go d.list(read)
+		}
+		d.mu.Unlock()
+		var err error
+		select {
+		case <-read.done:
+			err = read.err
+		case <-d.vfs.ctx.Done():
+			err = d.vfs.ctx.Err()
+		}
+		d.mu.Lock()
+		if err != nil || d.merged == read {
+			return err
+		}
+		// Forgotten or overtaken before this reader had the lock again.
 	}
-	entries, err := d._listSorted(dirPath)
+}
+
+// list asks the remote for the entries of read and merges them into d.items.
+func (d *Dir) list(read *dirRead) {
+	entries, err := list.DirSorted(d.vfs.ctx, d.f, false, read.path)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	read.err = d._mergeRead(read, entries, err)
+	if d.listing == read {
+		d.listing = nil
+	}
+	close(read.done)
+}
+
+// _mergeRead merges the answer to read into d.items. Call with d.mu held.
+func (d *Dir) _mergeRead(read *dirRead, entries fs.DirEntries, err error) error {
 	if errors.Is(err, fs.ErrorDirNotFound) && !d.seen {
 		// We treat directory not found as empty because we
 		// create directories on the fly
@@ -663,10 +676,9 @@ func (d *Dir) _readDir() (err error) {
 	} else {
 		d._sawRoot()
 	}
-	if d.path != dirPath {
+	if d.path != read.path {
 		return errDirReadInvalidated
 	}
-
 	if d.vfs.Opt.BlockNormDupes { // do this only if requested, as it will have a performance hit
 		ci := fs.GetConfig(d.vfs.ctx)
 
@@ -696,28 +708,26 @@ func (d *Dir) _readDir() (err error) {
 		entries = filteredEntries
 	}
 
-	if err := d._beginReadPublication(when, epoch); err != nil {
+	if overtaken, err := d._beginReadPublication(read.started, read.epoch); overtaken || err != nil {
 		return err
 	}
-	err = d._readDirFromEntries(entries, nil, when, epoch)
-	if err != nil {
+	if err := d._readDirFromEntries(entries, nil, read.started, read.epoch); err != nil {
 		return err
 	}
-
-	return d._publishRead(time.Now(), epoch)
+	return d._publishRead(read, time.Now())
 }
 
 // update d.items for each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
 func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time, epoch uint64) error {
 	d._sawRoot()
-	if err := d._beginReadPublication(when, epoch); err != nil {
+	if overtaken, err := d._beginReadPublication(when, epoch); overtaken || err != nil {
 		return err
 	}
 	if err := d._readDirFromEntries(dirTree[d.path], dirTree, when, epoch); err != nil {
 		return err
 	}
-	return d._publishRead(when, epoch)
+	return d._publishRead(&dirRead{path: d.path, epoch: epoch, started: when}, when)
 }
 
 // Remove the virtual directory entry leaf
@@ -965,7 +975,7 @@ func (d *Dir) readDirTree() error {
 func (d *Dir) readDir() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.read = time.Time{}
+	d._expire()
 	return d._readDir()
 }
 
