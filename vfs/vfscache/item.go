@@ -23,6 +23,7 @@ import (
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/file"
 	"github.com/rclone/rclone/lib/ranges"
+	"github.com/rclone/rclone/lib/transform"
 	"github.com/rclone/rclone/vfs/vfscache/downloaders"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -1712,6 +1713,19 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		}
 	}
 	o := item.o
+	if o != nil && !item.guardActive && !transform.Transforming(ctx) &&
+		operations.ToNormal(o.Remote(), true, false) != operations.ToNormal(name, true, false) {
+		// Whoever opened the file got it before a directory above was renamed, and
+		// the upload would create the old one again.
+		if o = found; o == nil {
+			unlockMutexForCall(&item.mu, func() { found, err = item.c.fremote.NewObject(ctx, name) })
+			if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+				return fmt.Errorf("vfs cache: failed to look for the file by its new name: %w", err)
+			} else if err = current(); err != nil {
+				return err
+			}
+		}
+	}
 	if o == nil {
 		o = found
 	}

@@ -28,6 +28,7 @@ import (
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/ranges"
@@ -1984,4 +1985,27 @@ func TestItemOpenWithReplacedObjectDuringStore(t *testing.T) {
 	assert.Equal(t, io.EOF, err)
 	assert.Equal(t, contents, string(body[:n]))
 	require.NoError(t, item.Close(nil))
+}
+
+// Somebody opens a file with the object which it had before a directory above was
+// renamed.
+func TestItemStoreAfterDirRenameWithOldObject(t *testing.T) {
+	r, c := newItemTestCache(t)
+	ctx := context.Background()
+	_, _, item := newFile(t, r, c, "new/f")
+	r.WriteObject(ctx, "old/f", "of the old directory", time.Now())
+	old, err := r.Fremote.NewObject(ctx, "old/f")
+	require.NoError(t, err)
+	require.NoError(t, item.Open(old))
+	require.NoError(t, item.Truncate(0))
+	_, err = item.WriteAt([]byte("changed"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	for name, want := range map[string]string{"new/f": "changed", "old/f": "of the old directory"} {
+		o, err := r.Fremote.NewObject(ctx, name)
+		require.NoError(t, err)
+		got, err := operations.ReadFile(ctx, o)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got), name)
+	}
 }
