@@ -69,7 +69,8 @@ func TestPreservedFilesNeverExpire(t *testing.T) {
 }
 
 // A data file whose metadata is missing can hold changes that were not uploaded. It
-// is only dropped if the remote has a file of the same size and time.
+// is only dropped if the remote has a file of the same size and time, or if nothing
+// was written to it yet.
 func TestDataWithoutMetadata(t *testing.T) {
 	r, c, f := newOutageCache(t)
 	f.restore()
@@ -83,9 +84,15 @@ func TestDataWithoutMetadata(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(c.root, name), []byte("local bytes"), 0o600))
 		require.NoError(t, os.Chtimes(filepath.Join(c.root, name), now, now))
 	}
+	if runtime.GOOS == "linux" { // others do not tell that there is no data
+		r.WriteObject(ctx, "nothing.txt", strings.Repeat("x", 1<<20), now.Add(-time.Hour))
+		require.NoError(t, os.WriteFile(filepath.Join(c.root, "nothing.txt"), nil, 0o600))
+		require.NoError(t, os.Truncate(filepath.Join(c.root, "nothing.txt"), 1<<20))
+	}
 	logs := captureErrors(t)
 	require.NoError(t, c.reload(ctx))
 	assert.Empty(t, keptUnreadable(t, c, "copy.txt"))
+	assert.Empty(t, keptUnreadable(t, c, "nothing.txt"))
 	for _, name := range []string{"size.txt", "time.txt", "only.txt"} {
 		kept := keptUnreadable(t, c, name)
 		require.Len(t, kept, 1, name)

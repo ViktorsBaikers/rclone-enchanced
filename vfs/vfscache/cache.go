@@ -30,6 +30,7 @@ import (
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/file"
+	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/lib/systemd"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -1873,11 +1874,13 @@ func (c *Cache) logPreserved() {
 
 // keepOrphan keeps a data file without metadata aside, as a power cut can take the
 // metadata of a file which was not uploaded yet. Only a copy of the version on the
-// remote has its size and, since it was closed, its time.
+// remote has its size and, since it was closed, its time, or no data yet, if a kill
+// came before its first metadata.
 func (c *Cache) keepOrphan(ctx context.Context, osPath, name string, fi os.FileInfo) {
-	if o, err := c.fremote.NewObject(ctx, name); err == nil && o.Size() == fi.Size() &&
-		o.ModTime(ctx).Sub(fi.ModTime()).Abs() <= fs.GetModifyWindow(ctx, c.fremote) {
-		return
+	if o, err := c.fremote.NewObject(ctx, name); err == nil && o.Size() == fi.Size() {
+		if o.ModTime(ctx).Sub(fi.ModTime()).Abs() <= fs.GetModifyWindow(ctx, c.fremote) || hasNoData(osPath, fi.Size()) {
+			return
+		}
 	}
 	kept, err := keepAside(osPath)
 	if err != nil {
@@ -1885,6 +1888,18 @@ func (c *Cache) keepOrphan(ctx context.Context, osPath, name string, fi os.FileI
 		return
 	}
 	c.addPreserved(kept)
+}
+
+// hasNoData reports whether nothing was ever written to a file, if the system
+// tells.
+func hasNoData(osPath string, size int64) bool {
+	fd, err := os.Open(osPath)
+	if err != nil {
+		return false
+	}
+	defer fs.CheckClose(fd, &err)
+	found, err := withoutHoles(fd, ranges.Ranges{{Pos: 0, Size: size}})
+	return err == nil && len(found) == 0
 }
 
 // clean empties the cache of stuff if it can
