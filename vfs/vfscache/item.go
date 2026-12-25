@@ -2493,9 +2493,11 @@ func (item *Item) setModTime(modTime time.Time, o fs.Object) {
 		o = item.o
 	}
 	item._setObject(o, false)
-	if state, ok := item._admissionStateLocked(); ok && state.RequestKey != "" && item.info.Dirty && !item.guardActive {
-		// The upload that has begun names the old time, and every further
-		// attempt would be refused as one of another file.
+	state, ok := item._admissionStateLocked()
+	if (item.storeCancel != nil || ok && state.RequestKey != "") && item.info.Dirty && !item.guardActive {
+		// The upload that has begun has the old time, and on a remote which
+		// admits uploads every further attempt would be refused as one of
+		// another file.
 		item._newUploadGeneration()
 		if item.storeCancel != nil {
 			item.storeCancel()

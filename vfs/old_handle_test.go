@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -338,6 +339,45 @@ func TestRenameOverRunningUpload(t *testing.T) {
 			assert.Equal(t, want, string(got))
 		})
 	}
+}
+
+// slowEndFs keeps the first upload waiting after all data was sent.
+type slowEndFs struct {
+	*hookFs
+	once          sync.Once
+	sent, release chan struct{}
+}
+
+func (f *slowEndFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	o, err := f.hookFs.Put(ctx, in, src, options...)
+	f.once.Do(func() { close(f.sent); <-f.release })
+	return o, err
+}
+
+// A time which is set while the file is uploaded reaches the remote.
+func TestSetModTimeDuringUpload(t *testing.T) {
+	r := fstest.NewRun(t)
+	putRemote(t, r, "f", "old")
+	f := &slowEndFs{hookFs: newHookFs(r.Fremote), sent: make(chan struct{}), release: make(chan struct{})}
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(10 * time.Millisecond)
+	v := New(context.Background(), f, &opt)
+	t.Cleanup(func() { cleanupVFS(t, v) })
+	writeString(t, v, "f", "contents")
+	<-f.sent
+	node, err := v.Stat("f")
+	require.NoError(t, err)
+	require.NoError(t, node.SetModTime(t1))
+	close(f.release)
+	require.Eventually(t, func() bool {
+		s := v.cache.Stats()
+		return s["uploadsQueued"].(int)+s["uploadsInProgress"].(int) == 0
+	}, 10*time.Second, time.Millisecond)
+	assert.Equal(t, "contents", getRemote(t, r, "f"))
+	o, err := r.Fremote.NewObject(context.Background(), "f")
+	require.NoError(t, err)
+	fstest.AssertTimeEqualWithPrecision(t, "f", t1, o.ModTime(context.Background()), r.Fremote.Precision())
 }
 
 // A file which is replaced on the remote while a handle has the old version
