@@ -1600,6 +1600,9 @@ type Pause struct {
 
 	dir   string        // see PauseDirUploads, "" for files
 	ended chan struct{} // closed by Resume, only for a directory
+
+	newDir  string        // see Arrive, protected by Cache.pausedMu like arrived
+	arrived chan struct{} // closed when the items are there
 }
 
 // PauseUploads stops the uploads of the changes under names, if there are any.
@@ -1669,6 +1672,47 @@ func (c *Cache) PauseDirUploads(dir string) *Pause {
 	c.paused = append(c.paused, own)
 	c.pausedMu.Unlock()
 	return c.pauseUploads(own, c.below(dir)...)
+}
+
+// Arrive has to be called before the files in the directory are found under their
+// new names, and done after DirRename.
+func (pause *Pause) Arrive(newDir string) (done func()) {
+	arrived := make(chan struct{})
+	set := func(dir string) {
+		pause.c.pausedMu.Lock()
+		defer pause.c.pausedMu.Unlock()
+		pause.newDir, pause.arrived = dir, arrived
+	}
+	set(clean(newDir) + "/")
+	return func() {
+		set("")
+		close(arrived)
+	}
+}
+
+// Arriving returns a channel to wait on before name is opened, or nil. The item of
+// the file still has the name from before the rename of a directory above. Another
+// one would lose what is written to it when the first one gets the name. As that
+// needs the locks of files and directories, wait with none of them held.
+func (c *Cache) Arriving(name string) (arrived <-chan struct{}) {
+	name = clean(name)
+	c.pausedMu.Lock()
+	for _, pause := range c.paused {
+		if rest, ok := strings.CutPrefix(name, pause.newDir); ok && pause.newDir != "" {
+			name, arrived = pause.dir+rest, pause.arrived
+			break
+		}
+	}
+	c.pausedMu.Unlock()
+	if arrived == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.item[name] == nil {
+		return nil
+	}
+	return arrived
 }
 
 // pausedDir returns the pause of a directory above name, or nil.

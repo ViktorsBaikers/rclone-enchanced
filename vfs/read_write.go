@@ -107,6 +107,15 @@ func (fh *RWFileHandle) abandon(created bool) {
 func (f *File) handleItem(flags int) (item *vfscache.Item, exists bool, err error) {
 	// With the lock held the path does not change before the handle has its item
 	f.mu.RLock()
+	for {
+		arrived := f.d.vfs.cache.Arriving(f._cachePath())
+		if arrived == nil {
+			break
+		}
+		f.mu.RUnlock()
+		<-arrived
+		f.mu.RLock()
+	}
 	defer f.mu.RUnlock()
 	if f.gone {
 		return nil, false, ESTALE

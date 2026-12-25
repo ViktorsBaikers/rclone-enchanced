@@ -32,6 +32,9 @@ func everyFile(t *testing.T, v *VFS) (view, remote map[string]string) {
 		require.NoError(t, err)
 		for _, node := range nodes {
 			name := path.Join(dir, node.Name())
+			if strings.HasSuffix(name, ".partial") {
+				continue // an upload that runs
+			}
 			assert.Equal(t, name, node.(Node).Path())
 			if node.IsDir() {
 				read(name)
@@ -254,6 +257,55 @@ func TestUploadDuringDirRename(t *testing.T) {
 			assert.Equal(t, map[string]string{"b/f": "new"}, remote)
 		})
 	}
+}
+
+// A file is opened by its new name while the cache still has it under the one from
+// before the rename of its directory. What is written then is kept.
+func TestOpenBeforeCacheRename(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	putRemote(t, r, "a/s/first", "0123456789")
+	for _, name := range []string{"a/f", "a/s/first"} {
+		_, err := v.ReadFile(name)
+		require.NoError(t, err)
+	}
+	node, err := v.Stat("a/s/first")
+	require.NoError(t, err)
+	first := node.(*File)
+	node, err = v.Stat("a")
+	require.NoError(t, err)
+	a := node.(*Dir)
+	a.mu.Lock()
+	delete(a.items, "f") // nobody uses the file, only the cache has it
+	a.mu.Unlock()
+
+	first.mu.RLock() // the cache can't rename this one, which comes before the other
+	renamed := make(chan error, 1)
+	go func() { renamed <- v.Rename("a", "b") }()
+	require.Eventually(t, func() bool { return a.Path() == "b" }, 10*time.Second, time.Millisecond)
+	a.ForgetAll()
+	node, err = a.Stat("f")
+	require.NoError(t, err)
+	opened := make(chan Handle, 1)
+	go func() {
+		h, err := node.Open(os.O_WRONLY)
+		assert.NoError(t, err)
+		opened <- h
+	}()
+	time.Sleep(50 * time.Millisecond)
+	first.mu.RUnlock()
+	require.NoError(t, <-renamed)
+	h := <-opened
+	_, err = h.Write([]byte("new"))
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	want := map[string]string{"b/f": "new3456789", "b/s/first": "0123456789"}
+	view, _ := everyFile(t, v)
+	assert.Equal(t, want, view)
+	uploadNow(t, v)
+	view, remote := everyFile(t, v)
+	assert.Equal(t, want, view)
+	assert.Equal(t, want, remote)
 }
 
 // A file that is still written gets its new name on the remote when that ends. By

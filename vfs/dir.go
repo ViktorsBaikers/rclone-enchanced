@@ -490,6 +490,9 @@ func (d *Dir) _renameDirs() {
 // directory entries itself, holding each parent's lock as it does so. pause may
 // hold the uploads of the files and ends for them.
 func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) {
+	if pause != nil {
+		defer pause.Arrive(fsDir.Remote())()
+	}
 	modTime := fsDir.ModTime(d.vfs.ctx)
 	d.modTimeMu.Lock()
 	d.modTime, d.remoteModTime = modTime, modTime
