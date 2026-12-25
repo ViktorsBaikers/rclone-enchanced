@@ -622,6 +622,9 @@ func TestCutOffFileIsReleased(t *testing.T) {
 		{name: "tag in zeros", first: reserved, steps: []func(item *Item) error{write("T", size, 4096)}},
 		{name: "zeros again", first: reserved, steps: []func(item *Item) error{write("\x00", 0, 2*size)}},
 		{name: "cut, had a hole", first: hole, steps: []func(item *Item) error{cut(0)}},
+		{name: "hole cut off", first: hole, steps: []func(item *Item) error{cut(size / 2)}},
+		{name: "hole cut off, killed", first: hole, steps: []func(item *Item) error{cut(size / 2), write("T", 0, 200)}, kill: true},
+		{name: "hole written, end cut", first: hole, steps: []func(item *Item) error{both(write("N", size/2, size), cut(size))}, sent: "resumed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			hasHole := strings.Contains(test.name, "hole")

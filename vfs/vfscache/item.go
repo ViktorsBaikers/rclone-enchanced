@@ -1098,6 +1098,7 @@ func (item *Item) Truncate(size int64) (err error) {
 	// start, so the metadata gets the new size first. The ranges follow later,
 	// as the end stays cached until the file is cut.
 	shrink, unclosed := size < oldSize && !item.guardActive, item.info.Unclosed
+	missing := item.info.CutAt < 0 && !item._present()
 	if shrink {
 		item.info.Size, item.info.Unclosed = size, true
 		item.shrinking = true
@@ -1143,6 +1144,9 @@ func (item *Item) Truncate(size int64) (err error) {
 	} else if size < oldSize {
 		// Truncate shrinks the file so clip the downloaded ranges
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: size})
+		if missing && size > 0 && item._present() {
+			item.info.CutAt = size // what was missing is cut off, not written
+		}
 	} else {
 		changed = item.o == nil
 	}
