@@ -265,7 +265,7 @@ const (
 
 // refresh reads the whole tree at the start, and again each time that every
 // directory became stale at once, as when the change events had to start anew. One
-// that failed is made again after a longer pause.
+// that failed is made again after a longer pause, or the same if the server is away.
 func (vfs *VFS) refresh(pause time.Duration) {
 	defer vfscommon.RecoverPanic(vfs.f, nil)
 	fs.Debugf(vfs.f, "Refreshing VFS directory cache")
@@ -288,7 +288,7 @@ func (vfs *VFS) refresh(pause time.Duration) {
 		if n == nil {
 			return
 		}
-		if err != nil {
+		if err != nil && !serverIsAway(err) {
 			wait = min(2*wait, refreshPauseMax) // during a long import it may fail for hours
 		} else {
 			wait = pause
