@@ -1092,3 +1092,71 @@ func TestDirCacheTimeZeroNewFile(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	assert.Less(t, f.calls.Load()-before, int64(50))
 }
+
+// The files that wait for their upload stay visible in a directory that is
+// moved into another one, whatever happens to that one.
+func TestDirRenameKeepsUnsentFiles(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(time.Hour)
+	_, vfs := newTestVFSOpt(t, &opt)
+	require.NoError(t, vfs.Mkdir("a", 0o700))
+	require.NoError(t, vfs.Mkdir("b", 0o700))
+	require.NoError(t, vfs.WriteFile("a/film", []byte("data"), 0o600))
+	require.NoError(t, vfs.Rename("a", "b/a"))
+	_, err := vfs.ReadDir("b")
+	require.NoError(t, err)
+	require.NoError(t, vfs.Rename("b", "c"))
+	_, err = vfs.Stat("c/a/film")
+	require.NoError(t, err)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	assert.True(t, root.hasVirtual())
+	require.NoError(t, vfs.Remove("c/a/film"))
+	_, err = vfs.ReadDir("c/a")
+	require.NoError(t, err)
+	root.ForgetAll()
+	assert.False(t, root.hasVirtual())
+}
+
+// Files come and go in a directory while it is moved.
+func TestDirRenameCountsVirtuals(t *testing.T) {
+	_, vfs := newTestVFS(t)
+	for _, name := range []string{"a", "b", "a/x", "a/x/sub"} {
+		require.NoError(t, vfs.Mkdir(name, 0o700))
+	}
+	node, err := vfs.Stat("a/x/sub")
+	require.NoError(t, err)
+	sub, stop := node.(*Dir), make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					sub.addVirtual(1)
+					sub.addVirtual(-1)
+				}
+			}
+		})
+	}
+	for range 1000 {
+		require.NoError(t, vfs.Rename("a/x", "b/x"))
+		require.NoError(t, vfs.Rename("b/x", "a/x"))
+	}
+	close(stop)
+	wg.Wait()
+	var count func(d *Dir) int32
+	count = func(d *Dir) int32 {
+		n := int32(len(d.virtual))
+		for _, node := range d.items {
+			if dir, ok := node.(*Dir); ok {
+				n += count(dir)
+			}
+		}
+		assert.Equal(t, n, d._virtuals.Load(), d.path)
+		return n
+	}
+	count(vfs.root)
+}

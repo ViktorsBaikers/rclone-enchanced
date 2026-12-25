@@ -221,6 +221,13 @@ func (d *Dir) hasVirtual() bool {
 
 // addVirtual adds n virtual items to this directory and all of its parents
 func (d *Dir) addVirtual(n int32) {
+	d.vfs.virtualMu.Lock()
+	defer d.vfs.virtualMu.Unlock()
+	d._addVirtual(n)
+}
+
+// call with vfs.virtualMu held
+func (d *Dir) _addVirtual(n int32) {
 	for d != nil {
 		d._virtuals.Add(n)
 		d = d.parent
@@ -442,7 +449,12 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	d.mu.Lock()
 	oldPath := d.path
 	d._forgetListing()
+	d.vfs.virtualMu.Lock()
+	virtuals := d._virtuals.Load() // a parent that does not count them would forget their files
+	d.parent._addVirtual(-virtuals)
+	newParent._addVirtual(virtuals)
 	d.parent = newParent
+	d.vfs.virtualMu.Unlock()
 	d.entry = fsDir
 	d.path = fsDir.Remote()
 	newPath := d.path

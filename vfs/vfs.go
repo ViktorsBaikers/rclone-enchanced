@@ -178,6 +178,7 @@ var (
 
 // VFS represents the top level filing system
 type VFS struct {
+	virtualMu        sync.Mutex // protects the counts of virtual entries, and the parents of directories against them
 	f                fs.Fs
 	ctx              context.Context
 	root             *Dir
