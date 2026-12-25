@@ -224,7 +224,8 @@ func TestCutOffFileIsNamed(t *testing.T) {
 		{name: "closed", fields: map[string]any{}},
 		{name: "closed, older rclone", fields: map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil}},
 		{name: "cut off, older rclone", fields: map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Unclosed": nil, "Rs": nil}},
-		{name: "cut off", fields: map[string]any{}, later: time.Second, want: 1},
+		{name: "killed after the close", fields: map[string]any{}, later: time.Second},
+		{name: "power cut after a sync", fields: map[string]any{"Boot": "earlier"}, later: time.Second, want: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, time.Hour)

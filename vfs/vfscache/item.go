@@ -331,7 +331,7 @@ func newItem(c *Cache, name string) (item *Item) {
 		if later {
 			item.info.Changed = fi.ModTime() // of the last write before a kill
 		}
-		if (later || item.info.Unclosed) && !item.info.CutOff {
+		if (item.info.Unclosed || later && (rebooted || item.info.Legacy)) && !item.info.CutOff {
 			fs.Logf(name, "vfs cache: rclone stopped before this file was closed, so it can be incomplete (%v)", fs.SizeSuffix(fi.Size()))
 			item.loadedInfo = nil // saved in full, so it is said only once
 		}
