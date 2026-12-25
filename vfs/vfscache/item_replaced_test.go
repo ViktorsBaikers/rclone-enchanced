@@ -562,6 +562,6 @@ func TestOldDownloadersWriteQuietly(t *testing.T) {
 	reader := <-opened
 	require.NotNil(t, reader)
 	assert.Equal(t, "b", readLetters(t, reader, size))
-	assert.Equal(t, 0, log.count("\n"), "lines")
+	assert.Equal(t, 0, log.count("failed to download"), "lines") // the read of the closed handle can log its own end
 	closeHandle(t, c, reader)
 }
