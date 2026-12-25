@@ -1149,17 +1149,31 @@ func (f *Fs) EndUploadAdmission(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if state.UploadID == "" {
-		return nil // nothing was sent to a session whose name was never known
+	if state.UploadID != "" { // else nothing was sent to a session whose name was never known
+		if err := f.endAdmittedUpload(ctx, state.UploadID, *request); err != nil {
+			return err
+		}
 	}
+	if request == nil {
+		return nil
+	}
+	_, err = f.findObject(ctx, parentIDOrRoot(request.ParentId), f.opt.Enc.ToStandardName(request.Name))
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return errCommittedConflict // the folder is gone, and what is in another one of its name came later
+	}
+	return err
+}
+
+// endAdmittedUpload is EndUploadAdmission for the session uploadID of request.
+func (f *Fs) endAdmittedUpload(ctx context.Context, uploadID string, request api.UploadCreateRequest) error {
 	o := &Object{fs: f}
-	if ended, err := o.endUploadSession(ctx, state.UploadID); ended || err != nil {
+	if ended, err := o.endUploadSession(ctx, uploadID); ended || err != nil {
 		return err
 	}
-	session, err := o.getUploadSession(ctx, state.UploadID)
+	session, err := o.getUploadSession(ctx, uploadID)
 	leaf, directoryID := f.opt.Enc.ToStandardName(request.Name), parentIDOrRoot(request.ParentId)
 	if errors.Is(err, errSessionMissing) {
-		_, err = o.presentUpload(ctx, state.UploadID, *request, leaf, directoryID)
+		_, err = o.presentUpload(ctx, uploadID, request, leaf, directoryID)
 		if errors.Is(err, fs.ErrorObjectNotFound) {
 			return nil // the folder is gone too, or it is another server
 		}

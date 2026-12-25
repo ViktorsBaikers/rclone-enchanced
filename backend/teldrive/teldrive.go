@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -469,12 +470,22 @@ var retryErrorCodes = []int{
 
 const retryAfterCap = 30 * time.Second
 
+// What an error can tell of an address: not a password, nor the query, which can
+// have a channel id, nor the path of a sign-in page that a proxy redirects to, nor
+// a Location or a proxy with its password that can not be parsed.
+var (
+	printableURL  = regexp.MustCompile(`(?s)^([^/?#]*//)?(?:[^/?#]*@)?([^/?#]*)([^?#]*/api/v1/[^?#]*)?.*`)
+	quotedAddress = regexp.MustCompile(`(?s)(Location header|proxy address|--http-proxy from) ".*`)
+)
+
 // shouldRetry returns a boolean as to whether this resp and err
 // deserve to be retried.  It returns the err as a convenience
 func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, error) {
-	// The query can have a channel id, or the token of a sign-in page that a proxy redirects to.
 	if urlErr := (*url.Error)(nil); errors.As(err, &urlErr) {
-		urlErr.URL, _, _ = strings.Cut(urlErr.URL, "?")
+		urlErr.URL = printableURL.ReplaceAllString(urlErr.URL, "$1$2$3")
+		if msg := urlErr.Err.Error(); quotedAddress.MatchString(msg) {
+			urlErr.Err = errors.New(quotedAddress.ReplaceAllString(msg, "$1 (hidden)"))
+		}
 	}
 	if fserrors.ContextError(ctx, &err) {
 		return false, err

@@ -5,8 +5,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -358,6 +361,53 @@ func TestWriteBackFolderAgain(t *testing.T) {
 			}
 			assert.Equal(t, wanted, states)
 			assert.NotContains(t, b3LogSink.String(), "was deleted on the server")
+			assert.Equal(t, !tc.restored, strings.Contains(b3LogSink.String(), "was made again for this file"))
+		})
+	}
+}
+
+// The folder of a film that waits was deleted, and another one of the same name
+// has a film of someone else. That one came later, although its time is older, so
+// the film of the mount does not replace it.
+func TestWriteBackFolderReplaced(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		stored, change bool // the first upload has stored the film; it is longer after the restart
+	}{{name: "session"}, {name: "session, longer", change: true}, {name: "stored, longer", stored: true, change: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put("dir", 0, nil)
+			tried := make(chan struct{}, 1000)
+			lost := func() bool { tried <- struct{}{}; return true }
+			if tc.stored {
+				s.loseDone = func(int) bool { return lost() }
+			} else {
+				s.failPart = func(int, int) bool { return lost() }
+			}
+			v, restart := mountOf(t, s, "")
+			require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
+			<-tried
+			v.Shutdown()
+			s.mu.Lock()
+			s.loseDone, s.failPart = nil, nil
+			s.trash(s.at("dir").Id)
+			s.mu.Unlock()
+			s.put("dir", 0, nil)
+			s.mu.Lock()
+			other := s.store(s.at("dir").Id, "film", time.Unix(1000, 0), []byte("other"))
+			s.mu.Unlock()
+			if tc.change {
+				require.NoError(t, filepath.WalkDir(filepath.Join(config.GetCacheDir(), "vfs"), func(path string, _ iofs.DirEntry, err error) error {
+					if filepath.Base(path) == "film" {
+						return os.WriteFile(path, []byte("own data, longer"), 0o600)
+					}
+					return err
+				}))
+			}
+			eventuallyQueued(t, restart(), func(q writeback.QueueInfo) bool { return q.Held != "" })
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			assert.Equal(t, other.Id, s.at("dir/film").Id)
 		})
 	}
 }
@@ -419,8 +469,12 @@ func TestWriteBackErrorNamesFile(t *testing.T) {
 			assert.Equal(t, "4711", r.URL.Query().Get("channelId"))
 			panic(http.ErrAbortHandler)
 		},
-		`/login\": dial tcp`: func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, closed.URL+"/login?token=planted", http.StatusTemporaryRedirect)
+		closed.URL + `\": dial tcp`: func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, closed.URL+"/planted?token=planted#planted", http.StatusTemporaryRedirect)
+		},
+		"failed to parse Location header (hidden)": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "http://user:planted@[/?token=planted")
+			w.WriteHeader(http.StatusTemporaryRedirect)
 		},
 		"503 (busy): busy": func(w http.ResponseWriter, r *http.Request) {
 			apiErrorReply(w, http.StatusServiceUnavailable, "busy")
@@ -429,7 +483,7 @@ func TestWriteBackErrorNamesFile(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			s := newWrapServer(t)
 			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPut || strings.HasPrefix(reason, "/login") && strings.HasSuffix(r.URL.Path, "/uploads") {
+				if r.Method == http.MethodPut || !strings.HasPrefix(reason, "/parts") && !strings.HasPrefix(reason, "503") && strings.HasSuffix(r.URL.Path, "/uploads") {
 					answer(w, r)
 					return
 				}

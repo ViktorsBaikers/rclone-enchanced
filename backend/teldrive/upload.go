@@ -317,6 +317,9 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			existingParent = err == nil
 			if errors.Is(err, fs.ErrorDirNotFound) {
 				leaf, directoryID, err = o.fs.dirCache.FindPath(ctx, remote, true)
+				if err == nil && admission.store != nil { // a mount makes each folder at once
+					fs.Logf(remote, "the folder %q was not on the remote any more, so it was made again for this file", path.Dir(path.Join(o.fs.root, remote)))
+				}
 			}
 			return err
 		})
