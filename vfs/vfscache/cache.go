@@ -1411,6 +1411,7 @@ type Pause struct {
 func (c *Cache) PauseUploads(names ...string) *Pause {
 	pause := &Pause{c: c}
 	slices.Sort(names) // or two of them could wait for each other
+	var stopped []string
 	for _, name := range slices.Compact(names) {
 		item := c.DirtyItem(name)
 		if item == nil {
@@ -1421,9 +1422,13 @@ func (c *Cache) PauseUploads(names ...string) *Pause {
 			item.cond.Wait()
 		}
 		item.admissionChanging, item.pause = true, pause
+		id := item.writeBackID
 		item.mu.Unlock()
-		item.stopStore(clean(name))
-		pause.items = append(pause.items, item)
+		c.writeback.Cancel(id) // each before the first wait, as a wait can take seconds
+		pause.items, stopped = append(pause.items, item), append(stopped, clean(name))
+	}
+	for i, item := range pause.items {
+		item.stopStore(stopped[i])
 	}
 	return pause
 }

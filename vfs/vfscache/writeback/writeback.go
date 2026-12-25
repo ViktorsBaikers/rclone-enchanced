@@ -587,6 +587,16 @@ func (wb *WriteBack) _cancelUpload(wbItem *writeBackItem) {
 	fs.Debugf(wbItem.name, "vfs cache: cancelled upload")
 }
 
+// Cancel cancels the upload of the item, if there is one in progress, and does
+// not wait for its end.
+func (wb *WriteBack) Cancel(id Handle) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wbItem, ok := wb.lookup[id]; ok && wbItem.uploading && wbItem.cancel != nil {
+		wbItem.cancel()
+	}
+}
+
 // cancelUpload cancels the upload of the item if there is one in progress
 //
 // it returns true if there was an upload in progress
