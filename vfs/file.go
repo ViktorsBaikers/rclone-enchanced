@@ -477,6 +477,9 @@ func (f *File) commitRename(destDir *Dir, newName string, newObject fs.Object, s
 	destDir.mu.Lock()
 	defer destDir.mu.Unlock()
 	replaced, _ := destDir.items[newName].(*File)
+	if replaced == nil {
+		replaced = destDir.dropped[newName].Value()
+	}
 	if replaced == f {
 		replaced = nil
 	}

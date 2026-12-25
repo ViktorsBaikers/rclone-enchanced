@@ -542,6 +542,7 @@ func (d *Dir) _addNode(leaf string, node Node, changed bool) {
 		d._ownChange(leaf)
 	}
 	d.items[leaf] = node
+	delete(d.dropped, leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -643,6 +644,7 @@ func (d *Dir) dropNode(f *File) {
 func (d *Dir) _delObject(leaf string) {
 	d._ownChange(leaf)
 	delete(d.items, leaf)
+	delete(d.dropped, leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}

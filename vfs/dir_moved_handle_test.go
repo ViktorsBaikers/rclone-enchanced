@@ -1,7 +1,9 @@
 package vfs
 
 import (
+	"fmt"
 	"os"
+	"runtime"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
@@ -71,4 +73,37 @@ func TestFileRenameAfterForget(t *testing.T) {
 	assert.Equal(t, "0B23456789", getRemote(t, r, "a/g"))
 	_, err = r.Fremote.NewObject(t.Context(), "a/f")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+// A file that was forgotten and then replaced doesn't take the changes of the
+// new one along when the directory moves.
+func TestFileReplacedAfterForget(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		t.Run(fmt.Sprintf("open=%v", open), func(t *testing.T) {
+			r, v := newWriteBackVFS(t)
+			putRemote(t, r, "a/old", "old content")
+			putRemote(t, r, "b/new", "new")
+			old, err := v.Stat("a/old")
+			require.NoError(t, err)
+			if open {
+				h, err := old.Open(os.O_RDONLY)
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, h.Close()) }()
+				_, err = h.ReadAt(make([]byte, 3), 0)
+				require.NoError(t, err)
+			}
+			v.root.ForgetAll()
+			writeString(t, v, "b/new", "unsent change")
+			require.NoError(t, v.Rename("b/new", "a/old"))
+			_, err = old.Open(os.O_RDWR)
+			assert.ErrorIs(t, err, ESTALE)
+			require.NoError(t, v.Rename("a", "c"))
+			got, err := v.ReadFile("c/old")
+			require.NoError(t, err)
+			assert.Equal(t, "unsent change", string(got))
+			uploadNow(t, v)
+			assert.Equal(t, "unsent change", getRemote(t, r, "c/old"))
+			runtime.KeepAlive(old)
+		})
+	}
 }
