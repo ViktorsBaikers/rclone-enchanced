@@ -53,6 +53,24 @@ func TestMoveBothNamesTaken(t *testing.T) {
 	}
 }
 
+// The old name is free in the other folder, and taken when the move arrives.
+func TestMoveNameTakenMeanwhile(t *testing.T) {
+	ctx := moveContext(t)
+	s := newMoveServer(t, "src/a", "dst/other")
+	f := s.remote(ctx, "")
+	src, err := f.NewObject(ctx, "src/a")
+	require.NoError(t, err)
+	s.setOutcome(func(change int) moveOutcome {
+		if change == 1 {
+			s.add("dst/a")
+		}
+		return moveWorks
+	})
+	_, err = f.Move(ctx, src, "dst/b")
+	require.NoError(t, err)
+	s.requireFiles("dst/b", "dst/a", "dst/other")
+}
+
 // When the rollback fails as well, the error says under which name the file
 // is, and for a folder the next attempt goes on from there.
 func TestMoveBothNamesTakenRollbackLost(t *testing.T) {
