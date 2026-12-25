@@ -754,8 +754,61 @@ func TestKillWhileWritingAnew(t *testing.T) {
 	}
 }
 
+// An edit in place that was cut off would leave a mix on the remote, so it is held
+// until a program has written the file again.
+func TestCutOffEditIsNotSent(t *testing.T) {
+	const old = "the old version of the file"
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
+	r.WriteObject(context.Background(), "file", old, time.Now().Add(-100*time.Hour))
+	o, err := c.fremote.NewObject(context.Background(), "file")
+	require.NoError(t, err)
+	remote := func() string {
+		body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
+		require.NoError(t, err)
+		return string(body)
+	}
+	item, _ := c.get("file")
+	require.NoError(t, item.Open(o))
+	_, err = item.WriteAt([]byte("NEW"), 4)
+	require.NoError(t, err)
+	image := killImage(t)
+	log := captureLog(t, slog.LevelError)
+	for i := range 3 {
+		withImage(t, c, image, func(c *Cache) {
+			held := func() bool {
+				queue := c.writeback.Queue()
+				return len(queue) == 1 && queue[0].Tries > 0
+			}
+			require.Eventually(t, held, 10*time.Second, time.Millisecond)
+			assert.Equal(t, i+1, log.count("(27, the remote keeps the version before it): copy it again"))
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(o))
+			buf := make([]byte, len(old))
+			_, err := item.ReadAt(buf, 0)
+			require.NoError(t, err)
+			assert.Equal(t, "the NEW version of the file", string(buf), "the rest comes from the remote")
+			// A program that changes nothing does not finish the edit.
+			item.setModTime(time.Now())
+			require.NoError(t, item.Sync())
+			item.Flush()
+			require.NoError(t, item.Close(nil))
+			time.Sleep(20 * time.Millisecond)
+			assert.Equal(t, old, remote())
+		})
+	}
+	withImage(t, c, image, func(c *Cache) {
+		item, _ := c.get("file")
+		require.NoError(t, item.Open(o))
+		_, err := item.WriteAt([]byte("NEW VERSION"), 4)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		require.Eventually(t, func() bool { return remote() == "the NEW VERSION of the file" }, 10*time.Second, time.Millisecond)
+	})
+}
+
 // What rclone 1.76.1 had changed of a file, when it was stopped before the close, is
-// sent with the rest from the remote.
+// sent with the rest from the remote, as nothing tells it from a finished change. The
+// log names it once.
 func TestCutOffEditIsCompleted(t *testing.T) {
 	const size = 1 << 20
 	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
@@ -774,6 +827,14 @@ func TestCutOffEditIsCompleted(t *testing.T) {
 		"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Unclosed": nil, "UploadGeneration": nil, "ModTime": hourAgo, "ATime": hourAgo,
 		"Rs": []map[string]int64{{"Pos": size / 2, "Size": 2}},
 	})
+	startOlderRclone(t, strings.Replace(filepath.Join(image, root, "file"), "vfsMeta", "vfs", 1), filepath.Join(image, root, "file"), filepath.Join(r.Fremote.Root(), "file"))
+	log := captureLog(t, fs.SlogLevelNotice)
+	c.opt.WriteBack = fs.Duration(time.Hour)
+	for range 2 {
+		withImage(t, c, image, func(c *Cache) {})
+	}
+	assert.Equal(t, 1, log.count("if a program was editing it in place when rclone stopped"))
+	c.opt.WriteBack = fs.Duration(10 * time.Millisecond)
 	withImage(t, c, image, func(c *Cache) {
 		item, _ := c.get("file")
 		require.NoError(t, item.Open(o))

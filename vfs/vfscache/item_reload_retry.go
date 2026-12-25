@@ -164,7 +164,7 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 			return fmt.Errorf("vfs cache: failed to compare with the remote version: %w", err)
 		}
 	}
-	if item.info.CutOff {
+	if item._isCutOff() {
 		return &writeback.HeldError{Reason: errCutOff.Error()}
 	}
 	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {

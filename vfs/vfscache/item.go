@@ -241,6 +241,7 @@ func newItem(c *Cache, name string) (item *Item) {
 	exists, err := item.load()
 	item.mayReplace = exists && item.info.Dirty
 	rebooted := item.info.Boot != bootID()
+	fromOlder := item.info.Legacy && item.info.Boot == "" // for the first time
 	if !exists || item.info.Dirty {
 		item.info.Boot = bootID() // the data of a changed file was synced before the metadata
 	}
@@ -335,12 +336,17 @@ func newItem(c *Cache, name string) (item *Item) {
 		if later {
 			item.info.Changed = fi.ModTime() // of the last write before a kill
 		}
-		if (item.info.Unclosed || later && (rebooted || item.info.Legacy)) && !item.info.CutOff {
+		if end, _ := item._sourceEnd(); item._isCutOff() {
+			item.loadedInfo = nil // the close changes the time of the data
+			if !item.info.CutOff {
+				item._logCutOff()
+			}
+		} else if later && (rebooted || item.info.Legacy) {
 			fs.Logf(name, "vfs cache: rclone stopped before this file was closed, so it can be incomplete (%v)", fs.SizeSuffix(fi.Size()))
 			item.loadedInfo = nil // saved in full, so it is said only once
-		}
-		if item.info.CutOff {
-			item.loadedInfo = nil // the close changes the time of the data
+		} else if fromOlder && end > 0 && item.info.SourceEnd == nil {
+			fs.Logf(name, "vfs cache: rclone 1.76.1 changed this file (%v): if a program was editing it in place when rclone stopped, it has only a part of the changes, so compare it after the upload", fs.SizeSuffix(fi.Size()))
+			item.loadedInfo = nil
 		}
 		if item.info.Changed.After(now) {
 			item.info.Changed = now // the clock was wrong, or is
@@ -392,6 +398,15 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 	}
 }
 
+// _isCutOff reports whether a stop cut off the last writing of the file, which holds
+// its upload until a program has written it again. An edit in place that was cut off
+// has no missing parts, as the remote has them, but would leave a mix there.
+//
+// Call with the lock held.
+func (item *Item) _isCutOff() bool {
+	return item.info.CutOff || item.info.Unclosed && !item.modified && !item.guardActive
+}
+
 // _logCutOff says why the file is not uploaded.
 //
 // Call with the lock held.
@@ -401,7 +416,7 @@ func (item *Item) _logCutOff() {
 		if len(missing) > 200 {
 			missing += " and more"
 			break
-		} else if !part.Present {
+		} else if !part.Present && item.info.CutOff {
 			missing += fmt.Sprintf(", bytes %d to %d are missing", part.R.Pos, part.R.End()-1)
 		}
 	}
@@ -750,7 +765,7 @@ func (item *Item) Flush() {
 	for item.admissionChanging {
 		item.cond.Wait()
 	}
-	if !item.info.Unclosed || !item.info.Dirty || item.guardActive {
+	if !item.info.Unclosed || !item.info.Dirty || !item.modified || item.guardActive {
 		return
 	}
 	if item.info.CutOff && item._present() { // it was written again
@@ -1722,7 +1737,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	// FIXME It would be nice to do this asynchronously however it
 	// would require keeping the downloaders alive after the item
 	// has been closed
-	if item.info.Dirty && item.o != nil && !item.info.CutOff && !item.unlinked && !item.mutationUncertain && item.guardHeld == "" && !item.completing {
+	if item.info.Dirty && item.o != nil && !item._isCutOff() && !item.unlinked && !item.mutationUncertain && item.guardHeld == "" && !item.completing {
 		if ensureErr := item._ensure(0, item.info.Size); ensureErr != nil {
 			// The changes are kept and queued. The upload gets the rest.
 			fs.Errorf(item.name, "vfs cache: failed to download missing parts of cache file, retrying before upload: %v", ensureErr)
@@ -1784,9 +1799,9 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 		checkErr(item.fd.Close())
 		item.fd = nil
 	}
-	item.info.Unclosed = false
-	if item.modified && item._present() {
-		item.info.CutOff = false
+	if item.modified {
+		item.info.Unclosed = false
+		item.info.CutOff = item.info.CutOff && !item._present()
 	}
 	closed()
 
@@ -1940,7 +1955,7 @@ func (item *Item) reload(ctx context.Context) error {
 	}
 	if errors.Is(lookupErr, fs.ErrorObjectNotFound) {
 		item.mu.Lock()
-		if !item.info.CutOff && !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
+		if !item._isCutOff() && !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
 			item._logIncomplete(ErrIncompleteSource) // the upload can be a day away
 		}
 		item.mu.Unlock()
@@ -2903,7 +2918,7 @@ func (item *Item) Sync() (err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	dirs, unclosed := make(map[string]struct{}), item.info.Unclosed
-	item.info.Unclosed = false // until the next write, as programs sync what is complete
+	item.info.Unclosed = unclosed && !item.modified // until the next write, as programs sync what is complete
 	err = item._sync(dirs)
 	item.info.Unclosed = err != nil && unclosed || item.info.Unclosed
 	if err == nil && item.info.Dirty {
@@ -3017,7 +3032,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	}
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen, oldMayReplace := item.admissionErr, item.admissionFrozen, item.mayReplace
-	if item.info.Unclosed && !item.guardActive {
+	if item.info.Unclosed && item.modified && !item.guardActive {
 		item.info.Unclosed = false // until the next write, as programs rename what is complete
 		err = item._saveSynced(false)
 	}

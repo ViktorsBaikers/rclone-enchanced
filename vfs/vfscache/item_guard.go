@@ -936,7 +936,7 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 				err = saveErr
 			}
 		} else if begin && !item.writeWasDirty {
-			item.info.Dirty = false
+			item.info.Dirty, item.info.Unclosed = false, false
 			err = item._save()
 		}
 	}
