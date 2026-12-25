@@ -546,6 +546,109 @@ func TestClosedFileIsNotCutOff(t *testing.T) {
 	}
 }
 
+// Wherever a kill comes while a program writes a file anew, the remote gets all of
+// the new contents or keeps the version it has, and never gets an empty file. Once
+// the program knows that the file is closed, it is sent.
+func TestKillWhileWritingAnew(t *testing.T) {
+	const oldest, unsent, body = "on the remote", "closed, but not sent yet", "all of the new contents"
+	for _, test := range []struct {
+		name   string
+		before func(t *testing.T, c *Cache, item *Item) // of the file on the remote
+		sent   []string                                 // what the remote can have besides
+	}{
+		{"new", nil, []string{""}},
+		{"not cached", func(t *testing.T, c *Cache, item *Item) {}, nil},
+		{"edited", func(t *testing.T, c *Cache, item *Item) {
+			_, err := item.WriteAt([]byte("ON"), 0)
+			require.NoError(t, err)
+		}, []string{"ON the remote"}},
+		{"replaced", func(t *testing.T, c *Cache, item *Item) {
+			require.NoError(t, item.Truncate(0))
+			_, err := item.WriteAt([]byte(unsent), 0)
+			require.NoError(t, err)
+		}, []string{unsent}},
+		{"cut off", func(t *testing.T, c *Cache, item *Item) {
+			require.NoError(t, item.Truncate(0))
+			_, err := item.WriteAt([]byte("part"), 0)
+			require.NoError(t, err)
+			item.info.CutOff = true
+		}, nil},
+		{"cut off when empty", func(t *testing.T, c *Cache, item *Item) {
+			require.NoError(t, item.Truncate(0))
+			item.info.CutOff = true
+		}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+			var o fs.Object
+			item, _ := c.get("file")
+			if test.before != nil {
+				r.WriteObject(context.Background(), "file", oldest, time.Now().Add(-time.Hour))
+				var err error
+				o, err = c.fremote.NewObject(context.Background(), "file")
+				require.NoError(t, err)
+				require.NoError(t, item.Open(o))
+				test.before(t, c, item)
+				cutOff := item.info.CutOff
+				require.NoError(t, item.Close(nil))
+				item.info.CutOff = cutOff
+				if item.info.Dirty {
+					require.NoError(t, item._save())
+				}
+			}
+			type state struct {
+				image  string
+				closed bool
+			}
+			var images []state
+			closed := false
+			previous := fsync
+			defer func() { fsync = previous }()
+			fsync = func(f *os.File) error {
+				images = append(images, state{killImage(t), closed})
+				return previous(f)
+			}
+			require.NoError(t, item.Open(o))
+			require.NoError(t, item.Truncate(0))
+			_, err := item.WriteAt([]byte(body), 0)
+			require.NoError(t, err)
+			item.Flush()
+			closed = true
+			images = append(images, state{killImage(t), closed})
+			require.NoError(t, item.Close(nil))
+			fsync = previous
+			images = append(images, state{killImage(t), closed})
+
+			c.opt.WriteBack = 0
+			for i, s := range images {
+				remote := filepath.Join(r.Fremote.Root(), "file")
+				if test.before != nil {
+					r.WriteObject(context.Background(), "file", oldest, time.Now().Add(-time.Hour))
+				}
+				withImage(t, c, s.image, func(c *Cache) {
+					require.Eventually(t, func() bool {
+						uploading, queued := c.writeback.Stats()
+						return uploading+queued == 0
+					}, 10*time.Second, time.Millisecond)
+				})
+				got, err := os.ReadFile(remote)
+				if !os.IsNotExist(err) {
+					require.NoError(t, err)
+				}
+				if s.closed {
+					assert.Equal(t, body, string(got), "kill %d of %d, after the close", i+1, len(images))
+				} else {
+					assert.Contains(t, append([]string{oldest, body}, test.sent...), string(got), "kill %d of %d", i+1, len(images))
+				}
+				if test.before == nil {
+					assert.False(t, err == nil && len(got) == 0, "kill %d of %d: an empty file", i+1, len(images))
+					_ = os.Remove(remote)
+				}
+			}
+		})
+	}
+}
+
 // What rclone 1.76.1 had changed of a file, when it was stopped before the close, is
 // sent with the rest from the remote.
 func TestCutOffEditIsCompleted(t *testing.T) {

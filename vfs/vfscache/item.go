@@ -302,6 +302,9 @@ func newItem(c *Cache, name string) (item *Item) {
 				// A kill came between the cut and saving where it was.
 				size := item.info.Size
 				item.info.SourceEnd = &size
+				if size == 0 { // a program was writing it anew
+					item._checkCutOff(osPath, fi, later, rebooted)
+				}
 			}
 		}
 	}
@@ -738,7 +741,15 @@ func (item *Item) Flush() {
 	for item.admissionChanging {
 		item.cond.Wait()
 	}
-	if item.info.Unclosed && item.info.Dirty && !item.guardActive && item._append(appended{Closed: true}) == nil {
+	if !item.info.Unclosed || !item.info.Dirty || item.guardActive {
+		return
+	}
+	if item.info.CutOff && item._present() { // it was written again
+		item.info.Unclosed, item.info.CutOff = false, false
+		if item._save() != nil {
+			item.info.Unclosed, item.info.CutOff = true, true
+		}
+	} else if item._append(appended{Closed: true}) == nil {
 		item.info.Unclosed = false
 	}
 }
@@ -929,9 +940,9 @@ func (item *Item) Truncate(size int64) (err error) {
 	// A file which is shorter than its metadata says looks damaged at the next
 	// start, so the metadata gets the new size first. The ranges follow later,
 	// as the end stays cached until the file is cut.
-	shrink := size < oldSize && !item.guardActive
+	shrink, unclosed := size < oldSize && !item.guardActive, item.info.Unclosed
 	if shrink {
-		item.info.Size = size
+		item.info.Size, item.info.Unclosed = size, true
 		item.shrinking = true
 		defer func() { item.shrinking = false }()
 	}
@@ -944,7 +955,7 @@ func (item *Item) Truncate(size int64) (err error) {
 			err = item._save() // it was dirty already, so that did not save
 		}
 		if err != nil {
-			item.info.Size = oldSize
+			item.info.Size, item.info.Unclosed = oldSize, unclosed
 			if begin {
 				err = errors.Join(err, item._finishWrite(begin, false))
 			}
@@ -955,7 +966,7 @@ func (item *Item) Truncate(size int64) (err error) {
 	}
 	err = item._truncate(size)
 	if err != nil {
-		item.info.Size = oldSize
+		item.info.Size, item.info.Unclosed = oldSize, unclosed
 		return errors.Join(err, item._finishWrite(begin, false))
 	}
 
