@@ -140,7 +140,7 @@ type Info struct {
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
-	CutAt            int64           `json:",omitempty"` // size of the file then, or -1 if parts were missing, see _rewritten and _isCutOff
+	CutAt            int64           `json:",omitempty"` // size of the file then, without zeros added to an edit in place, or -1 if parts were missing, see _rewritten and _isCutOff
 	Lost             bool            `json:",omitempty"` // the missing parts can have been written, and the machine has lost them
 	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
@@ -457,31 +457,36 @@ func (item *Item) cutOffReason() string {
 	return errCutOff.Error()
 }
 
-// minFilled is more than the zeros that files have as room for tags.
+// minFilled is more than the zeros that files have as room for tags, and than a tag
+// at the end.
 const minFilled = 1 << 20
 
-// _rewritten reports whether a program has written a file with CutOff again: the
-// parts that were missing are there, or it is longer than it was. A cut to nothing
-// takes CutAt back. Some programs write zeros first where the data will be, so what
-// is missing can be zeros too. Other writes, as of a tag, do not make it complete.
+// _rewritten reports whether a program has written a file that was cut off again: the
+// parts that were missing are there, or it is longer than it was by minFilled. A cut
+// to nothing takes CutAt back. Some programs write zeros first where the data will be,
+// so what is missing can be zeros too. Other writes, as of a tag, do not make it
+// complete.
 //
 // Call with the lock held.
 func (item *Item) _rewritten() bool {
-	return item._present() && (item.info.Size > item.info.CutAt || item.filled >= minFilled)
+	size, cutAt := item.info.Size, item.info.CutAt
+	if item.info.CutOff && !item._present() {
+		return false
+	}
+	return cutAt <= 0 && size > cutAt || size-cutAt >= minFilled || item.filled >= minFilled
 }
 
 // _leftZeros is called when the file gets longer by the zeros from pos to end. In a
-// file with CutOff they are missing parts, as it was not written in full before.
+// file with CutOff they are missing parts, as it was not written in full before. In
+// an edit in place nothing tells them from data later, so CutAt moves with them.
 //
 // Call with the lock held.
 func (item *Item) _leftZeros(pos, end int64) {
-	if item.info.CutOff && item.info.CutAt != 0 {
-		item.info.CutAt = -1
-		return
+	if item.info.CutAt == 0 || !item.info.CutOff {
+		item._written(pos, end-pos)
 	}
-	item._written(pos, end-pos)
-	if item.info.CutAt != 0 { // an edit in place
-		item.info.CutAt = max(item.info.CutAt, end)
+	if cutAt := item.info.CutAt; cutAt != 0 && !item.info.CutOff {
+		item.info.CutAt += max(0, end-max(pos, cutAt))
 	}
 }
 
@@ -612,7 +617,7 @@ func (info *Info) readMarks() {
 	if len(info.Rs) > 0 && info.Rs[0] == cutOffMark {
 		marked, info.Rs = true, info.Rs[1:]
 	}
-	info.Unclosed = info.Unclosed || marked && info.Dirty && !info.CutOff
+	info.Unclosed = info.Unclosed || marked && info.Dirty && !info.CutOff && info.CutAt == 0
 }
 
 func (info *Info) read(osPathMeta string) (exists bool, err error) {
@@ -928,10 +933,10 @@ func (item *Item) Flush() {
 	if !item.info.Unclosed || !item.info.Dirty || !item.modified || item.guardActive {
 		return
 	}
-	if cutAt, lost := item.info.CutAt, item.info.Lost; item.info.CutOff && item._rewritten() {
+	if cutOff, cutAt, lost := item.info.CutOff, item.info.CutAt, item.info.Lost; (cutOff || cutAt != 0) && item._rewritten() {
 		item.info.Unclosed, item.info.CutOff, item.info.CutAt, item.info.Lost = false, false, 0, false
 		if item._save() != nil {
-			item.info.Unclosed, item.info.CutOff, item.info.CutAt, item.info.Lost = true, true, cutAt, lost
+			item.info.Unclosed, item.info.CutOff, item.info.CutAt, item.info.Lost = true, cutOff, cutAt, lost
 		}
 	} else if item._append(appended{Closed: true}) == nil {
 		item.info.Unclosed = false
@@ -1989,10 +1994,8 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	}
 	if item.modified {
 		item.info.Unclosed = false
-		if item.info.CutOff && item._rewritten() {
+		if item._rewritten() {
 			item.info.CutOff, item.info.CutAt, item.info.Lost = false, 0, false
-		} else if !item.info.CutOff && item.info.Size > item.info.CutAt {
-			item.info.CutAt = 0
 		}
 		item._logWritten()
 	}

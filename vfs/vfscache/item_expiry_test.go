@@ -575,7 +575,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 // it was, was cut to nothing and written, or its missing parts are there. A tag is
 // written into a part of a film too, so other writes leave the good version alone.
 func TestCutOffFileIsReleased(t *testing.T) {
-	const size = 1 << 20
+	const size = 2 << 20
 	write := func(s string, pos, n int) func(item *Item) error {
 		return func(item *Item) error {
 			_, err := item.WriteAt(bytes.Repeat([]byte(s), n), int64(pos))
@@ -593,6 +593,10 @@ func TestCutOffFileIsReleased(t *testing.T) {
 	}
 	part := write("N", 0, size/2)
 	hole := both(cut(size), part)
+	var pieces []func(item *Item) error
+	for pos := size / 2; pos < size; pos += size / 8 {
+		pieces = append(pieces, both(write("N", pos, size/16), write("N", pos+size/16, size/16)))
+	}
 	reserved := both(write("\x00", 0, 2*size), write("N", 0, size/2)) // as by aria2
 	for _, test := range []struct {
 		name  string
@@ -604,6 +608,10 @@ func TestCutOffFileIsReleased(t *testing.T) {
 		{name: "tag at the start", first: part, steps: []func(item *Item) error{write("T", 0, 200)}},
 		{name: "tag at the end", first: part, steps: []func(item *Item) error{write("T", size/2-128, 128), write("U", size/2-128, 128)}},
 		{name: "tag, killed", first: part, steps: []func(item *Item) error{write("T", 0, 200), write("U", 0, 200)}, kill: true},
+		{name: "tag appended", first: part, steps: []func(item *Item) error{write("T", size/2, 128)}},
+		{name: "tag appended with the size first", first: part, steps: []func(item *Item) error{both(cut(size/2+128), write("T", size/2, 128))}},
+		{name: "resumed, less than 1 MiB", first: part, steps: []func(item *Item) error{write("N", size/2, size/2-1)}},
+		{name: "resumed in pieces", first: part, steps: pieces, sent: "resumed"},
 		{name: "end cut and written", first: part, steps: []func(item *Item) error{cut(size/2 - 128), write("T", size/2-128, 128)}},
 		{name: "resumed", first: part, steps: []func(item *Item) error{write("N", size/2, size/2)}, sent: "resumed"},
 		{name: "resumed, killed", first: part, steps: []func(item *Item) error{write("N", size/2, size/2)}, kill: true, sent: "resumed"},
@@ -1024,7 +1032,7 @@ func TestCutOffEditIsNotSent(t *testing.T) {
 	}{
 		{text: "TAG", pos: 0, want: old},
 		{text: "TAG", pos: 0, want: old},
-		{grow: 40, want: old},
+		{grow: 2 * minFilled, want: old},
 		{cut: true, want: old},
 		{text: "copied again", cut: true, want: "copied again"},
 	} {
@@ -1303,6 +1311,40 @@ func TestHardStopWithWaitingFile(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// A tag at the end does not finish an edit in place, but as much as it takes for
+// other files does, also in pieces and with restarts between them.
+func TestCutOffEditGetsLonger(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, time.Hour)
+	const old = 1000
+	r.WriteObject(context.Background(), "file", strings.Repeat("O", old), time.Now().Add(-100*time.Hour))
+	o, err := c.fremote.NewObject(context.Background(), "file")
+	require.NoError(t, err)
+	item, _ := c.get("file")
+	require.NoError(t, item.Open(o))
+	_, err = item.WriteAt([]byte("NEW"), 0)
+	require.NoError(t, err)
+	image, size := killImage(t), old
+	for _, n := range []int{128, 256 << 10, 256 << 10, 256 << 10, 256<<10 - 129, 1} {
+		var killed string
+		withImage(t, c, image, func(c *Cache) {
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(o))
+			_, err := item.WriteAt(bytes.Repeat([]byte("N"), n), int64(size))
+			require.NoError(t, err)
+			item.Flush()
+			killed = killImage(t)
+			require.NoError(t, item.Close(nil))
+		})
+		size += n
+		for _, dir := range []string{image, killed} {
+			withImage(t, c, dir, func(c *Cache) {
+				item, _ := c.get("file")
+				assert.Equal(t, size < old+1<<20, item.cutOffReason() != "", "%d, killed %t", size, dir == killed)
+			})
 		}
 	}
 }
