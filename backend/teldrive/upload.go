@@ -756,6 +756,9 @@ func logCause(err error) string {
 	var errno syscall.Errno
 	switch {
 	case errors.As(err, &apiErr):
+		if apiErr.foreignMissing() {
+			return apiErr.Error()
+		}
 		if apiErr.Code == "" {
 			return fmt.Sprintf("TelDrive API error %d", apiErr.StatusCode)
 		}

@@ -44,6 +44,8 @@ When TelDrive does not answer, for example while it is updated, the listing of
 a folder waits for it for up to 2 minutes and then gives an error. Plex takes a
 folder with an error for an empty one and deletes its items. Opening or looking
 up a single file does not wait. rclone does not start a mount without TelDrive.
+A 404 that TelDrive did not send counts as no answer too: a proxy before it can
+give one while TelDrive restarts.
 
 ### Trash
 

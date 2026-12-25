@@ -3,6 +3,7 @@ package teldrive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -50,6 +51,8 @@ func TestProxy404IsTemporary(t *testing.T) {
 		"hash":   func(ctx context.Context, _ *Fs, o *Object) error { _, err := o.Hash(ctx, telDriveHash); return err },
 		"remove": func(ctx context.Context, _ *Fs, o *Object) error { return o.Remove(ctx) },
 		"rmdir":  func(ctx context.Context, f *Fs, _ *Object) error { return f.Rmdir(ctx, "dir/empty") },
+		"purge":  func(ctx context.Context, f *Fs, _ *Object) error { return f.Purge(ctx, "dir") },
+		"mkdir":  func(ctx context.Context, f *Fs, _ *Object) error { return f.Mkdir(ctx, "dir/empty") },
 		"move": func(ctx context.Context, f *Fs, _ *Object) error {
 			return f.moveTo(ctx, "file-id", "file", "file", "dir-id", "other-id")
 		},
@@ -109,6 +112,10 @@ func TestProxy404IsTemporary(t *testing.T) {
 				require.Error(t, err)
 				assert.NotErrorIs(t, err, fs.ErrorObjectNotFound)
 				assert.NotErrorIs(t, err, fs.ErrorDirNotFound)
+				assert.ErrorContains(t, err, "a proxy before it")
+				apiErr, ok := errors.AsType[*apiError](err)
+				require.True(t, ok)
+				assert.Equal(t, kind != "gone", apiErr.ServerIsAway(), "a listing waits")
 				assert.EqualValues(t, fs.GetConfig(t.Context()).LowLevelRetries, requests.Load())
 			})
 		}
@@ -127,7 +134,13 @@ func TestTelDrive404IsMissing(t *testing.T) {
 	_, err := o.fs.getFileShares(t.Context(), "file-id")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 	assert.NoError(t, (&objectChunkWriter{o: o, uploadInfo: &uploadInfo{uploadID: "upload"}}).Abort(t.Context()))
-	assert.EqualValues(t, 3, requests.Load())
+	_, err = o.fs.findObject(t.Context(), "dir-id", "file")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	apiErr, ok := errors.AsType[*apiError](err)
+	require.True(t, ok)
+	assert.False(t, apiErr.ServerIsAway())
+	assert.NotContains(t, err.Error(), "proxy")
+	assert.EqualValues(t, 4, requests.Load())
 }
 
 // An older server has no guarded upload route and answers a plain 404 or 405.

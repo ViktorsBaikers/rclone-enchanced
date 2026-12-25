@@ -350,6 +350,9 @@ func (e *apiError) Error() string {
 	if e == nil {
 		return "TelDrive API error"
 	}
+	if e.foreignMissing() {
+		return fmt.Sprintf("TelDrive API error %d (%s)", e.StatusCode, foreignCause)
+	}
 	if e.Code != "" && e.Message != "" {
 		return fmt.Sprintf("TelDrive API error %d (%s): %s", e.StatusCode, e.Code, e.Message)
 	}
@@ -359,6 +362,9 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("TelDrive API error %d", e.StatusCode)
 }
 
+// foreignCause is the likely cause of an answer that foreignMissing reports.
+const foreignCause = "not from TelDrive but from a proxy before it, or api_host is wrong"
+
 // foreignMissing reports a 404 or 410 without TelDrive's error.code. A proxy
 // can send one while TelDrive restarts, so it does not prove that a file or
 // folder is missing.
@@ -367,11 +373,13 @@ func (e *apiError) foreignMissing() bool {
 }
 
 // ServerIsAway reports whether TelDrive did not answer: it or a proxy before it
-// says that it is not there for now.
+// says that it is not there for now. Some proxies say that with a 404.
 func (e *apiError) ServerIsAway() bool {
 	switch e.StatusCode {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return true
+	case http.StatusNotFound:
+		return e.foreignMissing()
 	}
 	return false
 }

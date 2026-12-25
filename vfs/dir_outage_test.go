@@ -161,6 +161,41 @@ func TestListingWaitEnds(t *testing.T) {
 	})
 }
 
+// A proxy answers 404 while TelDrive restarts. That says nothing about a folder
+// or a file, but a 404 of TelDrive itself is final.
+func TestB3VFSListingProxy404(t *testing.T) {
+	c := new(b3VFSCatalog)
+	c.replace(b3VFSNestedRows(false)...)
+	var proxy atomic.Bool
+	f, _ := b3VFSBackend(t, "", func(w http.ResponseWriter, r *http.Request) {
+		if proxy.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		c.serve(w, r)
+	})
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	node, err := v.Stat("a")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+
+	proxy.Store(true)
+	_, err = v.Stat("a/b")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ENOENT)
+	time.AfterFunc(4*time.Second, func() { proxy.Store(false) })
+	nodes, err := dir.ReadDirAll()
+	require.NoError(t, err)
+	require.NotEmpty(t, nodes)
+
+	dir.ForgetAll()
+	c.fail(b3A, http.StatusNotFound)
+	start := time.Now()
+	_, err = dir.ReadDirAll()
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 10*time.Second)
+}
+
 // With TelDrive only 502, 503 and 504 mean that the server is away.
 func TestB3VFSListingOutage(t *testing.T) {
 	for status, waits := range map[int]bool{401: false, 403: false, 404: false, 500: false, 502: true, 503: true, 504: true} {
