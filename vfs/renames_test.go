@@ -1,0 +1,206 @@
+package vfs
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/walk"
+	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// everyFile returns the contents of all files, once as the VFS shows them and once
+// as they are on the remote.
+func everyFile(t *testing.T, v *VFS) (view, remote map[string]string) {
+	view, remote = map[string]string{}, map[string]string{}
+	var read func(dir string)
+	read = func(dir string) {
+		nodes, err := v.ReadDir(dir)
+		require.NoError(t, err)
+		for _, node := range nodes {
+			name := path.Join(dir, node.Name())
+			assert.Equal(t, name, node.(Node).Path())
+			if node.IsDir() {
+				read(name)
+			} else {
+				b, err := v.ReadFile(name)
+				require.NoError(t, err)
+				view[name] = string(b)
+			}
+		}
+	}
+	read("")
+	require.NoError(t, walk.ListR(context.Background(), v.f, "", true, -1, walk.ListObjects, func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			b, err := os.ReadFile(path.Join(v.f.Root(), entry.Remote()))
+			require.NoError(t, err)
+			remote[entry.Remote()] = string(b)
+		}
+		return nil
+	}))
+	return view, remote
+}
+
+// The directory t is renamed to d while something moves into it, out of it or in
+// it. Each of the two starts at each step of the other one. Files with an object on
+// the remote and those with changes that are not sent yet end in the right place.
+func TestRenameDuringDirRename(t *testing.T) {
+	const old, changed = "on the remote", "changed, not sent"
+	for _, test := range []struct{ name, from, to, ends string }{
+		{"into", "a/f", "t/f", "d/f"},
+		{"two levels into", "a/f", "t/s/f", "d/s/f"},
+		{"over a file", "a/f", "t/s/other", "d/s/other"},
+		{"out", "t/s/f", "a/f", "a/f"},
+		{"inside", "t/s/f", "t/u/f", "d/u/f"},
+		{"directory into", "a", "t/s/a", "d/s/a/f"},
+		{"directory out", "t/s", "a/s", "a/s/f"},
+	} {
+		for _, step := range []string{"lookup", "move", "moved", "dirmove", "dirmoved"} {
+			for _, dirty := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s,%s,dirty=%v", test.name, step, dirty), func(t *testing.T) {
+					r, f, v := newHookVFS(t)
+					want := map[string]string{test.ends: old}
+					for _, name := range []string{"a/other", "t/s/other", "t/u/other"} {
+						putRemote(t, r, name, name)
+					}
+					file := test.from
+					if !strings.HasSuffix(file, "f") {
+						file += "/f"
+					}
+					putRemote(t, r, file, old)
+					if dirty {
+						writeString(t, v, file, changed)
+						want[test.ends] = changed
+					}
+					// The kernel has nodes, no paths.
+					var dirs [2]*Dir
+					for i, name := range []string{test.from, test.to} {
+						dir, _, err := v.StatParent(name)
+						require.NoError(t, err)
+						dirs[i] = dir
+					}
+					renames := map[bool]func() error{
+						true:  func() error { return v.root.Rename("t", "d", v.root) },
+						false: func() error { return dirs[0].Rename(path.Base(test.from), path.Base(test.to), dirs[1]) },
+					}
+					inDir := strings.HasPrefix(step, "dir")
+					var once sync.Once
+					other := make(chan error, 1)
+					f.hook = func(ctx context.Context, op, remote string) error {
+						if op == step {
+							once.Do(func() {
+								ended := make(chan struct{})
+								go func() {
+									other <- renames[!inDir]()
+									close(ended)
+								}()
+								select {
+								case <-ended:
+								case <-time.After(20 * time.Millisecond):
+								}
+							})
+						}
+						return nil
+					}
+					require.NoError(t, renames[inDir]())
+					once.Do(func() { other <- renames[!inDir]() }) // it has no such step
+					select {
+					case err := <-other:
+						require.NoError(t, err)
+					case <-time.After(20 * time.Second):
+						t.Fatal("the renames wait for each other")
+					}
+					require.NoError(t, v.Rename("d", "e")) // takes the item of each file along
+					require.NoError(t, v.Rename("e", "d"))
+					view, _ := everyFile(t, v)
+					assert.Equal(t, want[test.ends], view[test.ends], view)
+					uploadNow(t, v)
+					v.root.ForgetAll()
+					view, remote := everyFile(t, v)
+					assert.Equal(t, want[test.ends], view[test.ends])
+					assert.Equal(t, view, remote)
+					files := 4
+					if path.Base(test.to) == "other" {
+						files = 3
+					}
+					assert.Len(t, remote, files, remote)
+				})
+			}
+		}
+	}
+}
+
+// A rename that the server does not answer holds up only those that touch its
+// paths.
+func TestRenameWaitsOnlyForItsPaths(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	for _, name := range []string{"a/f", "a/g", "a/s/f", "ab/s/f", "b/s/f", "c/f"} {
+		putRemote(t, r, name, name)
+	}
+	silent, answer := make(chan struct{}), make(chan struct{})
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "move" && remote == "a/f" {
+			close(silent)
+			<-answer
+		}
+		return nil
+	}
+	rename := func(from, to string) chan error {
+		done := make(chan error, 1)
+		go func() { done <- v.Rename(from, to) }()
+		return done
+	}
+	first := rename("a/f", "b/s/f")
+	<-silent
+	for _, names := range [][2]string{{"a/g", "b/g"}, {"a/s", "a/t"}, {"ab", "ac"}, {"c/f", "b/f"}, {"c", "a/c"}} {
+		select {
+		case err := <-rename(names[0], names[1]):
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("a rename waits which has nothing to do with it: ", names)
+		}
+	}
+	above := []chan error{rename("a", "x"), rename("b", "y")}
+	time.Sleep(50 * time.Millisecond)
+	for _, done := range above {
+		assert.Empty(t, done)
+	}
+	close(answer)
+	require.NoError(t, <-first)
+	for _, done := range above {
+		require.NoError(t, <-done)
+	}
+	view, remote := everyFile(t, v)
+	assert.Equal(t, "a/f", view["y/s/f"])
+	assert.Equal(t, view, remote)
+}
+
+// A file that is still written gets its new name on the remote when that ends. By
+// then its directory can have another one.
+func TestDelayedRenameAfterDirRename(t *testing.T) {
+	r := fstest.NewRun(t)
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeOff
+	v := New(context.Background(), r.Fremote, &opt)
+	t.Cleanup(v.Shutdown)
+	putRemote(t, r, "t/other", "t/other")
+	h, err := v.OpenFile("f", os.O_WRONLY|os.O_CREATE, 0o600)
+	require.NoError(t, err)
+	_, err = h.Write([]byte("0123456789"))
+	require.NoError(t, err)
+	require.NoError(t, v.Rename("f", "t/f"))
+	require.NoError(t, v.Rename("t", "d"))
+	require.NoError(t, h.Close())
+	view, remote := everyFile(t, v)
+	assert.Equal(t, map[string]string{"d/f": "0123456789", "d/other": "t/other"}, remote)
+	assert.Equal(t, remote, view)
+}

@@ -195,6 +195,7 @@ type VFS struct {
 	namespace        *dirNamespace // only for backends with scoped notifications
 	refreshing       atomic.Pointer[treeRefresh]
 	inUse            atomic.Int32 // count of number of opens
+	renames          renames      // renames under way
 
 	dirReadWait func(time.Duration) // nil sleeps for real
 }

@@ -230,12 +230,12 @@ func (f *File) renameDir(pause *vfscache.Pause) {
 		err = commit(func() error { return nil })
 	}
 	if err != nil {
-		fs.Infof(cachePath, "Dir.Rename failed in Cache: %v", err)
+		fs.Errorf(cachePath, "Dir.Rename to %q failed in Cache: %v", newPath, err)
 	}
 }
 
 // applyPendingRename runs a previously set rename operation if there are no
-// more remaining writers. Call without lock held.
+// more remaining writers. Call without lock held, also without muRW.
 func (f *File) applyPendingRename() {
 	f.mu.RLock()
 	fun := f.pendingRenameFun
@@ -245,18 +245,17 @@ func (f *File) applyPendingRename() {
 		return
 	}
 	fs.Debugf(f.Path(), "Running delayed rename now")
+	defer f.VFS().beginRename(func() []string { return []string{f.CachePath()} })()
 	if err := fun(f.ctx); err != nil {
 		fs.Errorf(f.Path(), "delayed File.Rename error: %v", err)
 	}
 }
 
-// errDirMoved says that a directory above moved during the rename of a file. With
-// the names from before its changes would stay in the old directory.
-var errDirMoved = errors.New("directory was moved meanwhile")
-
 // rename attempts to immediately rename a file if there are no open writers.
 // Otherwise it will queue the rename operation on the remote until no writers
 // remain.
+//
+// Call between beginRename and its end, so that no directory above moves.
 func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	f.mu.RLock()
 	d := f.d
@@ -290,6 +289,9 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 
 	delayed := false // the file has its new name already
 	renameCall := func(ctx context.Context) (err error) {
+		if delayed {
+			newPath = f.CachePath() // a directory above may have moved since
+		}
 		// chain rename calls if any
 		if oldPendingRenameFun != nil {
 			err := oldPendingRenameFun(ctx)
@@ -358,9 +360,6 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		fs.Debugf(f.Path(), "Updating file with %v %p", newObject, f)
 		commit := func(swap func() error) error {
 			finish := func() error {
-				if !delayed && newObject == nil && (f._cachePath() != oldPath || path.Join(destDir.path, newCacheName) != newPath) {
-					return errDirMoved
-				}
 				err := swap()
 				if err == nil || newObject != nil {
 					f.pendingRenameFun = nil
@@ -384,9 +383,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		if d.vfs.cache == nil {
 			return commit(func() error { return nil })
 		}
-		if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture, pause, commit); errors.Is(err, errDirMoved) {
-			return err
-		} else if err != nil {
+		if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture, pause, commit); err != nil {
 			fs.Errorf(f.Path(), "File.Rename failed in Cache: %v", err)
 			if newObject == nil {
 				return err // the file is only in the cache, under its old name
@@ -414,10 +411,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		})
 	}
 
-	if err := renameCall(ctx); !errors.Is(err, errDirMoved) {
-		return err
-	}
-	return f.rename(ctx, destDir, newName)
+	return renameCall(ctx)
 }
 
 // replacedObject returns the file on the remote that the changes at cachePath
@@ -557,10 +551,10 @@ func (f *File) addWriter(h Handle) {
 	f.mu.Unlock()
 }
 
-// delWriter removes a write handle from the file
+// delWriter removes a write handle from the file. The caller has to call
+// applyPendingRename after that.
 func (f *File) delWriter(h Handle) {
 	f.mu.Lock()
-	defer f.applyPendingRename()
 	defer f.mu.Unlock()
 	var found = -1
 	for i := range f.writers {

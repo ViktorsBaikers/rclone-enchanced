@@ -210,6 +210,9 @@ func (fh *RWFileHandle) updateSize() {
 // to give the user a chance to recover it.
 func (fh *RWFileHandle) close() (err error) {
 	defer log.Trace(fh.logPrefix(), "")("err=%v", &err)
+	if !fh.readOnly() {
+		defer fh.file.applyPendingRename() // after muRW is unlocked
+	}
 	fh.file.muRW.Lock()
 	defer fh.file.muRW.Unlock()
 

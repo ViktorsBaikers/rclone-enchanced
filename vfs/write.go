@@ -221,6 +221,7 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 	// leave writer open until file is transferred
 	defer func() {
 		fh.file.delWriter(fh)
+		fh.file.applyPendingRename()
 	}()
 	// If file not opened and not safe to truncate then leave file intact
 	if !fh.opened && !fh.safeToTruncate() {

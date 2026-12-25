@@ -1587,8 +1587,11 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	if err := destDir.checkName(newName); err != nil {
 		return err
 	}
-	oldPath := path.Join(d.Path(), oldName)
-	newPath := path.Join(destDir.Path(), newName)
+	var oldPath, newPath string
+	defer d.vfs.beginRename(func() []string {
+		oldPath, newPath = path.Join(d.Path(), oldName), path.Join(destDir.Path(), newName)
+		return []string{oldPath, newPath}
+	})()
 	// fs.Debugf(oldPath, "Dir.Rename to %q", newPath)
 	oldNode, err := d.stat(oldName)
 	if err != nil {
