@@ -804,6 +804,12 @@ func (f *File) _applyPendingModTime() error {
 
 // Apply a pending mod time
 func (f *File) applyPendingModTime() error {
+	f.mu.RLock()
+	pending := !f.pendingModTime.IsZero() && !f.gone
+	f.mu.RUnlock()
+	if pending {
+		f.refresh()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f._applyPendingModTime()

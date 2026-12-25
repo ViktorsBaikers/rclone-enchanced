@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -131,4 +132,39 @@ func TestSetModTimeAfterDirRename(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "0B23456789", string(b))
 	require.NoError(t, reader.Close())
+}
+
+// The time set while a file is open for writing reaches it at the close, also if
+// the directory was moved meanwhile.
+func TestPendingModTimeAfterDirRename(t *testing.T) {
+	for _, use := range []string{"nothing", "read", "write"} {
+		for _, move := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/move=%v", use, move), func(t *testing.T) {
+				r, v := newWriteBackVFS(t)
+				putRemote(t, r, "a/f", "0123456789")
+				h, err := v.OpenFile("a/f", os.O_RDWR, 0)
+				require.NoError(t, err)
+				switch use {
+				case "read":
+					_, err = h.ReadAt(make([]byte, 3), 0)
+				case "write":
+					_, err = h.WriteAt([]byte("0"), 0)
+				}
+				require.NoError(t, err)
+				require.NoError(t, h.Node().SetModTime(t1))
+				name := "a/f"
+				if move {
+					name = "b/f"
+					require.NoError(t, v.Rename("a", "b"))
+				}
+				assert.NoError(t, h.Close())
+				if use == "write" {
+					uploadNow(t, v)
+				}
+				o, err := r.Fremote.NewObject(t.Context(), name)
+				require.NoError(t, err)
+				fstest.AssertTimeEqualWithPrecision(t, name, t1, o.ModTime(t.Context()), r.Fremote.Precision())
+			})
+		}
+	}
 }
