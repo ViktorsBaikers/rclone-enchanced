@@ -2015,34 +2015,53 @@ func (r *ReadRequest) String() string {
 // resp must not be used afterwards.
 func (r *ReadRequest) Respond(resp *ReadResponse) {
 	n := len(resp.Data)
-	if resp.buf == nil || n > r.Size || n > 0 && &resp.Data[0] != &resp.buf[outHeaderSize] {
+	if resp.buf == nil || n > r.Size || n > 0 && &resp.Data[0] != &resp.buf.data[outHeaderSize] {
 		buf := newBuffer(uintptr(n))
 		buf = append(buf, resp.Data...)
 		r.respond(buf)
 		return
 	}
-	clear(resp.buf[:outHeaderSize])
-	r.respond(resp.buf[:outHeaderSize+n])
-	readBuffers.Put(resp.buf)
+	clear(resp.buf.data[:outHeaderSize])
+	r.respond(resp.buf.data[:outHeaderSize+n])
+	resp.buf.pool.Put(resp.buf)
 }
 
 const outHeaderSize = int(unsafe.Sizeof(outHeader{}))
 
-// A readBuffer has room for the header and the data of the largest read of the
-// default readahead. Only a program that reads past the page cache asks for more.
-type readBuffer [outHeaderSize + maxWithoutMaxPages]byte
+// A readBuffer has room for the header and the data of a read.
+type readBuffer struct {
+	data []byte
+	pool *sync.Pool
+}
 
-var readBuffers = sync.Pool{New: func() any { return new(readBuffer) }}
+// readBuffers has a pool for the reads of the default readahead, and others for
+// reads of up to 2, 4 and 8 times that. With InitMaxPages the kernel sends those
+// for a program that reads as much at once.
+var readBuffers [4]sync.Pool
+
+func getReadBuffer(size int) *readBuffer {
+	room := maxWithoutMaxPages
+	for i := range readBuffers {
+		if size <= room {
+			if buf, ok := readBuffers[i].Get().(*readBuffer); ok {
+				return buf
+			}
+			return &readBuffer{make([]byte, outHeaderSize+room), &readBuffers[i]}
+		}
+		room *= 2
+	}
+	return nil
+}
 
 // NewResponse returns a response with empty Data that has room for r.Size
 // bytes, which Respond can send without a copy. That room holds old data of other
 // reads: Data must not become longer than what was written to it.
 func (r *ReadRequest) NewResponse() *ReadResponse {
-	if r.Size > maxWithoutMaxPages {
+	buf := getReadBuffer(r.Size)
+	if buf == nil {
 		return &ReadResponse{Data: make([]byte, 0, r.Size)}
 	}
-	buf := readBuffers.Get().(*readBuffer)
-	return &ReadResponse{Data: buf[outHeaderSize : outHeaderSize : outHeaderSize+r.Size], buf: buf}
+	return &ReadResponse{Data: buf.data[outHeaderSize : outHeaderSize : outHeaderSize+r.Size], buf: buf}
 }
 
 // A ReadResponse is the response to a ReadRequest.
