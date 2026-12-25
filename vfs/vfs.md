@@ -30,6 +30,10 @@ the directory cache expires if the backend configured does not support
 polling for changes. If the backend supports polling, changes will be
 picked up within the polling interval.
 
+If a file is replaced directly on the cloud storage while a program has it open
+for writing on the mount, programs which read it through the mount at the same
+time can get bytes of both versions, without an error.
+
 You can send a `SIGHUP` signal to rclone for it to flush all
 directory caches, regardless of how old they are.  Assuming only one
 rclone instance is running, you can reset the cache like this:
