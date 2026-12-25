@@ -13,6 +13,10 @@ import (
 // A sync of a file writes the changes in the cache to the disk, whatever handle
 // is used, and an error reaches the caller.
 func TestSyncReachesCache(t *testing.T) {
+	// Other packages, which are tested at the same time, use the usual one
+	previous := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(previous)) })
 	r, v := newWriteBackVFS(t)
 	putRemote(t, r, "clean", "contents")
 	_, err := v.ReadFile("clean")
