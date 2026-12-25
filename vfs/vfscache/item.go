@@ -103,6 +103,7 @@ type Item struct {
 	pause             *Pause       // this has set admissionChanging
 	handles           int          // file handles that hold the item, opened or not
 	owner             any          // the file of the first of these handles
+	waited            bool         // changed in an earlier run and not since, see _compareWithRemote
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	savedRead         int64        // how much of the file was present at the last of them
@@ -256,6 +257,7 @@ func newItem(c *Cache, name string) (item *Item) {
 		item.changes++ // of an earlier run
 	}
 	guarded := c.guarded()
+	item.waited = item.mayReplace && !guarded
 	if statErr != nil && exists {
 		missing := os.IsNotExist(statErr) && !guarded
 		if item.info.Dirty && missing {
@@ -1381,6 +1383,13 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	if item.storeCancel != nil {
 		return errors.New("vfs cache: writeback already active")
 	}
+	found, err := item._compareWithRemote(ctx)
+	if err == nil {
+		err = current()
+	}
+	if err != nil {
+		return err
+	}
 	if err := item._completeFromRemote(ctx); err != nil {
 		return err
 	}
@@ -1484,6 +1493,9 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		}
 	}
 	o := item.o
+	if o == nil {
+		o = found
+	}
 	item.mayReplace = true // also if this fails or is canceled, the file can be on the remote
 	unlockMutexForCall(&item.mu, func() {
 		o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
@@ -1590,7 +1602,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 
 	// Show item is clean and is eligible for cache removal
-	item.info.Dirty, item.syncErr = false, nil
+	item.info.Dirty, item.waited, item.syncErr = false, false, nil
 	item.uploads++
 	item.admissionUnsaved = false
 	item.incompleteLogged = false
@@ -2027,6 +2039,33 @@ func (item *Item) _checkNewer(o fs.Object) {
 		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded",
 			fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
 	}
+}
+
+// _compareWithRemote is _checkNewer right before the upload, as the start can be a
+// day ago, or could not reach the remote. An upload waits until this can be told. It
+// returns the version on the remote, if there is one.
+//
+// Call with the lock held. It may unlock.
+func (item *Item) _compareWithRemote(ctx context.Context) (o fs.Object, err error) {
+	if state, _ := item._admissionStateLocked(); !item.waited || item.info.Conflict || item._isCutOff() || state.RequestKey != "" {
+		return nil, nil
+	}
+	name := item.name
+	unlockMutexForCall(&item.mu, func() { o, err = item.c.fremote.NewObject(ctx, name) })
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("vfs cache: failed to compare with the remote version: %w", err)
+	} else if !item.waited || item.name != name {
+		return nil, errors.New("vfs cache: file was changed or renamed meanwhile")
+	}
+	item._checkNewer(o)
+	if item.info.CutOff {
+		return nil, item._save()
+	} else if item.info.Conflict {
+		return nil, cmp.Or[error](item._save(), nameTakenError{})
+	}
+	return o, nil
 }
 
 // addVirtual puts the file into the directory listings, unless it was removed.
@@ -3094,6 +3133,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		item.info.Unclosed = oldInfo.Unclosed
 		item.admissionErr, item.admissionFrozen, item.mayReplace = oldAdmissionErr, oldFrozen, oldMayReplace
 	}
+	item.waited = item.waited && err != nil // a program chose the new name
 	item.admissionChanging = false
 	item.cond.Broadcast()
 	item.mu.Unlock()

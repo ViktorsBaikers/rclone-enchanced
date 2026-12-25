@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -83,12 +84,19 @@ func newOutageCache(t *testing.T) (*fstest.Run, *Cache, *lookupOutageFs) {
 }
 
 // A fully cached dirty file whose start-up lookup fails is listed and
-// uploaded, as upstream does.
+// uploaded once the remote can be compared again.
 func TestItemReloadLookupErrorPresentUploads(t *testing.T) {
-	r, c, _ := newOutageCache(t)
+	r, c, f := newOutageCache(t)
 	writeDirtyEntry(t, c, "full.txt", "full bytes", 10, 10, "")
 	require.NoError(t, c.reload(context.Background()))
 	assert.Equal(t, []avInfo{{Remote: "full.txt", Size: 10}}, avInfos.get())
+	require.Eventually(t, func() bool {
+		queue := c.writeback.Queue()
+		return len(queue) == 1 && queue[0].Tries > 0
+	}, 10*time.Second, time.Millisecond)
+	_, puts := f.counts()
+	assert.Zero(t, puts, "sent without knowing what the remote has")
+	f.restore()
 	require.Eventually(t, func() bool {
 		_, err := r.Fremote.NewObject(context.Background(), "full.txt")
 		return err == nil
@@ -101,6 +109,47 @@ func TestItemReloadLookupErrorPresentUploads(t *testing.T) {
 		uploading, queued := c.writeback.Stats()
 		return !item.IsDirty() && uploading == 0 && queued == 0
 	}, 10*time.Second, time.Millisecond)
+}
+
+// What another client stores is not replaced by an older change that waited in the
+// cache, also if the start could not look for it or if it came after the start.
+func TestNewerRemoteIsNotReplacedByWaitingFile(t *testing.T) {
+	for _, down := range []bool{false, true} {
+		for _, newer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lookup fails at the start %v/newer version %v", down, newer), func(t *testing.T) {
+				r, c, f := newOutageCache(t)
+				ctx := context.Background()
+				r.WriteObject(ctx, "full.txt", "the base", time.Now().Add(-100*time.Hour))
+				base, err := f.Fs.NewObject(ctx, "full.txt")
+				require.NoError(t, err)
+				writeDirtyEntry(t, c, "full.txt", "my changes", 10, 10, fs.Fingerprint(ctx, base, false))
+				if !down {
+					f.restore()
+				}
+				c.writeback.Suspend()
+				require.NoError(t, c.reload(ctx))
+				if newer {
+					r.WriteObject(ctx, "full.txt", "of another client", time.Now().Add(time.Hour))
+				}
+				f.restore()
+				c.writeback.Resume()
+				item, _ := c.get("full.txt")
+				require.Eventually(t, func() bool {
+					queue := c.writeback.Queue()
+					return !item.IsDirty() || len(queue) == 1 && queue[0].Tries > 0
+				}, 10*time.Second, time.Millisecond)
+				got, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "full.txt"))
+				require.NoError(t, err)
+				if newer {
+					assert.Equal(t, "of another client", string(got))
+					assert.True(t, c.InConflict("full.txt"), "the changes are kept")
+				} else {
+					assert.Equal(t, "my changes", string(got))
+				}
+				require.Eventually(t, func() bool { uploading, _ := c.writeback.Stats(); return uploading == 0 }, 10*time.Second, time.Millisecond)
+			})
+		}
+	}
 }
 
 // A partially cached dirty file whose start-up lookup fails is listed, is not
@@ -171,7 +220,8 @@ func TestItemReloadLookupErrorPartialOpenCloseNotSentSparse(t *testing.T) {
 // A new file (no remote fingerprint) with an application-written hole is
 // uploaded as is, as upstream does: the hole is legitimately zeros.
 func TestItemNewSparseFileUploads(t *testing.T) {
-	r, c, _ := newOutageCache(t)
+	r, c, f := newOutageCache(t)
+	f.restore()
 	writeDirtyEntry(t, c, "new.txt", "ABCDE", 10, 10, "")
 	item, _ := c.get("new.txt")
 	require.NoError(t, item.Open(nil))
