@@ -2007,7 +2007,7 @@ func (item *Item) reload(ctx context.Context) error {
 	if _, aware := item.c.fremote.(fs.UploadAdmissionChecker); aware {
 		state, err := store.LoadUploadAdmission(ctx)
 		if err != nil {
-			return fmt.Errorf("reload: upload journal is unavailable: %w", err)
+			return errors.Join(fmt.Errorf("reload: upload journal is unavailable: %w", err), item.addVirtual())
 		}
 		item.mu.Lock()
 		begun = state.RequestKey != ""
@@ -2056,7 +2056,7 @@ func (item *Item) reload(ctx context.Context) error {
 	// close the file to execute the writeback if needed
 	err = item.Close(nil)
 	if err != nil {
-		return err
+		return errors.Join(err, item.addVirtual()) // without write-back this was the upload
 	}
 	item.mu.Lock()
 	id := item.writeBackID
