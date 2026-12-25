@@ -209,7 +209,11 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 const refreshStartLimit = 5 * time.Second
 
 // refreshPause is the shortest time between two refreshes that nobody asked for.
-const refreshPause = time.Minute
+// It doubles with each one that failed, up to refreshPauseMax.
+const (
+	refreshPause    = time.Minute
+	refreshPauseMax = 30 * time.Minute
+)
 
 // refresh reads the whole tree at the start, and again each time that every
 // directory became stale at once, as when the change events had to start anew. One
@@ -238,7 +242,7 @@ func (vfs *VFS) refresh(pause time.Duration) {
 		}
 		if dirReadInvalidated(err) {
 			n._reset()
-			wait *= 2 // during a long import it may fail for hours
+			wait = min(2*wait, refreshPauseMax) // during a long import it may fail for hours
 		} else {
 			wait = pause
 		}

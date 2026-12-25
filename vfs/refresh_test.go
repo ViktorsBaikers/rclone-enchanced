@@ -1,15 +1,19 @@
 package vfs
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/rc"
+	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/require"
 )
@@ -244,5 +248,46 @@ func TestRefreshTries(t *testing.T) {
 		})
 		require.Equal(t, crossed == refreshTries, err != nil)
 		require.Equal(t, min(crossed+1, refreshTries), tries)
+	}
+}
+
+// A refresh that failed is made again, with pauses that grow to half an hour.
+func TestRefreshPauses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		list func(v *VFS, request int) error
+		want []int // minutes at which it asks the remote
+	}{
+		{"crossed", func(*VFS, int) error { return errDirReadInvalidated }, []int{0, 2, 6, 14, 30, 60, 90, 120}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inner, err := mockfs.NewFs(t.Context(), "mock", "", nil)
+				require.NoError(t, err)
+				f := &lateListFs{Fs: inner}
+				var v *VFS
+				var asked []int
+				requests := 0
+				start := time.Now()
+				f.features.ListR = func(context.Context, string, fs.ListRCallback) error {
+					if minute := int(time.Since(start).Minutes()); !slices.Contains(asked, minute) {
+						asked = append(asked, minute)
+					}
+					requests++
+					return tc.list(v, requests)
+				}
+				f.features.ScopedChangeNotify = func(_ context.Context, _ func(fs.ChangeScope) error, poll <-chan time.Duration) {
+					go func() { <-poll }()
+				}
+				opt := vfscommon.Opt
+				opt.PollInterval = 0
+				v = New(t.Context(), f, &opt)
+				defer v.Shutdown()
+				go v.refresh(refreshPause)
+				time.Sleep(125 * time.Minute)
+				synctest.Wait()
+				require.Equal(t, tc.want, asked)
+			})
+		})
 	}
 }
