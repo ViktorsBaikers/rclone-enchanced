@@ -128,6 +128,12 @@ func TestOpenWaitsForRelease(t *testing.T) {
 			if test.atOnce {
 				assert.Less(t, time.Since(start), releaseWait)
 			}
+			if direct { // the writer stays, so the next ones don't wait for it
+				start = time.Now()
+				next, _ := open(fuse.OpenReadOnly)
+				assert.Less(t, time.Since(start), releaseWait)
+				require.NoError(t, next.Release(context.Background(), nil))
+			}
 			wg.Wait()
 			if !test.release {
 				release()

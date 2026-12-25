@@ -62,6 +62,11 @@ func (fsys *FS) newHandle(handle vfs.Handle, flags fuse.OpenFlags, resp *fuse.Op
 		o.mu.Lock()
 	}
 	file := o.files[node]
+	if resp.Flags&fuse.OpenDirectIO == 0 && o._closing(node) { // as a log does that a shell and its programs write to: don't wait again
+		for fh := range file.directWriters {
+			fh.flushed.Store(false)
+		}
+	}
 	if file == nil {
 		file = &openFile{directWriters: make(map[*FileHandle]struct{})}
 		if o.files == nil {
