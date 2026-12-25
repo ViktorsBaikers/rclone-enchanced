@@ -3401,7 +3401,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 
 	var replaced *Item
 	if err == nil {
-		replaced, err = item.move(name, newName, sync, pause, commit)
+		replaced, err = item.move(name, newName, sync, mayTake, pause, commit)
 	}
 
 	item.mu.Lock()
@@ -3414,6 +3414,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	item.waited = item.waited && err != nil // a program chose the new name
 	item.admissionChanging = false
 	item.cond.Broadcast()
+	mayTake := overwrites
 	item.mu.Unlock()
 	if err == nil {
 		item.c.writeback.Rename(id, newName)
@@ -3432,8 +3433,9 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 // The data and the metadata are two files, so a record of the move is written
 // first. From then on a start after a crash finishes the move. No other move of
 // one of the names runs meanwhile and nobody creates a file under the old name,
-// or the record could be taken for one of another file.
-func (item *Item) move(name, newName string, sync bool, pause *Pause, commit renameCommit) (replaced *Item, err error) {
+// or the record could be taken for one of another file. overwrites is as for
+// Cache.rename.
+func (item *Item) move(name, newName string, sync, overwrites bool, pause *Pause, commit renameCommit) (replaced *Item, err error) {
 	c := item.c
 	c.beginMove(name, newName)
 	defer c.endMove(name, newName)
@@ -3449,7 +3451,7 @@ func (item *Item) move(name, newName string, sync bool, pause *Pause, commit ren
 	}
 	err = commit(func() (err error) {
 		for {
-			if replaced, err = item.swap(name, newName, record, pause); err != errDataAppeared {
+			if replaced, err = item.swap(name, newName, record, overwrites, pause); err != errDataAppeared {
 				return err
 			}
 			hasData = true
@@ -3528,8 +3530,9 @@ var errDataAppeared = errors.New("vfs cache item: opened during a move")
 
 // swap moves the data of the item, if there is a record, to newName and gives
 // it that name. It returns the item which had the name before, if any. If there
-// is data without a record it returns errDataAppeared.
-func (item *Item) swap(name, newName, record string, pause *Pause) (replaced *Item, err error) {
+// is data without a record it returns errDataAppeared. overwrites is as for
+// Cache.rename.
+func (item *Item) swap(name, newName, record string, overwrites bool, pause *Pause) (replaced *Item, err error) {
 	c := item.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -3577,6 +3580,8 @@ func (item *Item) swap(name, newName, record string, pause *Pause) (replaced *It
 			c._detach(replaced, "replaced by another file")
 		}
 		pause.dropRecord()
+	}
+		return nil, fmt.Errorf("vfs cache item: %q has changes of its own that are not uploaded", newName)
 	}
 	if replaced != nil {
 		replaced._stopSaveTimer()

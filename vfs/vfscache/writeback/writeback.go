@@ -418,8 +418,11 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	// Check to see if there are any uploads with the existing
 	// name and remove them. A held item is never dropped here: its
 	// dirty bytes would no longer be listed or retried.
+	//
+	// Without a new name there is nothing to replace. Then the other one is a
+	// file that has just left this name, and Rename follows for it.
 	for existingID, existingItem := range wb.lookup {
-		if existingID != id && existingItem.name == name && existingItem.held == "" {
+		if wbItem.name != name && existingID != id && existingItem.name == name && existingItem.held == "" {
 			wb._remove(existingID)
 		}
 	}

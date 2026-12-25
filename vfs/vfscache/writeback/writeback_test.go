@@ -771,6 +771,22 @@ func TestWriteBackRenameDuplicates(t *testing.T) {
 	assert.Equal(t, wbItem2.name, "one")
 }
 
+// A file that keeps its name replaces nothing: the other one with this name has
+// just left it.
+func TestWriteBackRenameSameName(t *testing.T) {
+	wb, cancel := newTestWriteBack(t)
+	defer cancel()
+	pi1, pi2 := newPutItem(t), newPutItem(t)
+	id1 := wb.Add(0, "one", 10, true, pi1.put)
+	wbItem1 := wb.lookup[id1]
+	id2 := wb.Add(0, "one", 10, true, pi2.put)
+	wb.Rename(id2, "one")
+	checkInLookup(t, wb, wbItem1)
+	wb.Rename(id1, "two")
+	checkInLookup(t, wb, wb.lookup[id2])
+	assert.Equal(t, "two", wbItem1.name)
+}
+
 func TestWriteBackCancelUpload(t *testing.T) {
 	wb, cancel := newTestWriteBack(t)
 	defer cancel()

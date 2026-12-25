@@ -1414,13 +1414,13 @@ func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, ca
 
 // DirRenameFile renames the item in the cache for a rename of a directory above.
 // commit has to run its argument, which changes the name. pause is as for
-// RenameCaptured.
+// RenameCaptured. It does not replace a file with changes.
 func (c *Cache) DirRenameFile(name string, newName string, pause *Pause, commit func(swap func() error) error) error {
 	return c.rename(clean(name), clean(newName), nil, nil, false, pause, commit)
 }
 
-// rename renames the item in the cache. overwrites says that newName can be a
-// file on the remote.
+// rename renames the item in the cache. overwrites says that newName can be
+// another file, which goes. A directory takes its files along and replaces none.
 func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, pause *Pause, commit renameCommit) (err error) {
 	c.makeRoom(newName)
 	for {
@@ -1448,6 +1448,9 @@ func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *R
 			if replaced = c.item[newName]; replaced != nil {
 				replaced.mu.Lock()
 				defer replaced.mu.Unlock()
+			if !overwrites {
+				return nil // whatever has the new name belongs there
+			}
 				c._detach(replaced, "replaced by another file")
 			}
 			pause.dropRecord()

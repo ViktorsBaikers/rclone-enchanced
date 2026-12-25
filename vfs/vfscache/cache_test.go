@@ -891,6 +891,49 @@ func TestCacheDirRenameLateName(t *testing.T) {
 	require.Equal(t, int64(12), size)
 }
 
+// The rename of a directory never costs a file its changes because there is one
+// with the new name already.
+func TestCacheDirRenameKeepsChanges(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		t.Run(fmt.Sprint("both=", both), func(t *testing.T) {
+			r, c := newTestCache(t)
+			c.opt.WriteBack = fs.Duration(time.Hour)
+			want := map[string]string{"b/f": "changes of b"}
+			if both {
+				want["a/f"] = "changes of a"
+			}
+			for name, contents := range want {
+				item, _ := c.get(name)
+				require.NoError(t, item.Open(nil))
+				_, err := item.WriteAt([]byte(contents), 0)
+				require.NoError(t, err)
+				require.NoError(t, item.Close(nil))
+			}
+			check := func(c *Cache) {
+				t.Helper()
+				for name, contents := range want {
+					require.NotNil(t, c.DirtyItem(name), name)
+					assert.Equal(t, contents, string(readItem(t, c, name)))
+				}
+				assert.Len(t, c.Queue()["queue"], len(want))
+			}
+			swap := func(swap func() error) error { return swap() }
+			assert.Equal(t, both, c.DirRenameFile("a/f", "b/f", nil, swap) != nil)
+			check(c)
+			assert.Equal(t, both, c.DirRename("a", "b", nil) != nil)
+			check(c)
+
+			// rclone is killed after the directory moved on the remote
+			r.WriteObject(context.Background(), "b/other", "", time.Now())
+			pause := c.PauseDirUploads("a")
+			require.NoError(t, pause.RecordDirMove("a", "b"))
+			image := killImage(t)
+			pause.Resume()
+			withImage(t, c, image, check)
+		})
+	}
+}
+
 // A file and a folder change places under one name, on the remote or here.
 func TestCacheFileAndFolderChangePlaces(t *testing.T) {
 	opt := vfscommon.Opt

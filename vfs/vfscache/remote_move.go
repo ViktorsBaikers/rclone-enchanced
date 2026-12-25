@@ -216,6 +216,11 @@ func (c *Cache) finishDirMove(record string, info Info) error {
 				err = nil
 			}
 			for _, name := range names {
+				var there Info
+				if exists, readErr := there.read(c.toOSPathMeta(path.Join(info.MoveTo, name))); exists && (readErr != nil || there.Dirty) {
+					err = errors.Join(err, fmt.Errorf("%q has changes of its own that are not uploaded", path.Join(info.MoveTo, name)))
+					continue
+				}
 				err = errors.Join(err, c.moveSaved(ctx, path.Join(info.MoveFrom, name), path.Join(info.MoveTo, name)))
 			}
 		}
