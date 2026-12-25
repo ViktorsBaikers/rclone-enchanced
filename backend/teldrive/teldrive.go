@@ -1320,7 +1320,12 @@ func (f *Fs) newObject(ctx context.Context, remote string) (fs.Object, error) {
 		return nil, err
 	}
 
+	unlock, err := places.lock(ctx, f.place(directoryID, leaf))
+	if err != nil {
+		return nil, err
+	}
 	res, err := f.findObject(ctx, directoryID, leaf)
+	unlock()
 	if dir, _ := dircache.SplitPath(remote); dir != "" && errors.Is(err, fs.ErrorObjectNotFound) && !f.opt.GuardedUpload {
 		// The server does not know the folder any more. A guarded upload must
 		// not follow the name to another folder.
@@ -1556,7 +1561,12 @@ func (f *Fs) putUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 
 // FindLeaf finds a directory of name leaf in the folder with ID pathID
 func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut string, found bool, err error) {
+	unlock, err := places.lock(ctx, f.place(pathID, leaf))
+	if err != nil {
+		return "", false, err
+	}
 	files, err := f.findObject(ctx, pathID, leaf)
+	unlock()
 	if err != nil {
 		return "", false, err
 	}
@@ -1776,8 +1786,8 @@ func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (string, error)
 	})
 	if apiErr := (*apiError)(nil); errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == "conflict" {
 		// Created by an attempt without an answer, or by another client.
-		if id, found, findErr := f.FindLeaf(ctx, pathID, leaf); findErr == nil && found {
-			return id, nil
+		if files, findErr := f.findObject(ctx, pathID, leaf); findErr == nil && len(files) != 0 && files[0].Kind == "folder" {
+			return files[0].Id, nil
 		}
 	}
 	if err != nil {
@@ -2139,6 +2149,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	for _, dc := range []*dircache.DirCache{srcFs.dirCache, f.dirCache} {
 		dc.ForgetPath(srcPath)
 		dc.ForgetPath(dstPath)
+		// A listing can have seen it on its way.
+		dc.ForgetPath(path.Join(path.Dir(dstPath), move.srcLeaf))
+		dc.ForgetPath(path.Join(path.Dir(srcPath), move.dstLeaf))
 	}
 	if err != nil {
 		move.failedAt = time.Now()

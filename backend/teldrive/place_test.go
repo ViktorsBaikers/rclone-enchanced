@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/backend/teldrive/api"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,6 +150,67 @@ func TestPlaceOfEntryOnItsWay(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Who looks for an entry while another one passes that name does not get that one.
+func TestPlaceLookupOfEntryOnItsWay(t *testing.T) {
+	for _, taken := range []bool{false, true} {
+		t.Run(fmt.Sprint("taken ", taken), func(t *testing.T) {
+			ctx := moveContext(t)
+			s := newPlaceServer(t, "src/a/one", "src/f", "dst/")
+			folder, file := "dst/a", "dst/f"
+			if taken {
+				s.add("dst/a/")
+				s.add("dst/f")
+				folder, file = "src/b", "src/g"
+			}
+			f := s.remote(ctx, "")
+			moved := s.folder("src/a")
+			var g errgroup.Group
+			look := func(call func() error) func() {
+				return func() {
+					done := make(chan struct{})
+					g.Go(func() error { defer close(done); return call() })
+					select {
+					case <-done:
+					case <-time.After(300 * time.Millisecond):
+					}
+				}
+			}
+			s.between = look(func() error { return f.Mkdir(ctx, folder) })
+			require.NoError(t, f.DirMove(ctx, f, "src/a", "dst/b"))
+			require.NoError(t, g.Wait())
+			id, err := f.dirCache.FindDir(ctx, folder, false)
+			require.NoError(t, err)
+			assert.NotEqual(t, moved, id)
+
+			one, err := f.NewObject(ctx, "src/f")
+			require.NoError(t, err)
+			s.between = look(func() error {
+				if _, err := f.NewObject(ctx, file); err != fs.ErrorObjectNotFound {
+					return fmt.Errorf("found the file on its way: %w", err)
+				}
+				return nil
+			})
+			_, err = f.Move(ctx, one, "dst/g")
+			require.NoError(t, err)
+			require.NoError(t, g.Wait())
+		})
+	}
+}
+
+// A listing between the two requests does not make the folder known by that name.
+func TestPlaceListingOfFolderOnItsWay(t *testing.T) {
+	ctx := moveContext(t)
+	s := newPlaceServer(t, "src/a/one", "dst/")
+	f := s.remote(ctx, "")
+	s.between = func() {
+		_, err := f.List(ctx, "dst")
+		assert.NoError(t, err)
+	}
+	require.NoError(t, f.DirMove(ctx, f, "src/a", "dst/b"))
+	_, err := f.dirCache.FindDir(ctx, "dst/a", false)
+	assert.ErrorIs(t, err, fs.ErrorDirNotFound)
 }
 
 func TestPlaceWaitIsCancelled(t *testing.T) {

@@ -19,7 +19,8 @@ func (f *Fs) place(directoryID, leaf string) place {
 // the entry is in the new folder with its old name, or in the old folder with
 // its new name. An upload that completes at that place replaces the entry,
 // which the server then deletes for good. So the requests that can put an entry
-// at a place wait for the move, and the move waits for them.
+// at a place wait for the move, and the move waits for them. A lookup waits as
+// well, or it takes the entry on its way for one that stays there.
 //
 // This works only within one process. Another client of the same server, such
 // as a second rclone or the web page, can still replace an entry on its way.
