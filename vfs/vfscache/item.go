@@ -3077,11 +3077,13 @@ func (item *Item) _finishMove(name, record string, sync bool, saves int) {
 }
 
 // _holdData opens the data for file handles which have not used it yet, before
-// the item loses its name. It returns whether it did.
+// the item loses its name. It returns whether it did. An open which waits for
+// the downloaders of another version has no data yet, and they must not get a
+// file to write to.
 //
 // call with the lock held
 func (item *Item) _holdData() (held bool, err error) {
-	if item.unlinked || item.handles == 0 || item.fd != nil {
+	if item.unlinked || item.handles == 0 || item.fd != nil || item.closing != nil {
 		return false, nil
 	}
 	fd, err := file.OpenFile(item.c.toOSPath(item.name), os.O_RDWR, 0)

@@ -181,23 +181,9 @@ func TestOpenLateAfterReplacement(t *testing.T) {
 func TestOpenWhileOldDownloadersClose(t *testing.T) {
 	const size = 1 << 20
 	_, c := newItemTestCacheHandleCaching(t, time.Minute)
-	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
-	older.hang.Store(true)
-	item := c.HandleItem("film", 1, false)
-	require.NoError(t, item.Open(older))
-	go func() { _, _ = item.ReadAt(make([]byte, 10), 0) }()
-	require.Eventually(t, func() bool { return older.opens.Load() > 0 }, 10*time.Second, time.Millisecond)
-	closeHandle(t, c, item) // in its grace period now
-
-	first, second := c.HandleItem("film", 1, false), c.HandleItem("film", 1, false)
-	opened := make(chan *Item)
-	go func() { opened <- openVersion(t, c, first, newer) }()
-	require.Eventually(t, func() bool {
-		item.mu.Lock()
-		defer item.mu.Unlock()
-		return item.opens == 1 && item.fd == nil
-	}, 10*time.Second, time.Millisecond)
-	second = openVersion(t, c, second, newer)
+	newer := newVersion(c, 'b', size)
+	first, opened := openWhileOldDownloadersClose(t, c, newer)
+	second := openVersion(t, c, c.HandleItem("film", 1, false), newer)
 	assert.Equal(t, "b", readLetters(t, second, size))
 	first = <-opened
 	assert.Equal(t, "b", readLetters(t, first, size))
@@ -210,22 +196,7 @@ func TestOpenWhileOldDownloadersClose(t *testing.T) {
 func TestRemovedWhileOldDownloadersClose(t *testing.T) {
 	const size = 1 << 20
 	_, c := newItemTestCacheHandleCaching(t, time.Minute)
-	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
-	older.hang.Store(true)
-	item := c.HandleItem("film", 1, false)
-	require.NoError(t, item.Open(older))
-	go func() { _, _ = item.ReadAt(make([]byte, 10), 0) }()
-	require.Eventually(t, func() bool { return older.opens.Load() > 0 }, 10*time.Second, time.Millisecond)
-	closeHandle(t, c, item)
-
-	first := c.HandleItem("film", 1, false)
-	opened := make(chan *Item)
-	go func() { opened <- openVersion(t, c, first, newer) }()
-	require.Eventually(t, func() bool {
-		item.mu.Lock()
-		defer item.mu.Unlock()
-		return item.opens == 1 && item.fd == nil
-	}, 10*time.Second, time.Millisecond)
+	first, opened := openWhileOldDownloadersClose(t, c, newVersion(c, 'b', size))
 	c.Remove("film")
 	writer := c.HandleItem("film", 2, true)
 	require.NoError(t, writer.Open(nil))
@@ -241,6 +212,43 @@ func TestRemovedWhileOldDownloadersClose(t *testing.T) {
 	assert.True(t, bytes.Equal(mine, data), "the file in the cache")
 	closeHandle(t, c, first)
 	closeHandle(t, c, writer)
+}
+
+// A film of another size is opened and then taken from its name while the open
+// waits for the downloaders of the version before. What these still write is not
+// for the new version.
+func TestRemovedWhileOldDownloadersWrite(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	first, opened := openWhileOldDownloadersClose(t, c, newVersion(c, 'b', size+4096))
+	c.Remove("film")
+	_, _, _ = first.WriteAtNoOverwrite(bytes.Repeat([]byte("a"), 4096), 8192) // an old downloader
+	first = <-opened
+	assert.Equal(t, "b", readLetters(t, first, size+4096))
+	closeHandle(t, c, first)
+}
+
+// openWhileOldDownloadersClose opens newer while the downloaders of another
+// version hang. It returns meanwhile, and opened gets the item at the end.
+func openWhileOldDownloadersClose(t *testing.T, c *Cache, newer *version) (item *Item, opened chan *Item) {
+	older := newVersion(c, 'a', 1<<20)
+	older.hang.Store(true)
+	item = c.HandleItem("film", 1, false)
+	require.NoError(t, item.Open(older))
+	go func() { _, _ = item.ReadAt(make([]byte, 10), 0) }()
+	require.Eventually(t, func() bool { return older.opens.Load() > 0 }, 10*time.Second, time.Millisecond)
+	closeHandle(t, c, item) // in its grace period now
+	item, opened = c.HandleItem("film", 1, false), make(chan *Item)
+	go func() {
+		defer close(opened)
+		opened <- openVersion(t, c, item, newer)
+	}()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.opens == 1 && item.fd == nil
+	}, 10*time.Second, time.Millisecond)
+	return item, opened
 }
 
 // The close of a changed file fetches its missing parts first. Another handle can
