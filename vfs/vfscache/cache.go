@@ -1059,7 +1059,8 @@ func (c *Cache) Item(name string) (item *Item) {
 // change of the name reaches handles which have not opened the item yet.
 //
 // created says that the handle creates the file. Then an item which is still
-// held by handles of another file belongs to a file that is gone.
+// held by handles of another file belongs to a file that is gone, as it does
+// after Leave. Changes through those handles fail.
 //
 // name should be a remote path not an osPath
 func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
@@ -1067,35 +1068,68 @@ func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
 	c.mu.Lock()
 	item, _ := c._get(name)
 	item.mu.Lock()
-	if created && item.handles > 0 && item.owner != owner && !item.info.Dirty {
+	if (created || item.left) && item.handles > 0 && item.owner != owner && !item.info.Dirty {
+		item.stale = true
 		item.mu.Unlock()
 		c.mu.Unlock()
-		c.remove(name, item, "file was deleted on the remote")
+		c.remove(name, item, "file was deleted or replaced on the remote")
 		return c.HandleItem(name, owner, created)
 	}
 	defer c.mu.Unlock()
 	defer item.mu.Unlock()
 	if item.handles == 0 {
-		item.owner = owner
+		item.owner, item.left = owner, false
 	}
 	item.handles++
 	return item
 }
 
-// errUploaded says that an upload ended after the object of the file was read.
-var errUploaded = errors.New("vfs cache: the file was uploaded meanwhile")
+// Leave notes that name has got another file and the item of the one before is
+// left to its handles. The next handle gets an item of its own.
+func (c *Cache) Leave(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if item := c.item[clean(name)]; item != nil {
+		item.mu.Lock()
+		item.left = item.handles > 0
+		item.mu.Unlock()
+	}
+}
+
+// HasHandle reports whether a file handle has the item of name.
+func (c *Cache) HasHandle(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item := c.item[clean(name)]
+	if item == nil {
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.handles > 0
+}
+
+// errUploaded says that an upload ended after the object of the file was read, or
+// that another version of it was opened. Then OpenHandle has to look again.
+var errUploaded = errors.New("vfs cache: the file was uploaded or replaced meanwhile")
 
 // OpenHandle opens the item for a file handle that has got item. object returns
 // the object of the file, which may be nil. As the end of an upload changes it,
 // it is read again if one ends meanwhile: the uploaded file would be taken for
-// one that was deleted on the remote.
-func (c *Cache) OpenHandle(item *Item, object func() fs.Object) (*Item, error) {
+// one that was deleted on the remote. again is HandleItem for the file, or fails
+// if that is gone.
+func (c *Cache) OpenHandle(item *Item, object func() fs.Object, again func() (*Item, error)) (*Item, error) {
 	for {
 		item.mu.Lock()
 		uploads := item.uploads
 		item.mu.Unlock()
 		o := object()
-		if fresh := c.freshItem(item, o, uploads); fresh != item {
+		if c.detachOther(item, o, uploads) {
+			fresh, err := again()
+			if err != nil {
+				return item, err
+			}
+			c.ReleaseHandle(item)
 			item = fresh
 			continue
 		}
@@ -1105,36 +1139,51 @@ func (c *Cache) OpenHandle(item *Item, object func() fs.Object) (*Item, error) {
 	}
 }
 
-// freshItem returns the item to open for a file handle that has got item and
-// whose file had the object o, which may be nil, after that many uploads.
+// detachOther reports whether a file handle that has got item and whose file had
+// the object o, which may be nil, after that many uploads needs another item.
 //
-// This is a new one if other handles have a version of the file open which was
-// replaced on the remote. They go on reading that version and can not write.
-func (c *Cache) freshItem(item *Item, o fs.Object, uploads int) *Item {
+// That is so if other handles have a version of the file open which was replaced
+// on the remote. They go on reading that version and can not write.
+func (c *Cache) detachOther(item *Item, o fs.Object, uploads int) bool {
 	item.mu.Lock()
-	inUse := func() bool {
-		return item.uploads == uploads && item.opens > 0 && !item.unlinked && !item.info.Dirty && item.info.Fingerprint != ""
-	}
-	stale := inUse() && (o == nil || item.info.Fingerprint != fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint))
+	other := item._hasOther(o)
 	item.mu.Unlock()
-	if !stale {
-		return item
+	if !other {
+		return false
 	}
 	c.mu.Lock()
 	item.mu.Lock()
-	name, owner := item.name, item.owner
-	if !inUse() || c.item[name] != item {
+	if item.uploads != uploads || !item._hasOther(o) || !item.unlinked && c.item[item.name] != item {
 		item.mu.Unlock()
 		c.mu.Unlock()
-		return item
+		return false
+	}
+	if item.unlinked { // by another handle, before this one has opened it
+		item.mu.Unlock()
+		c.mu.Unlock()
+		return true
 	}
 	item.stale = true
 	c._detach(item, "stale (remote is different)")
 	c.mu.Unlock()
 	item._unlink()
 	item.mu.Unlock()
-	c.ReleaseHandle(item)
-	return c.HandleItem(name, owner, false)
+	return true
+}
+
+// _hasOther reports whether the item has another version of the file than o and
+// handles which use that. One with changes is the file, whatever the remote has.
+//
+// Call with the lock held.
+func (item *Item) _hasOther(o fs.Object) bool {
+	ctx, fingerprint := item.c.ctx, item.info.Fingerprint
+	if item.info.Dirty || fingerprint == "" {
+		return false
+	}
+	if item.unlinked { // o can be gone too, and then it has no hash
+		return o != nil && !sameVersion(fingerprint, fs.Fingerprint(ctx, o, true))
+	}
+	return item.opens > 0 && (o == nil || fingerprint != fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
 }
 
 // RemoveCreated removes the item of a file which could not be created. It does
@@ -1162,7 +1211,11 @@ func (c *Cache) ReleaseHandle(item *Item) {
 		return
 	}
 	item.owner = nil
-	if item.unlinked && item.opens == 0 && item.fd != nil && item.graceTimer == nil && item.closing == nil {
+	for item.unlinked && item.closing != nil { // a rename does not close the data after that
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
+	}
+	if item.unlinked && item.handles == 0 && item.opens == 0 && item.fd != nil && item.graceTimer == nil {
 		if err := item._actualClose(nil, false); err != nil {
 			fs.Errorf(item.name, "vfs cache: failed to close the data of a replaced file: %v", err)
 		}
@@ -1432,6 +1485,7 @@ type Pause struct {
 func (c *Cache) PauseUploads(names ...string) *Pause {
 	pause := &Pause{c: c}
 	slices.Sort(names) // or two of them could wait for each other
+	var stopped []string
 	for _, name := range slices.Compact(names) {
 		item := c.DirtyItem(name)
 		if item == nil {
@@ -1442,9 +1496,13 @@ func (c *Cache) PauseUploads(names ...string) *Pause {
 			item.cond.Wait()
 		}
 		item.admissionChanging, item.pause = true, pause
+		id := item.writeBackID
 		item.mu.Unlock()
-		item.stopStore(clean(name))
-		pause.items = append(pause.items, item)
+		c.writeback.Cancel(id) // each before the first wait, as a wait can take seconds
+		pause.items, stopped = append(pause.items, item), append(stopped, clean(name))
+	}
+	for i, item := range pause.items {
+		item.stopStore(stopped[i])
 	}
 	return pause
 }

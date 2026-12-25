@@ -42,6 +42,10 @@ func (fh *RWFileHandle) Unlock() error {
 
 func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	defer log.Trace(f.Path(), "")("err=%v", &err)
+	if flags&accessModeMask != os.O_RDONLY {
+		f.nwriters.Add(1) // until it has the writer, see _onlyRead
+		defer f.nwriters.Add(-1)
+	}
 	if err := f.findObject(); err != nil && (err != ENOENT || flags&os.O_CREATE == 0) {
 		return nil, err
 	}
@@ -141,7 +145,10 @@ func (fh *RWFileHandle) openPending() (err error) {
 	fh.file.muRW.Lock()
 	defer fh.file.muRW.Unlock()
 
-	fh.item, err = fh.d.vfs.cache.OpenHandle(fh.item, fh.file.getObject)
+	fh.item, err = fh.d.vfs.cache.OpenHandle(fh.item, fh.file.getObject, func() (*vfscache.Item, error) {
+		item, _, err := fh.file.handleItem(0)
+		return item, err
+	})
 	if err != nil {
 		return fmt.Errorf("open RW handle failed to open cache file: %w", err)
 	}
@@ -154,7 +161,7 @@ func (fh *RWFileHandle) openPending() (err error) {
 		fh.offset = 0
 	}
 	fh.opened = true
-	if !fh.item.Unlinked() {
+	if !fh.readOnly() && !fh.item.Unlinked() { // the first read can be late, when another file has the name
 		fh.file.Dir().addObject(fh.file) // make sure the directory has this object in it now
 	}
 	return nil

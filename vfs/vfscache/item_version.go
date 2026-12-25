@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
@@ -45,25 +46,59 @@ func sameVersion(a, b string) bool {
 	return sizeA == sizeB && modTimeA == modTimeB
 }
 
+// SameVersion reports whether a and b have the same content, as far as their
+// remotes can tell without extra requests.
+func SameVersion(ctx context.Context, a, b fs.Object) bool {
+	return sameVersion(fs.Fingerprint(ctx, a, true), fs.Fingerprint(ctx, b, true))
+}
+
 // source is the object an item downloads from. The missing parts of a changed
 // item must come from the version it was changed from, or the upload would be a
 // mix of two versions.
 type source struct {
 	fs.Object
 	item *Item
+	size int64 // of the version a changed item needs, or -1
+}
+
+// _source returns the source for new downloaders.
+//
+// Call with the lock held.
+func (item *Item) _source() source {
+	size, ok := item._sourceEnd()
+	if !ok {
+		size = -1
+	}
+	return source{item.o, item, size}
+}
+
+// Size returns the size of the version which the item needs. The present object
+// can be shorter, and what is behind its end would be taken for downloaded.
+func (s source) Size() int64 {
+	if s.size >= 0 {
+		return s.size
+	}
+	return s.Object.Size()
 }
 
 // Open opens the object after a check of its version.
 func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	s.item.mu.Lock()
-	fingerprint := s.item.info.Fingerprint
-	check := s.item.info.Dirty && !s.item.unlinked && !s.item.guardActive && fingerprint != ""
+	fingerprint, clean := s.item.info.Fingerprint, !s.item.info.Dirty
+	check := !clean && !s.item.unlinked && !s.item.guardActive && fingerprint != ""
+	if o := s.item.o; clean && o != nil && o != s.Object && SameVersion(ctx, o, s.Object) {
+		s.Object = o // it was stored again and can have another ID
+	}
+	lost := clean && s.item._isLost(s.Object)
 	s.item.mu.Unlock()
+	if lost {
+		return nil, errLost
+	}
 	if check {
 		o, err := s.item.c.fremote.NewObject(ctx, s.Remote())
 		gone := errors.Is(err, fs.ErrorObjectNotFound)
 		if ider, ok := s.Object.(fs.IDer); gone && ok && ider.ID() != "" {
-			gone, err = false, nil // the ID may find it
+			gone, err = !sameVersion(fingerprint, fs.Fingerprint(ctx, s.Object, true)), nil // the ID may find it
 		} else if err == nil {
 			gone = !sameVersion(fingerprint, fs.Fingerprint(ctx, o, s.item.c.opt.FastFingerprint))
 		}
@@ -73,8 +108,37 @@ func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClos
 			return nil, err
 		}
 	}
-	return s.Object.Open(ctx, options...)
+	in, err := s.Object.Open(ctx, options...)
+	if clean && errors.Is(err, fs.ErrorObjectNotFound) {
+		s.item.mu.Lock()
+		s.item.lost, s.item.lostUntil = s.Object, time.Now().Add(lostTime)
+		s.item.mu.Unlock()
+		return nil, errLost
+	}
+	return in, err
 }
+
+// lostTime is how long a version which the remote did not have is not asked for.
+const lostTime = 10 * time.Second
+
+// _isLost reports whether the remote did not have o a moment ago.
+//
+// Call with the lock held.
+func (item *Item) _isLost(o fs.Object) bool {
+	return o != nil && item.lost == o && time.Now().Before(item.lostUntil)
+}
+
+// errLost is an fs.ErrorContentLost: a program that reads the file gets an I/O
+// error, and it is logged once.
+var errLost = lostError{}
+
+type lostError struct{}
+
+func (lostError) Error() string {
+	return "the file was replaced or deleted on the remote: what was not cached of this version can not be read any more"
+}
+
+func (lostError) Unwrap() error { return fs.ErrorContentLost }
 
 // _sourceSize returns the size of the version which the missing parts come
 // from, where o is the present object.
@@ -110,6 +174,7 @@ func (item *Item) _sourceEnd() (end int64, ok bool) {
 //
 // Call with the lock held.
 func (item *Item) _setObject(o fs.Object, moved bool) {
+	previous := item.o
 	item.o = o
 	if o == nil {
 		return
@@ -119,6 +184,9 @@ func (item *Item) _setObject(o fs.Object, moved bool) {
 		size, modTime, hash := splitFingerprint(item.info.Fingerprint)
 		newSize, newModTime, newHash := splitFingerprint(fingerprint)
 		if size != newSize || hash != "" && newHash != "" && hash != newHash {
+			if previous != nil && !item.info.Dirty {
+				item.o = previous // the handles go on with the version they have
+			}
 			return
 		}
 		if moved && !item.info.Dirty && (hash == "" || newHash == "") && modTime != newModTime {

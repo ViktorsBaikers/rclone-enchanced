@@ -247,7 +247,14 @@ func multiThreadCopy(ctx context.Context, f fs.Fs, remote string, src fs.Object,
 	}
 	uploadedOK = true // file is definitely uploaded OK so no need to abort
 
-	obj, err := f.NewObject(ctx, remote)
+	// The writer can know what it stored, also when ctx is canceled by now.
+	var obj fs.Object
+	if w, ok := chunkWriter.(interface{ StoredObject() fs.Object }); ok {
+		obj = w.StoredObject()
+	}
+	if obj == nil || obj.Fs() != fs.Info(f) { // the writer can be that of a wrapped remote
+		obj, err = f.NewObject(ctx, remote)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("multi-thread copy: failed to find object after copy: %w", err)
 	}

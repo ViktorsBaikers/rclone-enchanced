@@ -59,7 +59,8 @@ type File struct {
 	virtualModTime   *time.Time                      // modtime for backends with Precision == fs.ModTimeNotSupported
 	pendingModTime   time.Time                       // will be applied once o becomes available, i.e. after file was written
 	pendingRenameFun func(ctx context.Context) error // will be run/renamed after all writers close
-	nwriters         atomic.Int32                    // len(writers)
+	nwriters         atomic.Int32                    // len(writers) and those which are being opened
+	nreaders         atomic.Int32                    // open ReadFileHandles
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
 	gone             bool                            // removed or replaced, the path belongs to another file
@@ -836,13 +837,38 @@ func (f *File) setObject(o fs.Object) {
 
 // Update the object but don't update the directory cache - for use by
 // the directory cache
-func (f *File) setObjectNoUpdate(o fs.Object) {
+//
+// It returns false if o is another version of the file while this one is open
+// for reading. Then o needs a File of its own, as the kernel keeps the pages of
+// both together otherwise, and f is left to its handles.
+func (f *File) setObjectNoUpdate(o fs.Object) bool {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f._onlyRead() && !vfscache.SameVersion(f.ctx, f.o, o) {
+		f._leave()
+		if cache := f.d.vfs.cache; cache != nil {
+			cache.Leave(f._cachePath())
+		}
+		return false
+	}
 	f.o = o
 	f._setIsLink()
 	f.virtualModTime = nil
 	fs.Debugf(f._path(), "Reset virtual modtime")
-	f.mu.Unlock()
+	return true
+}
+
+// _onlyRead reports whether f is open, but has no changes and no handle which
+// can make some. Call with the lock held.
+func (f *File) _onlyRead() bool {
+	if f.o == nil || f.gone || f.nwriters.Load() != 0 {
+		return false
+	}
+	cache := f.d.vfs.cache
+	if cache != nil && cache.DirtyItem(f._cachePath()) != nil {
+		return false
+	}
+	return f.nreaders.Load() != 0 || cache != nil && cache.HasHandle(f._cachePath())
 }
 
 // Get the current fs.Object - may be nil
@@ -882,6 +908,12 @@ func (f *File) waitForValidObject() (o fs.Object, err error) {
 
 // openRead open the file for read
 func (f *File) openRead() (fh *ReadFileHandle, err error) {
+	f.nreaders.Add(1) // before it gets the object, see _onlyRead
+	defer func() {
+		if err != nil {
+			f.nreaders.Add(-1)
+		}
+	}()
 	// if o is nil it isn't valid yet
 	o, err := f.waitForValidObject()
 	if err != nil {

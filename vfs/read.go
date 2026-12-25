@@ -429,6 +429,7 @@ func (fh *ReadFileHandle) close() error {
 		return ECLOSED
 	}
 	fh.closed = true
+	fh.file.nreaders.Add(-1)
 
 	if fh.opened {
 		var err error

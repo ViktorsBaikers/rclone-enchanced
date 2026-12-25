@@ -856,6 +856,11 @@ func (item *Item) _beginWrite() (bool, error) {
 			return false, fmt.Errorf("vfs cache item: failed to sync data: %w", err)
 		}
 	}
+	if item.stale { // replaced on the remote while the lock was free
+		item.admissionChanging = false
+		item.cond.Broadcast()
+		return false, errStale
+	}
 	item.info.Dirty = true
 	// Retain the old admission until bytes actually change. A crash here must
 	// not replay an old clean flag over newly written source bytes.

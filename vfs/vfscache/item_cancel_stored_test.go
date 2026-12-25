@@ -2,6 +2,7 @@ package vfscache
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -66,4 +67,44 @@ func TestCanceledUploadThatWasStored(t *testing.T) {
 		c.writeback.Remove(item.writeBackID)
 		pause.Resume()
 	}
+}
+
+// slowCancelFs takes a while to end a canceled upload.
+type slowCancelFs struct {
+	fs.Fs
+	begun chan struct{}
+}
+
+func (f *slowCancelFs) Put(ctx context.Context, _ io.Reader, _ fs.ObjectInfo, _ ...fs.OpenOption) (fs.Object, error) {
+	f.begun <- struct{}{}
+	<-ctx.Done()
+	time.Sleep(time.Second)
+	return nil, ctx.Err()
+}
+
+// The rename of a folder waits once for its uploads, not for one after the other.
+func TestPauseCancelsAllUploadsAtOnce(t *testing.T) {
+	const files = 4
+	f := &slowCancelFs{begun: make(chan struct{})}
+	_, c := newWrappedCache(t, func(remote fs.Fs) fs.Fs { f.Fs = remote; return f }, time.Millisecond)
+	var items []*Item
+	for i := range files {
+		item, _ := c.get(fmt.Sprintf("dir/%d", i))
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("new"), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		items = append(items, item)
+	}
+	for range files {
+		<-f.begun
+	}
+	start := time.Now()
+	pause := c.PauseDirUploads("dir")
+	assert.Less(t, time.Since(start), 2*time.Second)
+	for _, item := range items {
+		assert.True(t, item.IsDirty())
+		c.writeback.Remove(item.writeBackID)
+	}
+	pause.Resume()
 }

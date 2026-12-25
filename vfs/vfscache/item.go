@@ -95,7 +95,10 @@ type Item struct {
 	mutationUncertain bool         // a local mutation marker outlived its data sync
 	renames           int          // number of renames, which replace the downloaders
 	unlinked          bool         // the name was removed or taken by another item
+	left              bool         // another file has got the name, see Leave
 	stale             bool         // unlinked because the remote object was replaced
+	lost              fs.Object    // the remote does not have this version of the file any more
+	lostUntil         time.Time    // when to ask for it again, as it can come back from the trash
 	mayReplace        bool         // dirty and renamed, sent before or from an earlier run, so it can replace a remote file unknown here
 	completing        bool         // opened by the upload to fetch missing ranges
 	pause             *Pause       // this has set admissionChanging
@@ -1026,7 +1029,8 @@ func (item *Item) Open(o fs.Object) (err error) {
 }
 
 // openUnlessUploaded is Open, but returns errUploaded if there were not that
-// many uploads yet, as o may be from before the last one. -1 is for any number.
+// many uploads yet, as o may be from before the last one, or if other handles
+// have another version than o open. -1 is for any number and any version.
 func (item *Item) openUnlessUploaded(o fs.Object, uploads int) (err error) {
 	for range fs.GetConfig(item.c.ctx).LowLevelRetries {
 		item.preAccess()
@@ -1064,6 +1068,9 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 	if uploads >= 0 && item.uploads != uploads {
 		return errUploaded
 	}
+	if uploads >= 0 && item._hasOther(o) {
+		return errUploaded // another handle was faster, see detachOther
+	}
 	if item.unlinked {
 		return item._openUnlinked(o)
 	}
@@ -1078,6 +1085,7 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 		return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
 	}
 
+	version := item.info.Fingerprint
 	err = item._checkObject(o)
 	if err != nil {
 		return fmt.Errorf("vfs cache item: check object failed: %w", err)
@@ -1100,7 +1108,8 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 		// file if the remote fingerprint changed (e.g. modtime
 		// changed during a rename/move). In that case we must
 		// close the stale fd and fall through to _createFile.
-		if item._exists() {
+		// The downloaders of another version would ask for an object that is gone.
+		if item._exists() && (item.info.Dirty || version == "" || version == item.info.Fingerprint) {
 			return nil
 		}
 		fs.Debugf(item.name, "vfs cache: cache file vanished during grace period, recreating")
@@ -1115,15 +1124,18 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 		if item.downloaders != nil {
 			dls := item.downloaders
 			item.downloaders = nil
-			item.mu.Unlock()
-			_ = dls.Close(nil)
-			item.mu.Lock()
-			// A rename or a removal may have crossed this.
-			if item.unlinked {
+			closing := make(chan struct{})
+			item.closing = closing // another open waits, or it goes on without a file
+			defer func() {
+				item.closing = nil
+				close(closing)
+			}()
+			unlockMutexForCall(&item.mu, func() { _ = dls.Close(nil) })
+			if item.unlinked { // removed meanwhile, so the path is not ours
 				item.opens--
 				return item._openUnlinked(o)
 			}
-			if osPath, err = item.c.createItemDir(item.name); err != nil {
+			if osPath, err = item.c.createItemDir(item.name); err != nil { // renamed meanwhile
 				item.opens--
 				return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
 			}
@@ -1168,7 +1180,7 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 
 	// Create the downloaders
 	if item.o != nil && item.downloaders == nil && item.fd != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
+		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 	}
 
 	return err
@@ -1606,8 +1618,12 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 		}
 	}
 
+	for item.closing != nil { // by the close of a handle which was opened meanwhile
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
+	}
 	if item.opens > 0 || opened && item.fd == nil {
-		return nil // opened again meanwhile, so a later close does the rest
+		return nil // opened again meanwhile, so a later close does the rest, or that has done it
 	}
 
 	// Accumulate and log errors
@@ -2221,7 +2237,7 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 
 	// Create the downloaders
 	if item.o != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
+		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 	}
 
 	/* The item will stay in the beingReset state if we get an error that prevents us from
@@ -2366,6 +2382,9 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 	/* if present != true && item.info.Rs.Size() > 32*1024*1024 {
 		return errors.New("no space left on device")
 	} */
+	if !present && item._isLost(item.o) && !item.info.Dirty {
+		return errLost
+	}
 	fs.Debugf(nil, "vfs cache: looking for range=%+v in %+v - present %v", r, item.info.Rs, present)
 	if item.downloaders == nil {
 		if present {
@@ -2402,7 +2421,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		}
 		// Another reader may have made them during the lookup
 		if item.downloaders == nil {
-			item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
+			item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 		}
 	}
 	dls := item.downloaders
@@ -2665,8 +2684,11 @@ func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, e
 		// with Truncate while the remote object is still longer, the
 		// downloader would otherwise grow the cache file back to the
 		// size of the remote object.
+		//
+		// Without a file an open waits for the downloaders of another
+		// version, whose data nobody wants any more.
 		r.Clip(item.info.Size)
-		if r.IsEmpty() {
+		if r.IsEmpty() || item.fd == nil {
 			return n + len(b), skipped + len(b), nil
 		}
 
@@ -2805,13 +2827,21 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	}
 	item.admissionChanging = true
 	item.renames++
+	for item.closing != nil {
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
+	}
 	downloaders := item.downloaders
 	item.downloaders = nil
 	id := item.writeBackID
-	item.mu.Unlock()
 	if downloaders != nil {
-		_ = downloaders.Close(nil)
+		closing := make(chan struct{})
+		item.closing = closing // an open waits, or what they still write counts as data of its version
+		unlockMutexForCall(&item.mu, func() { _ = downloaders.Close(nil) })
+		item.closing = nil
+		close(closing)
 	}
+	item.mu.Unlock()
 	item.stopStore(name)
 	replaces := item.c.has(newName)
 
@@ -3085,11 +3115,13 @@ func (item *Item) _finishMove(name, record string, sync bool, saves int) {
 }
 
 // _holdData opens the data for file handles which have not used it yet, before
-// the item loses its name. It returns whether it did.
+// the item loses its name. It returns whether it did. An open which waits for
+// the downloaders of another version has no data yet, and they must not get a
+// file to write to.
 //
 // call with the lock held
 func (item *Item) _holdData() (held bool, err error) {
-	if item.unlinked || item.handles == 0 || item.fd != nil {
+	if item.unlinked || item.handles == 0 || item.fd != nil || item.closing != nil {
 		return false, nil
 	}
 	fd, err := file.OpenFile(item.c.toOSPath(item.name), os.O_RDWR, 0)

@@ -49,6 +49,7 @@ func TestCancelWaitsForCompletion(t *testing.T) {
 			if test.ok {
 				require.NoError(t, err)
 				assert.Equal(t, "file", file.Id)
+				assert.Same(t, o, (&objectChunkWriter{o: o, uploadInfo: info}).StoredObject())
 				assert.Equal(t, "file", o.id)
 			} else {
 				require.ErrorIs(t, err, context.Canceled)

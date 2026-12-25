@@ -504,6 +504,23 @@ func TestNothingIsAskedForTwice(t *testing.T) {
 	}
 }
 
+// A read which waits when its file is closed, or which comes back within one tick
+// of the clock, does not wait for the ticker.
+func TestPauseWhileAReadWaits(t *testing.T) {
+	for _, streams := range []int{0, 2, 4} {
+		inFilm(t, streams, func(_ *testItem, dls *Downloaders, _ func() ([]int64, int)) {
+			for _, pos := range []int64{0, 64 * mib} {
+				start := time.Now()
+				waits := download(dls, ranges.Range{Pos: pos, Size: 13 * mib})
+				synctest.Wait()
+				dls.Pause(time.Now())
+				require.NoError(t, <-waits)
+				assert.Less(t, time.Since(start), time.Second, "%d streams at %d", streams, pos)
+			}
+		})
+	}
+}
+
 // A file that is closed before the first request for it is not loaded to its end.
 func TestPauseBeforeTheFirstRequest(t *testing.T) {
 	inFilm(t, 4, func(item *testItem, dls *Downloaders, asked func() ([]int64, int)) {

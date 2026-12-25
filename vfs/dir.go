@@ -984,9 +984,7 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		case fs.Object:
 			obj := item
 			// Reuse old file value if it exists
-			if file, ok := node.(*File); node != nil && ok {
-				file.setObjectNoUpdate(obj)
-			} else {
+			if file, ok := node.(*File); !ok || !file.setObjectNoUpdate(obj) {
 				node = newFile(d, d.path, obj, name)
 			}
 		case fs.Directory:

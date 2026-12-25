@@ -973,7 +973,7 @@ func TestOpenWhileUploadEnds(t *testing.T) {
 				require.NoError(t, item.store(context.Background(), func(uploaded fs.Object) { o = uploaded }))
 			}
 			return before
-		})
+		}, func() (*Item, error) { return c.HandleItem("f", t, false), nil })
 		require.NoError(t, err)
 		assert.Same(t, item, opened)
 		buf := make([]byte, len("contents"))
