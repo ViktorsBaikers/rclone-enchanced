@@ -1020,7 +1020,7 @@ func (x *b2CacheOracle) serve(w http.ResponseWriter, r *http.Request) {
 			}}})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{})
+		_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{}})
 	case r.Method == "GET" && r.URL.Path == "/api/v1/uploads":
 		_ = json.NewEncoder(w).Encode(api.UploadSessionPage{Items: []api.UploadSession{}})
 	case r.Method == "POST" && r.URL.Path == "/api/v1/uploads":

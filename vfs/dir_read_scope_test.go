@@ -41,7 +41,7 @@ func newPagedListing(t *testing.T, change func(position int) string) *pagedListi
 	l := new(pagedListing)
 	f, streams := b3VFSBackend(t, "", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		var reply api.ReadMetadataResponse
+		reply := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 		switch q.Get("parentId") {
 		case "":
 			reply.Files = []api.FileInfo{b3VFSRow(pID, "", "p", "folder"), b3VFSRow(b3Other, "", "other", "folder")}
@@ -356,7 +356,7 @@ func TestMissingRootIsEmpty(t *testing.T) {
 						missing()
 						return
 					}
-					var reply api.ReadMetadataResponse
+					reply := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 					for _, row := range rows {
 						if row.ParentId == q.Get("parentId") && (q.Get("name") == "" || q.Get("name") == row.Name) {
 							reply.Files = append(reply.Files, row)
@@ -443,7 +443,7 @@ func TestWritebackDoesNotRecreateMissingRoot(t *testing.T) {
 	attempts := make(chan string, 100)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		var reply api.ReadMetadataResponse
+		reply := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 		switch {
 		case r.URL.Path == "/api/v1/me":
 			_, _ = w.Write([]byte(`{"userId":1}`))

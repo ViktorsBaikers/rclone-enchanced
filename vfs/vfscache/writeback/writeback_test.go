@@ -869,7 +869,7 @@ func TestB2VFSAdmissionRetry(t *testing.T) {
 				case r.URL.Path == "/api/v1/me":
 					_ = json.NewEncoder(w).Encode(api.UserProfile{UserId: 42})
 				case r.Method == "GET" && r.URL.Path == "/api/v1/files":
-					page := api.ReadMetadataResponse{}
+					page := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 					if resultFile != nil {
 						page.Files = []api.FileInfo{*resultFile}
 					}

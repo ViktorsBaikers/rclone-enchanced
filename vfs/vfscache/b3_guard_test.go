@@ -67,7 +67,7 @@ func (f *b3GuardFixture) serve(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, `{"error":{"code":"fixture_list","message":"list failed"}}`)
 			return
 		}
-		response := api.ReadMetadataResponse{}
+		response := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 		if file != nil && r.URL.Query().Get("parentId") == "" {
 			response.Files = []api.FileInfo{*file}
 		}

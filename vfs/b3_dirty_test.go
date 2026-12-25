@@ -585,7 +585,7 @@ func (f *b3ReconcileFixture) serveList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	response := api.ReadMetadataResponse{}
+	response := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 	for _, id := range f.order {
 		entry := f.entries[id]
 		if entry.ParentId == parent {

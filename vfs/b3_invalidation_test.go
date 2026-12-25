@@ -120,7 +120,7 @@ func (c *b3VFSCatalog) serve(w http.ResponseWriter, r *http.Request) {
 	if c.gate != nil && c.gate.parent == parent && c.gate.recursive == recursive {
 		gate, c.gate = c.gate, nil
 	}
-	var rows []api.FileInfo
+	rows := []api.FileInfo{}
 	parents := map[string]bool{parent: true}
 	if recursive {
 		for changed := true; changed; {

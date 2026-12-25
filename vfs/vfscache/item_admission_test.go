@@ -50,7 +50,7 @@ func TestB2VFSJournalContention(t *testing.T) {
 				case r.URL.Path == "/api/v1/me":
 					_ = json.NewEncoder(w).Encode(api.UserProfile{UserId: 42})
 				case r.Method == "GET" && r.URL.Path == "/api/v1/files":
-					_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{})
+					_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{}})
 				case r.Method == "GET" && r.URL.Path == "/api/v1/uploads":
 					index := int(scans.Add(1)) - 1
 					items := []api.UploadSession{}
