@@ -126,6 +126,7 @@ type Item struct {
 	heldSize          string       // of the file when it was found cut off, until that is over
 	saidHeld          bool         // said that a write did not end that
 	filled            int64        // zeros of such a file that a program has replaced since
+	wrote             bool         // a program has written to the file since it was cut to nothing
 }
 
 // Info is persisted to backing store
@@ -140,7 +141,7 @@ type Info struct {
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
-	CutAt            int64           `json:",omitempty"` // size of the file then, without zeros added to an edit in place, or -1 if parts were missing, see _rewritten and _isCutOff
+	CutAt            int64           `json:",omitempty"` // size of the file then, without zeros added since, or -1 if parts were missing, see _rewritten and _isCutOff
 	Lost             bool            `json:",omitempty"` // the missing parts can have been written, and the machine has lost them
 	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
@@ -297,6 +298,9 @@ func newItem(c *Cache, name string) (item *Item) {
 	if statErr == nil {
 		if !guarded && err == nil && item.info.Dirty && fi.Size() < item.info.Size {
 			err = &shortDataError{size: fi.Size(), recorded: item.info.Size}
+		}
+		if item.info.CutAt != 0 && fi.Size() > item.info.Size {
+			item.info.Unclosed = true // a kill came before CutAt was saved
 		}
 		item.info.Size = fi.Size()
 		recorded := item.info.Rs
@@ -482,7 +486,7 @@ func (item *Item) _rewritten() bool {
 //
 // Call with the lock held.
 func (item *Item) _leftZeros(pos, end int64) {
-	if item.info.CutAt == 0 || !item.info.CutOff {
+	if !item.info.CutOff || item.info.CutAt == 0 && item.wrote { // or a program left them out in a new copy
 		item._written(pos, end-pos)
 	}
 	if cutAt := item.info.CutAt; cutAt != 0 && !item.info.CutOff {
@@ -1163,7 +1167,7 @@ func (item *Item) Truncate(size int64) (err error) {
 	changed := true
 	if size == 0 {
 		item.info.CutOff = item.info.CutOff || item.info.CutAt != 0
-		item.info.CutAt, item.info.Lost = 0, false
+		item.info.CutAt, item.info.Lost, item.wrote = 0, false, false
 	}
 	if end, ok := item._sourceEnd(); !item.guardActive && (!ok || size < end) {
 		item.info.SourceEnd = &size
@@ -3048,10 +3052,11 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 	}
 	item._waitDisk()
 	item.writing = ranges.Range{Pos: off, Size: int64(len(b))}
-	cutOff := item.info.CutOff
+	cutOff, held := item.info.CutOff, item._isCutOff()
 	item.mu.Unlock()
 	// Do the writing with Item.mu unlocked
 	fills := cutOff && item.fillsZeros(b, off)
+	zeros := held && bytes.Count(b, []byte{0}) == len(b)
 	n, err = item.fd.WriteAt(b, off)
 	if err == nil && n != len(b) {
 		err = fmt.Errorf("short write: tried to write %d but only %d written", len(b), n)
@@ -3068,8 +3073,12 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 		// Writing off the end of the file so need to make some
 		// zeroes.  we do this by showing that we have written to the
 		// new parts of the file.
+		item.wrote = true
 		if off > item.info.Size {
 			item._leftZeros(item.info.Size, off)
+		}
+		if cutAt := item.info.CutAt; zeros && cutAt > 0 {
+			item.info.CutAt += max(0, end-max(off, item.info.Size, cutAt))
 		}
 		// Update size
 		if end > item.info.Size {

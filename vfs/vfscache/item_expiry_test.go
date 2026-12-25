@@ -621,6 +621,10 @@ func TestCutOffFileIsReleased(t *testing.T) {
 		{name: "made longer and resumed", first: part, steps: []func(item *Item) error{both(cut(2*size), write("N", size/2, size)), write("N", size*3/2, size/2)}, sent: "zeros"},
 		{name: "end written first", first: part, steps: []func(item *Item) error{write("N", 2*size-128, 128)}},
 		{name: "end written first, resumed", first: part, steps: []func(item *Item) error{both(write("N", 2*size-128, 128), write("N", size/2, size*3/2-128))}, sent: "zeros"},
+		{name: "zeros appended", first: part, steps: []func(item *Item) error{write("\x00", size/2, size*3/2), write("T", 0, 200)}},
+		{name: "zeros appended and written", first: part, steps: []func(item *Item) error{both(write("\x00", size/2, size*3/2), write("N", size/2, size*3/2))}, sent: "zeros"},
+		{name: "cut to nothing and made longer", first: part, steps: []func(item *Item) error{both(cut(0), cut(2*size)), write("N", 0, size)}},
+		{name: "cut to nothing, made longer and written", first: part, steps: []func(item *Item) error{both(cut(0), cut(2*size), write("N", 0, 2*size))}, sent: "zeros"},
 		{name: "saved in place", first: part, steps: []func(item *Item) error{both(cut(0), write("N", 0, 5))}, sent: "short"},
 		{name: "saved in place, killed", first: part, steps: []func(item *Item) error{both(cut(0), write("N", 0, 5))}, kill: true, sent: "short"},
 		{name: "cut, later written", first: part, steps: []func(item *Item) error{cut(0), write("N", 0, 5)}, sent: "short"},
@@ -1347,4 +1351,40 @@ func TestCutOffEditGetsLonger(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A kill between a change of the size and the save of the metadata must not make
+// the zeros count as growth.
+func TestCutOffEditKilledBeforeSave(t *testing.T) {
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, time.Hour)
+	const old = 1000
+	r.WriteObject(context.Background(), "file", strings.Repeat("O", old), time.Now().Add(-100*time.Hour))
+	o, err := c.fremote.NewObject(context.Background(), "file")
+	require.NoError(t, err)
+	item, _ := c.get("file")
+	require.NoError(t, item.Open(o))
+	write := func(item *Item) {
+		_, err := item.WriteAt([]byte("NEW"), 0)
+		require.NoError(t, err)
+	}
+	write(item)
+	image := killImage(t)
+	withImage(t, c, image, func(c *Cache) {
+		item, _ := c.get("file")
+		require.NoError(t, item.Open(o))
+		for range saveBurst + 1 { // from then on it is saved later
+			write(item)
+		}
+		require.NoError(t, item.Truncate(old+2*minFilled))
+		item.Flush()
+		image = killImage(t)
+		require.NoError(t, item.Close(nil))
+	})
+	withImage(t, c, image, func(c *Cache) {
+		item, _ := c.get("file")
+		require.NoError(t, item.Open(o))
+		write(item)
+		require.NoError(t, item.Close(nil))
+		assert.NotEmpty(t, item.cutOffReason())
+	})
 }
