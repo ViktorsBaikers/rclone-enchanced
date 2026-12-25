@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -407,4 +408,34 @@ func TestNameTakenFromCleanWriter(t *testing.T) {
 			c.ReleaseHandle(other)
 		})
 	}
+}
+
+// A film that was in the trash comes back, or the server did not find it once.
+// It is read again soon, but a gone one is not asked for with each read.
+func TestReadVersionThatComesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const size = 8 << 20
+		_, c := newItemTestCacheHandleCaching(t, time.Minute)
+		var ci *fs.ConfigInfo
+		c.ctx, ci = fs.AddConfig(c.ctx)
+		ci.BufferSize = 0 // the buffers are shared with the other tests
+		film := newVersion(c, 'a', size)
+		film.gone.Store(true)
+		player := openVersion(t, c, c.HandleItem("film", 1, false), film)
+		log := captureLog(t, fs.SlogLevelNotice)
+		for range 60 {
+			_, err := player.ReadAt(make([]byte, 4096), size/2)
+			assert.ErrorIs(t, err, fs.ErrorContentLost)
+			time.Sleep(time.Second)
+		}
+		assert.LessOrEqual(t, film.opens.Load(), int32(7), "requests in a minute")
+		assert.Equal(t, 1, log.count("\n"), "lines")
+		film.gone.Store(false)
+		time.Sleep(10 * time.Second)
+		assert.Equal(t, "a", readLetters(t, player, size), "the same handle")
+		closeHandle(t, c, player)
+		player = openVersion(t, c, c.HandleItem("film", 1, false), film)
+		assert.Equal(t, "a", readLetters(t, player, size))
+		closeHandle(t, c, player)
+	})
 }

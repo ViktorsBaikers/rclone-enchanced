@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
@@ -88,7 +89,7 @@ func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClos
 	if o := s.item.o; clean && o != nil && o != s.Object && SameVersion(ctx, o, s.Object) {
 		s.Object = o // it was stored again and can have another ID
 	}
-	lost := clean && s.item.lost != nil && s.item.lost == s.Object
+	lost := clean && s.item._isLost(s.Object)
 	s.item.mu.Unlock()
 	if lost {
 		return nil, errLost
@@ -110,11 +111,21 @@ func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClos
 	in, err := s.Object.Open(ctx, options...)
 	if clean && errors.Is(err, fs.ErrorObjectNotFound) {
 		s.item.mu.Lock()
-		s.item.lost = s.Object
+		s.item.lost, s.item.lostUntil = s.Object, time.Now().Add(lostTime)
 		s.item.mu.Unlock()
 		return nil, errLost
 	}
 	return in, err
+}
+
+// lostTime is how long a version which the remote did not have is not asked for.
+const lostTime = 10 * time.Second
+
+// _isLost reports whether the remote did not have o a moment ago.
+//
+// Call with the lock held.
+func (item *Item) _isLost(o fs.Object) bool {
+	return o != nil && item.lost == o && time.Now().Before(item.lostUntil)
 }
 
 // errLost is an fs.ErrorContentLost: a program that reads the file gets an I/O

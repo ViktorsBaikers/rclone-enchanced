@@ -98,6 +98,7 @@ type Item struct {
 	left              bool         // another file has got the name, see Leave
 	stale             bool         // unlinked because the remote object was replaced
 	lost              fs.Object    // the remote does not have this version of the file any more
+	lostUntil         time.Time    // when to ask for it again, as it can come back from the trash
 	mayReplace        bool         // dirty and renamed, sent before or from an earlier run, so it can replace a remote file unknown here
 	completing        bool         // opened by the upload to fetch missing ranges
 	pause             *Pause       // this has set admissionChanging
@@ -2377,7 +2378,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 	/* if present != true && item.info.Rs.Size() > 32*1024*1024 {
 		return errors.New("no space left on device")
 	} */
-	if !present && item.lost != nil && item.lost == item.o && !item.info.Dirty {
+	if !present && item._isLost(item.o) && !item.info.Dirty {
 		return errLost
 	}
 	fs.Debugf(nil, "vfs cache: looking for range=%+v in %+v - present %v", r, item.info.Rs, present)
