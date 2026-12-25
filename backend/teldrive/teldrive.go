@@ -684,9 +684,12 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		tempF.dirCache = dircache.NewPinned(newRoot, rootID, &tempF)
 		tempF.root = newRoot
 		err = tempF.dirCache.FindRoot(ctx, false)
-		if err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) {
 			// No root so return old f
 			return f, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 		_, err := tempF.NewObject(ctx, remote)
 		if err != nil {
