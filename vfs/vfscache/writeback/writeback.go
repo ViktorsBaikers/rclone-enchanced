@@ -470,7 +470,10 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 				advice = "; the remote has another file with this name; this one is not sent before you rename it or delete the other one on the remote, and then within 5 minutes; writing it again replaces the other one"
 			}
 		} else {
-			wbItem.conflicts, wbItem.held = 0, ""
+			wbItem.held = ""
+			if wbItem.conflicts < maxUploadConflicts || errors.Is(err, ErrHeld) { // else lookAgain got no answer
+				wbItem.conflicts = 0
+			}
 		}
 		if errors.Is(err, ErrHeld) {
 			wbItem.lastErr = ""
@@ -670,6 +673,10 @@ func (wb *WriteBack) Queue() []QueueInfo {
 
 	// Lookup all the items in no particular order
 	for _, wbItem := range wb.lookup {
+		held := wbItem.held
+		if held == "" && wbItem.conflicts >= maxUploadConflicts {
+			held = conflictHoldReason // until the server answers something else
+		}
 		items = append(items, QueueInfo{
 			Name:      wbItem.name,
 			ID:        wbItem.id,
@@ -678,7 +685,7 @@ func (wb *WriteBack) Queue() []QueueInfo {
 			Tries:     wbItem.tries,
 			Delay:     wbItem.delay.Seconds(),
 			Uploading: wbItem.uploading,
-			Held:      wbItem.held,
+			Held:      held,
 		})
 	}
 

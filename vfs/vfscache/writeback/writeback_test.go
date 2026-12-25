@@ -1313,11 +1313,13 @@ func TestWritebackLooksAgainAfterConflict(t *testing.T) {
 		wb, cancel := newTestWriteBack(t)
 		defer cancel()
 		var calls atomic.Int32
-		var gone atomic.Bool
+		var gone, away atomic.Bool
 		id := wb.Add(0, "conflict", 4, true, func(context.Context) error {
 			calls.Add(1)
 			if gone.Load() {
 				return nil
+			} else if away.Load() {
+				return errors.New("no answer")
 			}
 			return uploadConflictError{}
 		})
@@ -1333,11 +1335,19 @@ func TestWritebackLooksAgainAfterConflict(t *testing.T) {
 			synctest.Wait()
 			assert.EqualValues(t, 4+i, calls.Load())
 		}
+		away.Store(true)
+		time.Sleep(maxUploadDelay + time.Minute)
+		synctest.Wait()
+		assert.Greater(t, calls.Load(), int32(16))
+		assert.NotEmpty(t, wb.Queue()[0].Held)
+		away.Store(false)
+		time.Sleep(maxUploadDelay)
+		synctest.Wait()
+		require.NotEmpty(t, wb.Held(id), "after one answer")
 		assert.Equal(t, 1, strings.Count(log.String(), "upload held"))
 		gone.Store(true)
 		time.Sleep(maxUploadDelay)
 		synctest.Wait()
-		assert.EqualValues(t, 16, calls.Load())
 		assert.Empty(t, wb.Queue())
 	})
 }
