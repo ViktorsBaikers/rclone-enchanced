@@ -472,6 +472,32 @@ func (item *Item) load() (exists bool, err error) {
 	return exists, err
 }
 
+// cutOffMark is a part without contents in front of the file.
+var cutOffMark = ranges.Range{Pos: -1}
+
+// addMarks marks a file that is not written in full, so that this is still known
+// after another version was used in between. Those versions drop CutOff and Unclosed,
+// but rclone 1.76.1 keeps the part until the file is cut to nothing, and the ones
+// that know MutationMarker keep that until the file is written.
+func (info *Info) addMarks() {
+	if (info.CutOff || info.Unclosed) && len(info.UploadGuard) == 0 {
+		info.Rs = append(ranges.Ranges{cutOffMark}, info.Rs...)
+		info.MutationMarker = mutationMarkerPending
+	}
+}
+
+// readMarks takes the marks off.
+func (info *Info) readMarks() {
+	marked := info.MutationMarker == mutationMarkerPending && len(info.UploadGuard) == 0
+	if marked {
+		info.MutationMarker = ""
+	}
+	if len(info.Rs) > 0 && info.Rs[0] == cutOffMark {
+		marked, info.Rs = true, info.Rs[1:]
+	}
+	info.Unclosed = info.Unclosed || marked && info.Dirty && !info.CutOff
+}
+
 func (info *Info) read(osPathMeta string) (exists bool, err error) {
 	in, err := file.Open(osPathMeta)
 	if err != nil {
@@ -488,6 +514,7 @@ func (info *Info) read(osPathMeta string) (exists bool, err error) {
 	if err != nil {
 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
 	}
+	info.readMarks()
 	// Those from _append. After a power cut the data of the ranges can be missing.
 	for info.Boot == bootID() {
 		var a appended
@@ -651,6 +678,7 @@ func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
 // call with the lock held
 func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 	info.Run = item.c.run
+	info.addMarks()
 	if err = createDir(item.c.metaTmp); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
 	}

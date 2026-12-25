@@ -806,6 +806,94 @@ func TestCutOffEditIsNotSent(t *testing.T) {
 	})
 }
 
+// Other versions of rclone do not know what marks a file as cut off, but it is still
+// known after they were used in between.
+func TestCutOffFileAfterOtherVersions(t *testing.T) {
+	const old = "the old version of the file"
+	beforeCutOff := func(t *testing.T, data, meta, remote string) { // a version which has Boot, but not CutOff
+		body, err := os.ReadFile(meta)
+		require.NoError(t, err)
+		var info Info
+		require.NoError(t, json.Unmarshal(body, &info))
+		rs := info.Rs.Intersection(ranges.Range{Size: info.Size})
+		changeMeta(t, meta, map[string]any{"Changed": nil, "Unclosed": nil, "CutOff": nil, "Legacy": nil, "Rs": rs})
+	}
+	for _, between := range []struct {
+		name  string
+		start func(t *testing.T, data, meta, remote string)
+	}{{"1.76.1", startOlderRclone}, {"without CutOff", beforeCutOff}} {
+		for _, test := range []struct {
+			name string
+			base bool
+			held bool // it is known to be cut off already
+			sent string
+			edit func(item *Item) error
+		}{
+			{name: "new", edit: func(item *Item) error { return nil }},
+			{name: "new, held", held: true, edit: func(item *Item) error { return nil }},
+			{name: "over another", base: true, edit: func(item *Item) error { return item.Truncate(0) }},
+			{name: "over another, held", base: true, held: true, edit: func(item *Item) error { return item.Truncate(0) }},
+			{name: "in place", base: true, edit: func(item *Item) error { return nil }},
+			{name: "in place, held", base: true, held: true, edit: func(item *Item) error { return nil }},
+			{name: "closed", base: true, sent: "NEWNEWNEW", edit: func(item *Item) error { return item.Truncate(0) }},
+			{name: "new, closed", sent: "NEWNEWNEW", edit: func(item *Item) error { return nil }},
+		} {
+			t.Run(between.name+"/"+test.name, func(t *testing.T) {
+				r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+				remote := filepath.Join(r.Fremote.Root(), "file")
+				var o fs.Object
+				if test.base {
+					var err error
+					r.WriteObject(context.Background(), "file", old, time.Now().Add(-100*time.Hour))
+					o, err = c.fremote.NewObject(context.Background(), "file")
+					require.NoError(t, err)
+				}
+				item, _ := c.get("file")
+				require.NoError(t, item.Open(o))
+				require.NoError(t, test.edit(item))
+				for i := range int64(3) {
+					_, err := item.WriteAt([]byte("NEW"), i*3)
+					require.NoError(t, err)
+				}
+				if test.sent != "" {
+					require.NoError(t, item.Close(nil))
+				}
+				image := killImage(t)
+				if test.held {
+					withImage(t, c, image, func(c *Cache) {})
+				}
+				data, err := filepath.Rel(config.GetCacheDir(), c.toOSPath("file"))
+				require.NoError(t, err)
+				meta, err := filepath.Rel(config.GetCacheDir(), c.toOSPathMeta("file"))
+				require.NoError(t, err)
+				for range 2 {
+					between.start(t, filepath.Join(image, data), filepath.Join(image, meta), remote)
+				}
+				c.opt.WriteBack = 0
+				for range 2 {
+					withImage(t, c, image, func(c *Cache) {
+						require.Eventually(t, func() bool {
+							uploading, queued := c.writeback.Stats()
+							queue := c.writeback.Queue()
+							return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
+						}, 10*time.Second, time.Millisecond)
+						assert.Equal(t, test.sent == "", c.DirtyItem("file") != nil)
+					})
+				}
+				got, err := os.ReadFile(remote)
+				if !os.IsNotExist(err) {
+					require.NoError(t, err)
+				}
+				want := test.sent
+				if want == "" && test.base {
+					want = old
+				}
+				assert.Equal(t, want, string(got))
+			})
+		}
+	}
+}
+
 // What rclone 1.76.1 had changed of a file, when it was stopped before the close, is
 // sent with the rest from the remote, as nothing tells it from a finished change. The
 // log names it once.
