@@ -12,7 +12,6 @@ import (
 
 	"github.com/lanrat/extsort"
 	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/lib/errcount"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -49,7 +48,6 @@ type Sorter struct {
 	outputChan <-chan string         // for receiving data from the ext sort
 	errChan    <-chan error          // for getting errors from the ext sort
 	sorter     *extsort.StringSorter // external string sort
-	errs       *errcount.ErrCount    // accumulate errors
 	tempDir    string                // directory for temp files (empty for default)
 }
 
@@ -78,7 +76,6 @@ func NewSorter(ctx context.Context, f NewObjecter, callback fs.ListRCallback, ke
 		callback: callback,
 		keyFn:    keyFn,
 		cutoff:   ci.ListCutoff,
-		errs:     errcount.New(),
 	}, nil
 }
 
@@ -245,12 +242,13 @@ func (lh *listHelper) send(max int) (err error) {
 		return err
 	}
 
-	// Account errors and collect OK entries
+	// Collect the entries
 	toSend := lh.entries[:0]
 	for i := range lh.keys {
 		entry, err := lh.entries[i], lh.errs[i]
 		if err != nil {
-			lh.ls.errs.Add(err)
+			// Going on would make the entry look missing
+			return err
 		} else if entry != nil {
 			toSend = append(toSend, entry)
 		}
@@ -314,8 +312,7 @@ func (ls *Sorter) Send() (err error) {
 		if err != nil {
 			return err
 		}
-		return ls.errs.Err("sorter")
-
+		return nil
 	}
 
 	// Sort the directory entries by Remote
