@@ -1539,7 +1539,7 @@ func (c *Cache) reload(ctx context.Context) error {
 			}
 			if dir == c.root && fi.Size() > 0 && !c.guarded() {
 				if _, err := os.Stat(c.toOSPathMeta(name)); os.IsNotExist(err) {
-					c.keepOrphan(ctx, osPath, name)
+					c.keepOrphan(ctx, osPath, name, fi.Size())
 				}
 			}
 			item, found := c.get(name)
@@ -1864,8 +1864,12 @@ func (c *Cache) logPreserved() {
 // keepOrphan keeps a data file without metadata aside if the remote does not
 // have the file: a power cut can take the metadata of a new file which was not
 // uploaded yet.
-func (c *Cache) keepOrphan(ctx context.Context, osPath, name string) {
-	if _, err := c.fremote.NewObject(ctx, name); err == nil {
+func (c *Cache) keepOrphan(ctx context.Context, osPath, name string, size int64) {
+	if o, err := c.fremote.NewObject(ctx, name); err == nil {
+		if o.Size() != size { // a copy of the remote has its size
+			fs.Errorf(name, "vfs cache: removing the cached data (%v), which can have changes that were not uploaded, as after a power cut: its metadata is missing, and the remote has another version (%v of %v)",
+				fs.SizeSuffix(size), fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime))
+		}
 		return
 	}
 	kept, err := keepAside(osPath)

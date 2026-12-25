@@ -1,6 +1,7 @@
 package vfscache
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -116,6 +117,7 @@ type Item struct {
 	disk              sync.RWMutex // read locked by saveRead and downloads while they write without mu, see _waitDisk
 	savingRead        bool         // saveRead is at work
 	cuts              int64        // number of times the size of the file was set
+	legacy            bool         // the metadata is from rclone 1.76.1
 }
 
 // Info is persisted to backing store
@@ -128,6 +130,8 @@ type Info struct {
 	Dirty            bool            // set if the backing file has been modified
 	SourceEnd        *int64          `json:",omitempty"` // from here on a changed file has nothing of its remote version, nil if it was never cut
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
+	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
+	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
 	Run              string          `json:",omitempty"` // run of the cache which saved this, not set in an Item
@@ -202,6 +206,7 @@ func (info *Info) clean() {
 }
 
 var (
+	errCutOff   = errors.New("vfs cache: rclone or the machine stopped before this file was written in full")
 	errUnlinked = errors.New("vfs cache: file was removed or replaced before this handle used it")
 	errStale    = errors.New("vfs cache: file was replaced on the remote while it was open")
 )
@@ -234,6 +239,7 @@ func newItem(c *Cache, name string) (item *Item) {
 	// Try to load the metadata
 	exists, err := item.load()
 	item.mayReplace = exists && item.info.Dirty
+	rebooted := item.info.Boot != bootID()
 	if !exists || item.info.Dirty {
 		item.info.Boot = bootID() // the data of a changed file was synced before the metadata
 	}
@@ -263,11 +269,8 @@ func newItem(c *Cache, name string) (item *Item) {
 		}
 	}
 
-	cut := false // not closed, as far as the metadata tells
-	if !guarded && err == nil && statErr == nil && item.info.Dirty {
-		// rclone 1.76.1 saves which parts it has of a new file at the close only.
-		cut = item.info.Fingerprint == "" && item.info.Distrusted == nil && item.info.Rs.Size() < fi.Size()
-	}
+	// The close sets the time of the data file to ModTime.
+	later := statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(cmp.Or(item.info.Changed, item.info.ATime))
 	if !guarded && item.info.Dirty && item.info.Fingerprint == "" {
 		// It never had a remote version, so all that is in the file was written
 		// here, whatever a kill kept from the metadata.
@@ -282,7 +285,12 @@ func newItem(c *Cache, name string) (item *Item) {
 		item.info.Size = fi.Size()
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: fi.Size()})
 		if end, ok := item._sourceEnd(); ok && err == nil {
-			if end < item.info.Size {
+			if end == 0 || item.legacy || item.info.CutOff {
+				item._checkCutOff(osPath, fi, later, rebooted)
+			}
+			if item.info.CutOff {
+				// What is missing stays so.
+			} else if end < item.info.Size {
 				// Not all of it need be in the metadata, but it was all written here.
 				item._written(end, item.info.Size-end)
 			} else if end > item.info.Size {
@@ -315,19 +323,74 @@ func newItem(c *Cache, name string) (item *Item) {
 		info.Rs = slices.Clone(info.Rs)
 		item.loadedInfo = &info
 		// These two do not follow from the disk at the next start, so they are saved.
-		if statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(item.info.Changed) {
+		if later {
 			item.info.Changed = fi.ModTime() // of the last write before a kill
-			cut = true
 		}
-		if cut {
+		if (later || item.info.Unclosed) && !item.info.CutOff {
 			fs.Logf(name, "vfs cache: rclone stopped before this file was closed, so it can be incomplete (%v)", fs.SizeSuffix(fi.Size()))
 			item.loadedInfo = nil // saved in full, so it is said only once
+		}
+		if item.info.CutOff {
+			item.loadedInfo = nil // the close changes the time of the data
 		}
 		if item.info.Changed.After(now) {
 			item.info.Changed = now // the clock was wrong, or is
 		}
 	}
 	return item
+}
+
+// _checkCutOff looks for a file that rclone or the machine stopped in the middle
+// of writing, as far as the disk tells. An upload would only do harm, so it is not
+// sent until a program has written it again. later says that its data is younger
+// than its metadata, and rebooted that the machine has started since.
+//
+// Call with the lock held.
+func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, later, rebooted bool) {
+	info := &item.info
+	unclosed := info.Unclosed
+	if item.legacy {
+		// Without parts, as rclone 1.76.1 saves them at the close.
+		unclosed = later || len(info.Rs) == 0 && (info.Size > 0 || !fi.ModTime().Equal(info.ModTime))
+	}
+	if !unclosed && !info.CutOff && !rebooted {
+		return
+	}
+	fd, err := os.Open(osPath)
+	if err == nil {
+		defer fs.CheckClose(fd, &err)
+		var found ranges.Ranges
+		found, err = withoutHoles(fd, ranges.Ranges{{Pos: 0, Size: info.Size}})
+		for _, r := range info.Rs {
+			unclosed = unclosed || !found.Present(r)
+		}
+		if err == nil && (unclosed || info.CutOff) {
+			info.CutOff, info.Rs = true, found
+			item._logCutOff()
+		}
+	}
+	if err != nil {
+		fs.Errorf(item.name, "vfs cache: failed to look for missing parts: %v", err)
+	}
+}
+
+// _logCutOff says why the file is not uploaded.
+//
+// Call with the lock held.
+func (item *Item) _logCutOff() {
+	size, missing := item.info.Size, ""
+	for _, part := range item.info.Rs.FindAll(ranges.Range{Pos: 0, Size: size}) {
+		if len(missing) > 200 {
+			missing += " and more"
+			break
+		} else if !part.Present {
+			missing += fmt.Sprintf(", bytes %d to %d are missing", part.R.Pos, part.R.End()-1)
+		}
+	}
+	if item.info.Fingerprint != "" {
+		missing += ", the remote keeps the version before it"
+	}
+	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): copy it again", fs.SizeSuffix(size), missing)
 }
 
 // _dataMissing drops an unguarded dirty item whose data file is gone: there is
@@ -362,12 +425,14 @@ func (item *Item) getDiskSize() int64 {
 func (item *Item) load() (exists bool, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
+	created := item.info.ATime
 	exists, err = item.info.read(item.c.toOSPathMeta(item.name)) // No locking in Cache
 	if end, ok := item._sourceEnd(); ok && err == nil && item.info.Run == "" && item.info.Size < end && !item.c.guarded() {
 		// rclone 1.76.1 cuts the file and then saves its size, but not that it was cut.
 		size := item.info.Size
 		item.info.SourceEnd = &size
 	}
+	item.legacy = exists && item.info.Run == "" && item.info.Changed.IsZero() && !item.info.ATime.Equal(created) // it always saves that
 	item.info.Run = ""
 	return exists, err
 }
@@ -395,6 +460,7 @@ func (info *Info) read(osPathMeta string) (exists bool, err error) {
 			break
 		}
 		info.Rs.Insert(r)
+		info.Unclosed = true // the close saves all
 	}
 	return true, nil
 }
@@ -1607,7 +1673,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	// FIXME It would be nice to do this asynchronously however it
 	// would require keeping the downloaders alive after the item
 	// has been closed
-	if item.info.Dirty && item.o != nil && !item.unlinked && !item.mutationUncertain && item.guardHeld == "" && !item.completing {
+	if item.info.Dirty && item.o != nil && !item.info.CutOff && !item.unlinked && !item.mutationUncertain && item.guardHeld == "" && !item.completing {
 		if ensureErr := item._ensure(0, item.info.Size); ensureErr != nil {
 			// The changes are kept and queued. The upload gets the rest.
 			fs.Errorf(item.name, "vfs cache: failed to download missing parts of cache file, retrying before upload: %v", ensureErr)
@@ -1668,6 +1734,10 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 		}
 		checkErr(item.fd.Close())
 		item.fd = nil
+	}
+	item.info.Unclosed = false
+	if item.modified && item._present() {
+		item.info.CutOff = false
 	}
 	closed()
 
@@ -1844,8 +1914,15 @@ func (item *Item) reload(ctx context.Context) error {
 // Call with the lock held.
 func (item *Item) _checkNewer(o fs.Object) {
 	f, ctx := item.c.fremote, item.c.ctx
-	replaced := fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint) != item.info.Fingerprint // the changes were made to another one
-	if replaced && o.ModTime(ctx).After(item.info.ModTime.Add(f.Precision())) {
+	last := item.info.ModTime
+	if !item.legacy && item.info.Changed.After(last) || item.legacy && item.info.Fingerprint == "" {
+		last = item.info.Changed
+	}
+	// Without a fingerprint a rename can have put the file over this version, and
+	// only what is known of the time of the last start tells more.
+	replaced := item.info.Fingerprint == "" && item.legacy ||
+		item.info.Fingerprint != "" && !sameVersion(item.info.Fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
+	if replaced && o.ModTime(ctx).After(last.Add(f.Precision())) {
 		item.info.Conflict = true
 	}
 	if item.info.Conflict {
@@ -2395,6 +2472,12 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 	if offset+size > item.info.Size {
 		size = item.info.Size - offset
 	}
+	if r := (ranges.Range{Pos: offset, Size: size}); item.info.CutOff {
+		if size > 0 && !item.info.Rs.Present(r) {
+			return errCutOff
+		}
+		return nil // the remote never had any of it
+	}
 	// Check to see if we are about to request data beyond of the size of
 	// the remote object. This can happen if the the cached range metadata
 	// is out of sync with the cache file after an unclean shutdown.
@@ -2764,8 +2847,10 @@ func (item *Item) Sync() (err error) {
 	defer item.postAccess()
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	dirs := make(map[string]struct{})
+	dirs, unclosed := make(map[string]struct{}), item.info.Unclosed
+	item.info.Unclosed = false // until the next write, as programs sync what is complete
 	err = item._sync(dirs)
+	item.info.Unclosed = err != nil && unclosed || item.info.Unclosed
 	if err == nil && item.info.Dirty {
 		err = item.syncErr // of the background, as the system reports it once
 	}
@@ -2877,6 +2962,10 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	}
 	oldInfo, oldObject, oldJournal := item.info, item.o, item.guardJournal
 	oldAdmissionErr, oldFrozen, oldMayReplace := item.admissionErr, item.admissionFrozen, item.mayReplace
+	if item.info.Unclosed && !item.guardActive {
+		item.info.Unclosed = false // until the next write, as programs rename what is complete
+		err = item._saveSynced(false)
+	}
 	overwrites = overwrites || newObj == nil && item._replacesRemote() // moved with its folder
 	item._setObject(newObj, true)
 	if item.info.Dirty {
@@ -2904,6 +2993,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 	if err != nil {
 		item.o, item.guardJournal, item.info.Fingerprint = oldObject, oldJournal, oldInfo.Fingerprint
 		item.info.UploadGeneration, item.info.UploadAdmission, item.info.UploadGuard = oldInfo.UploadGeneration, oldInfo.UploadAdmission, oldInfo.UploadGuard
+		item.info.Unclosed = oldInfo.Unclosed
 		item.admissionErr, item.admissionFrozen, item.mayReplace = oldAdmissionErr, oldFrozen, oldMayReplace
 	}
 	item.admissionChanging = false

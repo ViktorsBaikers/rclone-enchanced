@@ -1,13 +1,20 @@
 package vfscache
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	iofs "io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -216,7 +223,7 @@ func TestCutOffFileIsNamed(t *testing.T) {
 	}{
 		{name: "closed", fields: map[string]any{}},
 		{name: "closed, older rclone", fields: map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil}},
-		{name: "cut off, older rclone", fields: map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Rs": nil}, want: 1},
+		{name: "cut off, older rclone", fields: map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Unclosed": nil, "Rs": nil}},
 		{name: "cut off", fields: map[string]any{}, later: time.Second, want: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -249,10 +256,12 @@ func TestNewerRemoteIsNotReplacedAfterStart(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		base  bool          // the file was on the remote before
+		older bool          // the cache is from rclone 1.76.1
 		other time.Duration // age of the version of the other client, 0 for none
 		want  string
 	}{
-		{name: "new file", other: time.Minute, want: "other"},
+		{name: "new file, older rclone", older: true, other: time.Minute, want: "other"},
+		{name: "changed file, older rclone", base: true, older: true, other: time.Minute, want: "other"},
 		{name: "changed file", base: true, other: time.Minute, want: "other"},
 		{name: "older version", base: true, other: 30 * time.Hour, want: "mine"},
 		{name: "no other client", base: true, want: "mine"},
@@ -277,6 +286,9 @@ func TestNewerRemoteIsNotReplacedAfterStart(t *testing.T) {
 			var data, meta string
 			withImage(t, c, image, func(c *Cache) { data, meta = c.toOSPath("file"), c.toOSPathMeta("file") })
 			changeMeta(t, meta, map[string]any{"Changed": now.Add(-2 * long), "ModTime": now.Add(-2 * long)})
+			if test.older {
+				changeMeta(t, meta, map[string]any{"Changed": nil, "ATime": now.Add(-2 * long), "SourceEnd": nil, "Boot": nil, "Run": nil, "UploadGeneration": nil})
+			}
 			require.NoError(t, os.Chtimes(data, now.Add(-2*long), now.Add(-2*long)))
 			if test.other != 0 {
 				r.WriteObject(context.Background(), "file", "other", now.Add(-test.other))
@@ -299,5 +311,260 @@ func TestNewerRemoteIsNotReplacedAfterStart(t *testing.T) {
 			})
 			assert.Equal(t, test.want == "other", log.count("the remote has another file with this name (5, of ") == 3)
 		})
+	}
+}
+
+// A file whose copy was cut off by a stop is not sent if it has holes, or if the
+// remote still has the version before it, until it was written again.
+func TestCutOffFileIsNotSent(t *testing.T) {
+	const size = 1 << 20
+	legacyFields := map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Unclosed": nil, "UploadGeneration": nil}
+	letter := func(s string) func(item *Item) error {
+		return func(item *Item) error {
+			_, err := item.WriteAt(bytes.Repeat([]byte(s), size/2), 0)
+			return err
+		}
+	}
+	half := letter("N")
+	sized := func(item *Item) error { return errors.Join(item.Truncate(size), half(item)) }
+	for _, test := range []struct {
+		name   string
+		base   bool // the file was on the remote before
+		older  bool // cut off by rclone 1.76.1
+		closed bool
+		reboot bool
+		write  func(item *Item) error
+		sent   bool
+		holes  bool
+		start  string
+	}{
+		{name: "new", write: half},
+		{name: "new, older rclone", older: true, write: half},
+		{name: "new, closed", closed: true, write: half, sent: true},
+		{name: "new, older rclone, closed", older: true, closed: true, write: half, sent: true},
+		{name: "new with a hole", write: sized, holes: true},
+		{name: "new with a hole, older rclone", older: true, write: sized, holes: true},
+		{name: "new with a hole, closed", closed: true, write: sized, sent: true},
+		{name: "new with a hole, closed, power cut", closed: true, reboot: true, write: sized, holes: true},
+		{name: "new with a hole, closed, older rclone", older: true, closed: true, write: sized, holes: true},
+		{name: "new, closed, power cut", closed: true, reboot: true, write: half, sent: true},
+		{name: "over another", base: true, write: half},
+		{name: "over another, older rclone", base: true, older: true, write: half},
+		{name: "over another, closed", base: true, closed: true, write: half, sent: true},
+		{name: "over another, older rclone, closed", base: true, older: true, closed: true, write: half, sent: true},
+		{name: "over another with a hole", base: true, write: sized, holes: true},
+		{name: "older rclone fetched the start of the other", base: true, older: true, closed: true, write: letter("O"), start: "O"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			legacy := maps.Clone(legacyFields)
+			if test.holes && runtime.GOOS != "linux" {
+				t.Skip("nothing is known of the holes")
+			}
+			r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
+			var o fs.Object
+			if test.base {
+				var err error
+				r.WriteObject(context.Background(), "file", strings.Repeat("O", size), time.Now().Add(-100*time.Hour))
+				o, err = c.fremote.NewObject(context.Background(), "file")
+				require.NoError(t, err)
+			}
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(o))
+			require.NoError(t, item.Truncate(0))
+			require.NoError(t, test.write(item))
+			if test.closed {
+				c.writeback.Suspend()
+				require.NoError(t, item.Close(nil))
+			}
+			image := killImage(t)
+			root, err := filepath.Rel(config.GetCacheDir(), c.root)
+			require.NoError(t, err)
+			metaRoot, err := filepath.Rel(config.GetCacheDir(), c.metaRoot)
+			require.NoError(t, err)
+			if test.holes {
+				// The image is a copy without holes.
+				require.NoError(t, os.Truncate(filepath.Join(image, root, "file"), size/2))
+				require.NoError(t, os.Truncate(filepath.Join(image, root, "file"), size))
+			}
+			start := strings.Repeat(cmp.Or(test.start, "N"), size/2)
+			if test.older {
+				if !test.closed {
+					// It is from the first write.
+					legacy["ModTime"], legacy["ATime"], legacy["Rs"], legacy["Size"] = time.Now().Add(-time.Hour), time.Now().Add(-time.Hour), nil, 0
+				}
+				changeMeta(t, filepath.Join(image, metaRoot, "file"), legacy)
+			}
+			if test.reboot {
+				changeMeta(t, filepath.Join(image, metaRoot, "file"), map[string]any{"Boot": "earlier"})
+			}
+			remote := func() string {
+				body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
+				if os.IsNotExist(err) {
+					return ""
+				}
+				require.NoError(t, err)
+				return string(body)
+			}
+			before, log := remote(), captureLog(t, slog.LevelError)
+			for i := range 2 {
+				withImage(t, c, image, func(c *Cache) {
+					require.Eventually(t, func() bool {
+						uploading, queued := c.writeback.Stats()
+						queue := c.writeback.Queue()
+						return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
+					}, 10*time.Second, time.Millisecond)
+					if test.sent {
+						assert.Equal(t, start, remote()[:size/2])
+						return
+					}
+					assert.Equal(t, before, remote())
+					assert.Equal(t, i+1, log.count("stopped before this file was written in full, so it is not uploaded"))
+					if test.holes {
+						assert.Equal(t, i+1, log.count("bytes 524288 to 1048575 are missing"))
+					}
+					// What is there can be read, and what is not is no zeros.
+					item, _ := c.get("file")
+					require.NoError(t, item.Open(nil))
+					buf := make([]byte, size)
+					n, err := item.ReadAt(buf[:size/2], 0)
+					require.NoError(t, err)
+					assert.Equal(t, start, string(buf[:n]))
+					if test.holes {
+						_, err = item.ReadAt(buf[:4096], size/2+4096)
+						assert.ErrorIs(t, err, errCutOff)
+					}
+					require.NoError(t, item.Close(nil))
+				})
+				data, err := os.ReadFile(filepath.Join(image, root, "file"))
+				require.NoError(t, err)
+				assert.Equal(t, start, string(data[:size/2]))
+			}
+			if test.sent {
+				return
+			}
+			withImage(t, c, image, func(c *Cache) {
+				item, _ := c.get("file")
+				require.NoError(t, item.Open(nil))
+				require.NoError(t, item.Truncate(0))
+				_, err := item.WriteAt([]byte("copied again"), 0)
+				require.NoError(t, err)
+				require.NoError(t, item.Close(nil))
+				require.Eventually(t, func() bool { return remote() == "copied again" }, 10*time.Second, time.Millisecond)
+			})
+		})
+	}
+}
+
+// A hard stop of the machine costs what was written in the last seconds, of the
+// data or of the metadata.
+func TestHardStopWithWaitingFile(t *testing.T) {
+	const size = 1 << 20
+	legacy := map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Unclosed": nil, "UploadGeneration": nil}
+	body := strings.Repeat("N", size)
+	write := func(content string) func(t *testing.T, osPath string) {
+		return func(t *testing.T, osPath string) { require.NoError(t, os.WriteFile(osPath, []byte(content), 0o600)) }
+	}
+	hole := func(from int64) func(t *testing.T, osPath string) {
+		return func(t *testing.T, osPath string) {
+			require.NoError(t, os.Truncate(osPath, from))
+			require.NoError(t, os.Truncate(osPath, size))
+		}
+	}
+	none := func(*testing.T, string) {}
+	for _, test := range []struct {
+		name       string
+		data, meta func(t *testing.T, osPath string)
+		kept       string // the start of what is left
+		sent       bool
+		linux      bool
+	}{
+		{name: "nothing lost", data: none, meta: none, kept: body, sent: true},
+		{name: "data short", data: write(body[:size/2]), meta: none, kept: body[:size/2]},
+		{name: "data empty", data: write(""), meta: none},
+		{name: "end of the data missing", data: hole(size / 2), meta: none, kept: body[:size/2], linux: true},
+		{name: "all data missing", data: hole(0), meta: none, linux: true},
+		{name: "metadata empty", data: none, meta: write(""), kept: body},
+		{name: "metadata zeros", data: none, meta: write(strings.Repeat("\x00", 300)), kept: body},
+		{name: "metadata cut", data: none, meta: write(`{"ModTime":"2026-12-2`), kept: body},
+		{name: "metadata missing", data: none, meta: func(t *testing.T, osPath string) { require.NoError(t, os.Remove(osPath)) }, kept: body},
+		{name: "metadata and data", data: write(body[:size/2]), meta: write(""), kept: body[:size/2]},
+	} {
+		for _, older := range []bool{false, true} {
+			for _, base := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/older rclone %v/over another %v", test.name, older, base), func(t *testing.T) {
+					if test.linux && runtime.GOOS != "linux" {
+						t.Skip("nothing is known of the holes")
+					}
+					r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
+					var o fs.Object
+					before := ""
+					if base {
+						var err error
+						before = strings.Repeat("O", 2*size)
+						r.WriteObject(context.Background(), "file", before, time.Now().Add(-100*time.Hour))
+						o, err = c.fremote.NewObject(context.Background(), "file")
+						require.NoError(t, err)
+					}
+					item, _ := c.get("file")
+					require.NoError(t, item.Open(o))
+					require.NoError(t, item.Truncate(0))
+					_, err := item.WriteAt([]byte(body), 0)
+					require.NoError(t, err)
+					c.writeback.Suspend()
+					require.NoError(t, item.Close(nil))
+					image := killImage(t)
+					rel := func(osPath string) string {
+						rel, err := filepath.Rel(config.GetCacheDir(), osPath)
+						require.NoError(t, err)
+						return filepath.Join(image, rel)
+					}
+					data, meta := rel(c.toOSPath("file")), rel(c.toOSPathMeta("file"))
+					fields := map[string]any{"Boot": "earlier"}
+					if older {
+						fields = legacy
+					}
+					changeMeta(t, meta, fields)
+					fi, err := os.Stat(data)
+					require.NoError(t, err)
+					test.data(t, data)
+					require.NoError(t, os.Chtimes(data, fi.ModTime(), fi.ModTime()))
+					test.meta(t, meta)
+
+					log := captureLog(t, slog.LevelError)
+					for i := range 2 {
+						withImage(t, c, image, func(c *Cache) {
+							require.Eventually(t, func() bool {
+								uploading, queued := c.writeback.Stats()
+								return uploading+queued == 0
+							}, 10*time.Second, time.Millisecond)
+						})
+						got, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
+						if !os.IsNotExist(err) {
+							require.NoError(t, err)
+						}
+						if test.sent {
+							require.True(t, body == string(got))
+							continue
+						}
+						require.True(t, before == string(got), "the remote has %d bytes", len(got))
+						if base && test.name == "metadata missing" {
+							assert.Equal(t, 1, log.count("removing the cached data"))
+							continue // as the remote has the file
+						}
+						assert.Greater(t, log.count("vfs cache: "), i, "start %d", i+1)
+						found := test.kept == ""
+						require.NoError(t, filepath.WalkDir(filepath.Join(image, "vfs"), func(path string, d iofs.DirEntry, err error) error {
+							if err != nil || d.IsDir() {
+								return err
+							}
+							left, err := os.ReadFile(path)
+							found = found || strings.HasPrefix(string(left), test.kept)
+							return err
+						}))
+						assert.True(t, found, "the data is gone")
+					}
+				})
+			}
+		}
 	}
 }
