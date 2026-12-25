@@ -665,23 +665,26 @@ that is moved over it. The rest depends on how the file was written:
 
 | Held file | Uploaded by itself once | If you know that it is complete |
 |---|---|---|
-| New, or cut to nothing and written again, as by `cp` | it is longer than when it was found, as after a download that was resumed | way 1 |
+| New, or cut to nothing and written again, as by `cp` | it is at least 1 MiB longer than when it was found, as after a download that was resumed | way 1 |
 | Its size was set first, or it lost data in a power cut: parts are missing | all missing parts are written, as by a torrent client | way 2, as the error names the parts and a path |
 | Its program first wrote zeros where the data will be, as `aria2c` can do | at least 1 MiB of the zeros is replaced | way 1 |
-| Changed in place, as by `rsync --inplace` or a torrent client over an older file; the rest comes from the remote | it is longer than when it was found | way 1 |
+| Changed in place, as by `rsync --inplace` or a torrent client over an older file; the rest comes from the remote | it is at least 1 MiB longer than when it was found | way 1 |
 
 The log says when a file is uploaded after all, and when a write was not enough.
 These leave a file held:
 
-- a new tag or another small change inside of it, a new time or a new name;
+- a new tag, also at its end, or another small change, a new time or a new name;
+- the end of a resumed download, if less than 1 MiB of it was left: use way 1;
 - a cut, also to nothing, without data written after it;
 - a larger size without the data for it. The added part then counts as missing;
-- for a file changed in place, all writes that do not make it longer, as nothing
-  shows which changes are missing. So a second `rsync --inplace` completes the
+- for a file changed in place, all writes that do not make it so much longer, as
+  nothing shows which changes are missing. So a second `rsync --inplace` completes the
   file but leaves it held: use way 1.
 
-Longer counts as completed, also if a program only added a tag to the end or
-was stopped again. Copy the file again before a program does that.
+What several programs add, also with restarts of rclone between them, counts
+together. If rclone stops again while a program writes the file, it counts from
+the size at that stop. A download that was resumed and then stopped by its own
+program counts as completed after 1 MiB, though it is not.
 
 A held file can be complete, for example if its program had not closed it yet.
 For the first kind in the table, compare its size with the source, or play its
