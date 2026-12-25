@@ -1175,7 +1175,7 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 
 	// Create the downloaders
 	if item.o != nil && item.downloaders == nil && item.fd != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
+		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 	}
 
 	return err
@@ -2232,7 +2232,7 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 
 	// Create the downloaders
 	if item.o != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
+		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 	}
 
 	/* The item will stay in the beingReset state if we get an error that prevents us from
@@ -2416,7 +2416,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		}
 		// Another reader may have made them during the lookup
 		if item.downloaders == nil {
-			item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, source{item.o, item})
+			item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 		}
 	}
 	dls := item.downloaders

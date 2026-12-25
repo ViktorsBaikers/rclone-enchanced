@@ -57,6 +57,27 @@ func SameVersion(ctx context.Context, a, b fs.Object) bool {
 type source struct {
 	fs.Object
 	item *Item
+	size int64 // of the version a changed item needs, or -1
+}
+
+// _source returns the source for new downloaders.
+//
+// Call with the lock held.
+func (item *Item) _source() source {
+	size, ok := item._sourceEnd()
+	if !ok {
+		size = -1
+	}
+	return source{item.o, item, size}
+}
+
+// Size returns the size of the version which the item needs. The present object
+// can be shorter, and what is behind its end would be taken for downloaded.
+func (s source) Size() int64 {
+	if s.size >= 0 {
+		return s.size
+	}
+	return s.Object.Size()
 }
 
 // Open opens the object after a check of its version.

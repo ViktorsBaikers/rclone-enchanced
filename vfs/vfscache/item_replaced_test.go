@@ -344,6 +344,30 @@ func TestReadPartsOfReplacedVersion(t *testing.T) {
 	}
 }
 
+// A changed film is replaced on the remote by a shorter version before all of it
+// is cached. What is missing can not be read, also not as zeros.
+func TestReadChangedFileOfLongerVersion(t *testing.T) {
+	const size = 8 << 20
+	r, c := newItemTestCacheHandleCaching(t, time.Minute)
+	c.opt.WriteBack = fs.Duration(time.Hour)
+	var ci *fs.ConfigInfo
+	c.ctx, ci = fs.AddConfig(c.ctx)
+	ci.BufferSize, c.opt.ChunkSize = 64<<10, 64<<10
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size/4)
+	item := openVersion(t, c, c.HandleItem("film", 1, false), older)
+	_, err := item.WriteAt(bytes.Repeat([]byte("m"), size/2), 0)
+	require.NoError(t, err)
+	older.gone.Store(true)
+	r.WriteObject(c.ctx, "film", strings.Repeat("b", size/4), newer.modTime)
+	require.NoError(t, item.Close(nil))
+	item = openVersion(t, c, item, newer)
+	for _, off := range []int64{size/2 - 2048, size - 1<<20} {
+		_, err = item.ReadAt(make([]byte, 4096), off)
+		assert.ErrorContains(t, err, "no longer has the version", "at %d", off)
+	}
+	require.NoError(t, item.Close(nil))
+}
+
 // A film that was stored again without a change has another ID. Handles that have
 // it open go on with that one.
 func TestReadFileStoredAgain(t *testing.T) {
