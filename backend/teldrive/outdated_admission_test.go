@@ -151,6 +151,7 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 			} else if tc.read {
 				writeBack = 3 * time.Second
 			}
+			before := len(lines.String())
 			v = mount(tc.option, writeBack)
 			node, err := v.Stat("film")
 			require.NoError(t, err, "the mount does not show the file")
@@ -167,6 +168,7 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 			} else {
 				s.eventually("film", data)
 			}
+			assert.NotContains(t, lines.String()[before:], errAdmissionConflict.Error(), "an error that is solved at once")
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if tc.newer {
