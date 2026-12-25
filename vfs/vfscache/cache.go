@@ -723,6 +723,21 @@ func (c *Cache) InConflict(name string) bool {
 	return item.info.Conflict
 }
 
+// CompletesCutOff reports whether newName is held for nothing else than that it was
+// cut off, and name is a complete file which can replace it.
+func (c *Cache) CompletesCutOff(name, newName string) bool {
+	if c.HeldItem(newName) != errHeldCutOff.Error() {
+		return false
+	}
+	item := c.DirtyItem(name)
+	if item == nil {
+		return true
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return !item.info.CutOff && !item.info.Unclosed
+}
+
 func (c *Cache) heldItem(name string, reason func(*Item) string) string {
 	name = clean(name)
 	if c.isUnsettled(name) {

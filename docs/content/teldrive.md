@@ -680,11 +680,18 @@ folder in the mount:
 cp X X.new && mv X.new X
 ```
 
-If `cp` says "Input/output error", a part of the file is missing in the cache.
-It can be one that never had data, or one that a power cut has cost. If you know
-that the file is complete, delete `X.new` and copy the file from the cache
-directory, `<cache dir>/vfs/<remote>/X`, over the one in the mount. Otherwise
-copy it again from its source.
+If parts are missing, the error names them and the path of the file in the cache
+directory, and `cp` in the mount can say "Input/output error". A program can
+leave empty parts in a complete file, but they can also be what a power cut has
+cost. If you know that the file is complete, copy it from that path to a place
+outside of the mount, and that copy over the file in the mount:
+
+```sh
+cp <path in the cache directory> <other folder>/X && cp <other folder>/X X
+```
+
+Do that only if the error names the path. Of other files the cache can have a
+part only. If the file is not complete, copy it again from its source.
 
 Do not delete a held file in the mount to get rid of it: that also deletes the
 version on the remote.

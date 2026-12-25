@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,4 +70,64 @@ func TestConflictHeldFileRenameRemove(t *testing.T) {
 		assert.Empty(t, q.Held)
 	}
 	assert.False(t, v.cache.Exists("b.txt"))
+}
+
+// A file that was cut off waits for a complete one, which a program like rsync
+// moves over it. No other file replaces it once its upload was refused.
+func TestRenameOverCutOffFile(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	for _, dir := range []string{"dir", "other"} {
+		require.NoError(t, v.Mkdir(dir, 0o777))
+	}
+	for _, name := range []string{"a", "b", "c", "d", "dir/e", "cut"} {
+		r.WriteObject(context.Background(), name, "good "+name, time.Now().Add(-time.Hour))
+		mustWrite(t, v, name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, "half")
+	}
+	v.Shutdown()
+	meta := filepath.Join(config.GetCacheDir(), "vfsMeta", r.Fremote.Name(), filepath.FromSlash(r.Fremote.Root()))
+	for _, name := range []string{"a", "b", "c", "d", "dir/e", "cut"} {
+		osPath := filepath.Join(meta, filepath.FromSlash(name))
+		body, err := os.ReadFile(osPath)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(osPath, []byte(strings.Replace(string(body), "{", `{"CutOff":true,`, 1)), 0o600))
+	}
+	v = restartVFS(t, v, func(opt *vfscommon.Options) { opt.WriteBack = fs.Duration(10 * time.Millisecond) })
+	isHeld := func(name string) func() bool { return func() bool { return v.cache.HeldItem(name) != "" } }
+	for _, name := range []string{"a", "b", "c", "d", "dir/e", "cut"} {
+		require.Eventually(t, isHeld(name), 10*time.Second, time.Millisecond, name)
+	}
+	remote := func(name string) string {
+		body, _ := os.ReadFile(filepath.Join(r.Fremote.Root(), filepath.FromSlash(name)))
+		return string(body)
+	}
+	sent := func(name, want string) {
+		t.Helper()
+		require.Eventually(t, func() bool { return remote(name) == want && v.cache.DirtyItem(name) == nil }, 10*time.Second, time.Millisecond)
+	}
+
+	// While its program writes it, the new file is not complete either.
+	fh, err := v.OpenFile("new", os.O_CREATE|os.O_WRONLY, 0o666)
+	require.NoError(t, err)
+	_, err = fh.WriteString("complete")
+	require.NoError(t, err)
+	require.ErrorIs(t, v.Rename("new", "a"), EPERM)
+	require.NoError(t, fh.Close())
+	require.NoError(t, v.Rename("new", "a"))
+	sent("a", "complete")
+
+	mustWrite(t, v, "new", os.O_CREATE|os.O_WRONLY, "complete")
+	sent("new", "complete")
+	require.NoError(t, v.Rename("new", "b"), "a file that is on the remote already")
+	sent("b", "complete")
+	require.NoError(t, v.Rename("a", "c"), "and one that has come to its name so")
+	sent("c", "complete")
+
+	require.ErrorIs(t, v.Rename("cut", "d"), EPERM)
+	require.ErrorIs(t, v.Rename("other", "dir"), EPERM)
+	for _, name := range []string{"d", "dir/e", "cut"} {
+		assert.Equal(t, "good "+name, remote(name))
+		assert.Equal(t, "half", mustRead(t, v, name))
+		assert.True(t, isHeld(name)())
+	}
+	assert.Len(t, queued(v), 3)
 }

@@ -218,9 +218,10 @@ func (info *Info) clean() {
 }
 
 var (
-	errCutOff   = errors.New("vfs cache: rclone or the machine stopped before this file was written in full")
-	errUnlinked = errors.New("vfs cache: file was removed or replaced before this handle used it")
-	errStale    = errors.New("vfs cache: file was replaced on the remote while it was open")
+	errCutOff           = errors.New("vfs cache: rclone or the machine stopped before this file was written in full")
+	errHeldCutOff error = &writeback.HeldError{Reason: errCutOff.Error()}
+	errUnlinked         = errors.New("vfs cache: file was removed or replaced before this handle used it")
+	errStale            = errors.New("vfs cache: file was replaced on the remote while it was open")
 )
 
 // fsync is replaced in tests.
@@ -474,7 +475,17 @@ func (item *Item) fillsZeros(b []byte, off int64) bool {
 	return n == len(b) && bytes.Equal(old, zeros) && !bytes.Equal(b, zeros)
 }
 
-const cutOffAdvice = "copy it again, or if you know that it is complete, copy it to another name and move that over it"
+// _cutOffAdvice says how the file gets to the remote. A copy in the mount fails where
+// parts are missing.
+//
+// Call with the lock held.
+func (item *Item) _cutOffAdvice() string {
+	advice := "copy it again, or if you know that it is complete, "
+	if item.info.CutOff && !item._present() {
+		return advice + fmt.Sprintf("copy %q to a place outside of the mount, and that copy over this file", item.c.toOSPath(item.name))
+	}
+	return advice + "copy it to another name and move that over it"
+}
 
 // _logWritten says what the writes to a file that was cut off have led to.
 //
@@ -487,7 +498,7 @@ func (item *Item) _logWritten() {
 		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has gone on with it or written it again, so it is uploaded (%v)", item.heldSize, size)
 		item.heldSize = ""
 	} else if !item.saidHeld {
-		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not complete it, so it is still not uploaded (%v): %s", item.heldSize, size, cutOffAdvice)
+		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not complete it, so it is still not uploaded (%v): %s", item.heldSize, size, item._cutOffAdvice())
 		item.saidHeld = true
 	}
 }
@@ -511,7 +522,7 @@ func (item *Item) _logCutOff() {
 		missing += ", the remote keeps the version before it"
 		deleted = "; deleting it here also deletes the version on the remote"
 	}
-	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): %s%s", fs.SizeSuffix(size), missing, cutOffAdvice, deleted)
+	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): %s%s", fs.SizeSuffix(size), missing, item._cutOffAdvice(), deleted)
 }
 
 // _dataMissing drops an unguarded dirty item whose data file is gone: there is
