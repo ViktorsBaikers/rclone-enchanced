@@ -467,6 +467,18 @@ func (item *Item) _rewritten() bool {
 	return item._present() && (item.info.Size > item.info.CutAt || item.filled >= minFilled)
 }
 
+// _leftZeros is called when the file gets longer by the zeros from pos to end. In a
+// file with CutOff they are missing parts, as it was not written in full before.
+//
+// Call with the lock held.
+func (item *Item) _leftZeros(pos, end int64) {
+	if item.info.CutOff && item.info.CutAt != 0 {
+		item.info.CutAt = -1
+		return
+	}
+	item._written(pos, end-pos)
+}
+
 // fillsZeros reports whether b replaces nothing but zeros in the file.
 func (item *Item) fillsZeros(b []byte, off int64) bool {
 	old := make([]byte, len(b))
@@ -1148,7 +1160,7 @@ func (item *Item) Truncate(size int64) (err error) {
 		// Truncate extends the file in which case all new bytes are
 		// read as zeros. In this case we must show we have written to
 		// the new parts of the file.
-		item._written(oldSize, size-oldSize)
+		item._leftZeros(oldSize, size)
 		item.changed = ranges.Range{Pos: oldSize, Size: size - oldSize}
 	} else if size < oldSize {
 		// Truncate shrinks the file so clip the downloaded ranges
@@ -3045,7 +3057,7 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 		// zeroes.  we do this by showing that we have written to the
 		// new parts of the file.
 		if off > item.info.Size {
-			item._written(item.info.Size, off-item.info.Size)
+			item._leftZeros(item.info.Size, off)
 		}
 		// Update size
 		if end > item.info.Size {
