@@ -26,7 +26,10 @@ import (
 )
 
 var (
-	errAdmissionConflict   = errors.New("TelDrive upload admission conflicts with the original request")
+	errAdmissionConflict = errors.New("TelDrive upload admission conflicts with the original request")
+	// errAdmissionOutdated is an errAdmissionConflict which a mount solves with
+	// EndUploadAdmission and a new admission.
+	errAdmissionOutdated   = fmt.Errorf("%w: %w", errAdmissionConflict, fs.ErrUploadAdmissionOutdated)
 	errAdmissionUnresolved = errors.New("TelDrive original admission is unavailable or requires current source proof")
 	// errSessionEnded is an errAdmissionUnresolved where the session was aborted
 	// or has expired, so it has not stored a file and never will.
@@ -86,6 +89,7 @@ type uploadAdmission struct {
 	store              fs.UploadAdmissionStore
 	durable            fs.UploadAdmissionState
 	guarded            *guardedIntent
+	foreign            bool // the journal is of other options, perhaps of another server
 	wrapped            bool // the upload of a wrapping remote: never resumed, never guarded
 	finished           bool // the outcome is known, so the next attempt is a new request
 	stored             bool // finished with success
@@ -428,19 +432,22 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 			request.ConflictPolicy != "replace" || request.PreferredPartSize <= 0 || request.PreferredPartSize > int64(f.opt.ChunkSize) ||
 			request.PreferredPartSize%tdhash.BlockSize != 0 || state.PartSize < 0 || state.PartSize > request.PreferredPartSize ||
 			state.PartSize%tdhash.BlockSize != 0) {
-			return nil, errAdmissionConflict
+			return nil, f.outdatedAdmission()
 		}
 		if request != nil && state.PartSize != 0 {
 			request.PreferredPartSize = state.PartSize
 		}
 		digest := admissionDigest([]any{identity.remote, identity.source, identity.sourcePath, identity.requestedTarget, fingerprint})
 		binding := hex.EncodeToString(digest[:])
-		if state.IntentFingerprint != "" && state.IntentFingerprint != binding {
-			return nil, errAdmissionConflict
+		// The session of the same file is good with other options too, if this
+		// server knows it.
+		foreign := state.IntentFingerprint != "" && state.IntentFingerprint != binding
+		if foreign && (f.opt.GuardedUpload || state.UploadID == "") {
+			return nil, f.outdatedAdmission()
 		}
 		selected := newAdmission()
-		selected.store, selected.durable = store, state
-		selected.durable.IntentFingerprint = binding
+		selected.store, selected.durable, selected.foreign = store, state, foreign
+		selected.durable.IntentFingerprint = cmp.Or(state.IntentFingerprint, binding)
 		selected.request, selected.key, selected.uploadID = request, state.RequestKey, state.UploadID
 		if selected.key == "" {
 			selected.key = uuid.NewString()
@@ -1119,6 +1126,47 @@ func (f *Fs) reconcileAdmissionTarget(ctx context.Context, source fs.Info, sourc
 		return entry.held(ctx, errAdmissionUnresolved)
 	}
 	return nil
+}
+
+// outdatedAdmission returns the error for a stored admission which does not fit the
+// source. A guarded upload never replaces it.
+func (f *Fs) outdatedAdmission() error {
+	if f.opt.GuardedUpload {
+		return errAdmissionConflict
+	}
+	return errAdmissionOutdated
+}
+
+// EndUploadAdmission aborts the session of the stored admission. If that is not
+// possible any more, the session has stored its file already.
+func (f *Fs) EndUploadAdmission(ctx context.Context) error {
+	store, ok := admissionStore(ctx)
+	if !ok || f.opt.GuardedUpload {
+		return errAdmissionConflict
+	}
+	state, err := store.LoadUploadAdmission(ctx)
+	if err != nil {
+		return err
+	}
+	if state.UploadID == "" {
+		return nil // nothing was sent to a session whose name was never known
+	}
+	o := &Object{fs: f}
+	if ended, err := o.endUploadSession(ctx, state.UploadID); ended || err != nil {
+		return err
+	}
+	session, err := o.getUploadSession(ctx, state.UploadID)
+	if errors.Is(err, errSessionMissing) || sessionHasEnded(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	switch session.State {
+	case "completed", "aborted", "expired":
+		return nil
+	}
+	return errAdmissionUnresolved // it is storing the file now
 }
 
 // CheckUploadAdmission never allocates or replays a POST to prove absence.

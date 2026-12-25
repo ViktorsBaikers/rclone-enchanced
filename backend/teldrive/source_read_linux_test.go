@@ -9,8 +9,10 @@ import (
 	mathrand "math/rand"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -441,6 +443,9 @@ func TestWriteBackOfRewrittenFile(t *testing.T) {
 }
 
 func writeBackOfRewrittenFile(t *testing.T, seed int64) {
+	// It once stood still for four minutes, and nothing told where.
+	stuck := time.AfterFunc(time.Minute, func() { _ = pprof.Lookup("goroutine").WriteTo(os.Stderr, 2) })
+	defer stuck.Stop()
 	cacheDir := config.GetCacheDir()
 	require.NoError(t, config.SetCacheDir(t.TempDir()))
 	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
@@ -527,4 +532,57 @@ func writeBackOfRewrittenFile(t *testing.T, seed int64) {
 		}
 	}
 	assert.Equal(t, 1, active)
+}
+
+// The server still stores a part of the older content while the mount goes on with
+// the same session for the newer content, and so refuses that part. The mount sends
+// the newer content in a new session soon.
+func TestWriteBackLatePart(t *testing.T) {
+	cacheDir := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
+	s := newWrapServer(t)
+	var calls atomic.Int32
+	first, late := make(chan struct{}), make(chan struct{})
+	stored := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.sessions[s.order[0]].parts[1] != nil
+	}
+	s.onPart = func(session, part int) {
+		if session != 1 || part != 1 {
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			close(first)
+			<-late
+		case 2:
+			close(late)
+			for !stored() {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+	ctx, opt := wrapContext(t), vfscommon.Opt
+	fs.GetConfig(ctx).MultiThreadCutoff = 1
+	opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(20*time.Millisecond)
+	v := vfs.New(ctx, s.plain(ctx, "", false), &opt)
+	defer v.Shutdown()
+	data := bytes.Repeat([]byte("old "), tdhash.BlockSize/2)
+	write := func() {
+		require.NoError(t, v.WriteFile("film", data, 0o600))
+		require.NoError(t, v.Chtimes("film", time.Unix(1000, 0), time.Unix(1000, 0)))
+	}
+	write()
+	<-first
+	copy(data, "new ")
+	started := time.Now()
+	write()
+	s.eventually("film", data)
+	assert.Less(t, time.Since(started), 10*time.Second)
+	assert.GreaterOrEqual(t, calls.Load(), int32(2))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Len(t, s.stored, 1)
 }
