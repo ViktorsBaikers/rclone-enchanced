@@ -422,10 +422,12 @@ func (item *Item) _logCutOff() {
 			missing += fmt.Sprintf(", bytes %d to %d are missing", part.R.Pos, part.R.End()-1)
 		}
 	}
+	deleted := ""
 	if item.info.Fingerprint != "" {
 		missing += ", the remote keeps the version before it"
+		deleted = "; deleting it here also deletes the version on the remote"
 	}
-	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): copy it again", fs.SizeSuffix(size), missing)
+	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): copy it again%s", fs.SizeSuffix(size), missing, deleted)
 }
 
 // _dataMissing drops an unguarded dirty item whose data file is gone: there is
@@ -2036,7 +2038,7 @@ func (item *Item) _checkNewer(o fs.Object) {
 		item.info.Conflict = true
 	}
 	if item.info.Conflict {
-		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded",
+		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and then restart rclone",
 			fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
 	}
 }
