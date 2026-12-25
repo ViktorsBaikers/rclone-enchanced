@@ -112,6 +112,7 @@ type Item struct {
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
 	syncErr           error        // the last failure to sync the data, for the next fsync of a program
+	syncFailed        bool         // a sync of the data failed, and the next one says nothing about what was lost then
 	savedInfo         *Info        // what the metadata of a changed file on the disk is
 	savedSynced       bool         // whether a power cut leaves savedInfo there
 	loadedInfo        *Info        // what it was at the start, until the first save
@@ -284,7 +285,6 @@ func newItem(c *Cache, name string) (item *Item) {
 	}
 
 	// The close sets the time of the data file to ModTime.
-	leftOut := false
 	later := statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(cmp.Or(item.info.Changed, item.info.ATime))
 	if !guarded && item.info.Dirty && item.info.Fingerprint == "" {
 		// It never had a remote version, so all that is in the file was written
@@ -307,7 +307,7 @@ func newItem(c *Cache, name string) (item *Item) {
 			}
 			unsynced := rebooted && (synced.IsZero() || changeTime(fi).After(synced))
 			if end == 0 || item.info.Legacy || item.info.CutOff {
-				leftOut = item._checkCutOff(osPath, fi, recorded, later, rebooted, unsynced)
+				item._checkCutOff(osPath, fi, recorded, later, rebooted, unsynced)
 			}
 			if item.info.CutOff {
 				// What is missing stays so.
@@ -361,8 +361,6 @@ func newItem(c *Cache, name string) (item *Item) {
 		} else if fromOlder && end > 0 && item.info.SourceEnd == nil {
 			fs.Logf(name, "vfs cache: rclone 1.76.1 changed this file (%v): if a program was editing it in place when rclone stopped, it has only a part of the changes, so compare it after the upload", fs.SizeSuffix(fi.Size()))
 			item.loadedInfo = nil
-		} else if leftOut {
-			item.loadedInfo = nil // it was seen in times that a start changes
 		}
 		if item.info.Changed.After(now) {
 			item.info.Changed = now // the clock was wrong, or is
@@ -376,11 +374,12 @@ func newItem(c *Cache, name string) (item *Item) {
 // sent until a program has written it again. later says that its data is younger
 // than its metadata, rebooted that the machine has started since, and unsynced that
 // nothing says that the data was on the disk then. recorded are the parts in the
-// metadata, also those behind the end of the file. It reports whether parts are
-// missing that a program left out.
+// metadata, also those behind the end of the file. A program can have left out the
+// missing parts, but without a sync nothing tells that from a power cut: a start
+// changes the times of all files here.
 //
 // Call with the lock held.
-func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, rebooted, unsynced bool) (leftOut bool) {
+func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, rebooted, unsynced bool) {
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
@@ -394,7 +393,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 		beyond = len(recorded) > 0 && recorded[len(recorded)-1].End() > info.Size
 	}
 	if !unclosed && !beyond && !gap && !info.CutOff && !unsynced {
-		return false
+		return
 	}
 	fd, err := os.Open(osPath)
 	if err == nil {
@@ -410,8 +409,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 				fs.Logf(nil, "vfs cache: the file system of the cache does not tell which data a power cut has cost, so files that are not uploaded yet are uploaded without this check")
 			})
 		} else if missing {
-			leftOut = item.c.writtenLongBefore(fi)
-			unclosed = unclosed || !leftOut
+			unclosed = true
 		}
 		// It also records too much if a file was made longer, which leaves a hole at the end.
 		gap = gap || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
@@ -434,7 +432,6 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to look for missing parts: %v", err)
 	}
-	return leftOut
 }
 
 // _isCutOff reports whether a stop cut off the last writing of the file, which holds
@@ -710,6 +707,7 @@ func (item *Item) _fsync(release bool) (err error) {
 			item.synced = max(item.synced, changes)
 			return nil
 		} else if !errors.Is(err, os.ErrClosed) { // which is a close meanwhile
+			item.syncFailed = true
 			item.syncErr = fmt.Errorf("vfs cache item: failed to sync data: %w", err)
 			return item.syncErr
 		}
@@ -770,7 +768,7 @@ func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
 func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 	info.Run = item.c.run
 	info.addMarks()
-	if !item._unsynced() {
+	if !item._unsynced() && !item.syncFailed {
 		info.Synced = time.Now()
 	}
 	if err = createDir(item.c.metaTmp); err != nil {

@@ -537,3 +537,34 @@ func TestCrashWhileRenaming(t *testing.T) {
 	_, err = os.Stat(filepath.Join(image, rel))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
+
+// The system reports a failed write to the disk only once, so a later sync that
+// succeeds does not say that the data is there.
+func TestNoSyncedAfterFailedSync(t *testing.T) {
+	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+	previous := fsync
+	t.Cleanup(func() { fsync = previous })
+	for _, fail := range []bool{false, true} {
+		name := "f" + strconv.FormatBool(fail)
+		var failed atomic.Bool
+		fsync = func(f *os.File) error {
+			if fail && f.Name() == c.toOSPath(name) && !failed.Swap(true) {
+				return errors.New("input/output error")
+			}
+			return nil
+		}
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("contents"), 0)
+		require.NoError(t, err)
+		if fail {
+			require.Error(t, item.Sync())
+		}
+		require.NoError(t, item.Sync())
+		var info Info
+		_, err = info.read(c.toOSPathMeta(name))
+		require.NoError(t, err)
+		assert.Equal(t, fail, info.Synced.IsZero())
+		require.NoError(t, item.Close(nil))
+	}
+}

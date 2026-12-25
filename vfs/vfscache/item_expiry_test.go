@@ -374,7 +374,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 		closed   bool
 		reboot   bool
 		synced   bool          // before the power cut
-		later    time.Duration // from the last change of the file to that of another
+		later    time.Duration // from the last change of the file to that of another, which can be after a second start of the machine
 		zfs      bool          // the holes tell nothing
 		write    func(item *Item) error
 		sent     bool
@@ -394,9 +394,8 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 		{name: "new with a hole, closed, older rclone, power cut", older: true, closed: true, reboot: true, write: sized, holes: true},
 		{name: "sparse and synced, power cut", closed: true, reboot: true, synced: true, write: sized, sent: true},
 		{name: "with a hole on ZFS, power cut", closed: true, reboot: true, zfs: true, write: sized, sent: true},
-		{name: "sparse, power cut much later", closed: true, reboot: true, later: time.Hour, write: sized, sent: true},
-		{name: "sparse, older rclone, power cut much later", older: true, closed: true, reboot: true, later: time.Hour, write: sized, sent: true},
-		{name: "new with a hole, older rclone, power cut soon", older: true, closed: true, reboot: true, later: time.Minute, write: sized, holes: true},
+		{name: "new with a hole, power cut, another changed much later", closed: true, reboot: true, later: time.Hour, write: sized, holes: true},
+		{name: "new with a hole, older rclone, power cut, another changed much later", older: true, closed: true, reboot: true, later: time.Hour, write: sized, holes: true},
 		{name: "new, closed, power cut", closed: true, reboot: true, write: half, sent: true},
 		{name: "over another", base: true, write: half},
 		{name: "over another, older rclone", base: true, older: true, write: half},
