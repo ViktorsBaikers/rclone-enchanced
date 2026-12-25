@@ -474,7 +474,7 @@ func TestLateReaderLeavesNewVersion(t *testing.T) {
 	}
 }
 
-// Two nodes have the new version of a replaced file, as after vfs/forget, and a
+// Two nodes have the new version of a replaced file, as can be after vfs/forget, and a
 // program changes it through one of them. An open of the other one does not take
 // the file from it.
 func TestReplacedFileKeepsChangeOfOtherNode(t *testing.T) {
@@ -502,6 +502,7 @@ func TestReplacedFileKeepsChangeOfOtherNode(t *testing.T) {
 				require.NoError(t, read().Close())
 			}
 			v.FlushDirCache()
+			v.root.dropped = nil // or the listing finds the first node, unless that is in use just then
 			other, err := v.Stat("f")
 			require.NoError(t, err)
 			require.NotSame(t, node, other)
