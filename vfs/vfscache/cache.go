@@ -34,6 +34,7 @@ import (
 	"github.com/rclone/rclone/lib/systemd"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/shirou/gopsutil/v4/host"
 )
 
 // NB as Cache and Item are tightly linked it is necessary to have a
@@ -73,6 +74,8 @@ type Cache struct {
 	toSync        map[*Item]struct{} // new files to sync in the background
 	syncKick      chan struct{}      // toSync has items
 	syncDelay     time.Duration      // how long to collect items
+	noHoles       sync.Once          // says that the file system does not know its holes
+	lastChange    time.Time          // when it was last changed before the machine started, set once
 	reserveMu     sync.Mutex         // protects the reserve file
 	hasCleaner    atomic.Bool        // the cleaner runs
 	mu            sync.Mutex         // protects the following variables
@@ -231,7 +234,8 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	}
 
 	// load in the cache and metadata off disk
-	c.writeback.Suspend() // until all are known, as the oldest goes first
+	c.lastChange = c.findLastChange() // which the reload changes
+	c.writeback.Suspend()             // until all are known, as the oldest goes first
 	err = c.reload(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cache: %w", err)
@@ -1519,6 +1523,35 @@ func (c *Cache) walk(dir string, fn func(osPath string, fi os.FileInfo, name str
 
 		return fn(osPath, fi, name)
 	})
+}
+
+// findLastChange returns when the cache was last changed before the machine
+// started, or zero if that is not known.
+func (c *Cache) findLastChange() (last time.Time) {
+	boot, err := host.BootTime()
+	if err != nil {
+		return last
+	}
+	started := time.Unix(int64(boot), 0)
+	for _, dir := range []string{c.root, c.metaRoot} {
+		err = errors.Join(err, c.walk(dir, func(_ string, fi os.FileInfo, _ string) error {
+			if changed := changeTime(fi); changed.After(last) && changed.Before(started) {
+				last = changed
+			}
+			return nil
+		}))
+	}
+	if err != nil {
+		fs.Debugf(c.fremote, "vfs cache: failed to look for the last change: %v", err)
+	}
+	return last
+}
+
+// writtenLongBefore reports whether the machine still ran so long after the last
+// change of a file that the system has written it to the disk by itself, which
+// it does after half a minute. Holes in it were made by a program then.
+func (c *Cache) writtenLongBefore(fi os.FileInfo) bool {
+	return c.lastChange.Sub(changeTime(fi)) > 5*time.Minute
 }
 
 // reload walks the cache loading metadata files

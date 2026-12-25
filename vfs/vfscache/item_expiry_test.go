@@ -372,6 +372,9 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 		older    bool // cut off by rclone 1.76.1
 		closed   bool
 		reboot   bool
+		synced   bool          // before the power cut
+		later    time.Duration // from the last change of the file to that of another
+		zfs      bool          // the holes tell nothing
 		write    func(item *Item) error
 		sent     bool
 		holes    bool
@@ -388,6 +391,11 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 		{name: "new with a hole, closed, power cut", closed: true, reboot: true, write: sized, holes: true},
 		{name: "new with a hole, closed, older rclone", older: true, closed: true, write: sized, sent: true},
 		{name: "new with a hole, closed, older rclone, power cut", older: true, closed: true, reboot: true, write: sized, holes: true},
+		{name: "sparse and synced, power cut", closed: true, reboot: true, synced: true, write: sized, sent: true},
+		{name: "with a hole on ZFS, power cut", closed: true, reboot: true, zfs: true, write: sized, sent: true},
+		{name: "sparse, power cut much later", closed: true, reboot: true, later: time.Hour, write: sized, sent: true},
+		{name: "sparse, older rclone, power cut much later", older: true, closed: true, reboot: true, later: time.Hour, write: sized, sent: true},
+		{name: "new with a hole, older rclone, power cut soon", older: true, closed: true, reboot: true, later: time.Minute, write: sized, holes: true},
 		{name: "new, closed, power cut", closed: true, reboot: true, write: half, sent: true},
 		{name: "over another", base: true, write: half},
 		{name: "over another, older rclone", base: true, older: true, write: half},
@@ -427,12 +435,18 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				c.writeback.Suspend()
 				require.NoError(t, item.Close(nil))
 			}
+			if test.synced {
+				require.NoError(t, item.Sync())
+			}
+			if test.later > 0 {
+				require.NoError(t, os.WriteFile(filepath.Join(c.root, "a"), []byte("x"), 0o600)) // which the start keeps aside
+			}
 			image := killImage(t)
 			root, err := filepath.Rel(config.GetCacheDir(), c.root)
 			require.NoError(t, err)
 			metaRoot, err := filepath.Rel(config.GetCacheDir(), c.metaRoot)
 			require.NoError(t, err)
-			if test.holes {
+			if test.holes || test.synced || test.zfs || test.later > 0 {
 				// The image is a copy without holes.
 				require.NoError(t, os.Truncate(filepath.Join(image, root, "file"), size/2))
 				require.NoError(t, os.Truncate(filepath.Join(image, root, "file"), size))
@@ -454,6 +468,14 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 					fields["Boot"] = "earlier"
 				}
 				changeMeta(t, filepath.Join(image, metaRoot, "file"), fields)
+				real := changeTime
+				defer func() { changeTime = real }()
+				changeTime = func(fi os.FileInfo) time.Time {
+					if fi.Name() == "a" {
+						return before.Add(test.later)
+					}
+					return before
+				}
 			}
 			for range test.starts {
 				startOlderRclone(t, filepath.Join(image, root, "file"), filepath.Join(image, metaRoot, "file"), filepath.Join(r.Fremote.Root(), "file"))
@@ -467,7 +489,13 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				return string(body)
 			}
 			before := remote()
+			if test.zfs {
+				real := knowsHoles
+				defer func() { knowsHoles = real }()
+				knowsHoles = func(*os.File) bool { return false }
+			}
 			// The first start is too short for an upload, but a program reads the file.
+			first := captureLog(t, fs.SlogLevelNotice)
 			c.opt.WriteBack = fs.Duration(time.Hour)
 			withImage(t, c, image, func(c *Cache) {
 				item, _ := c.get("file")
@@ -477,8 +505,13 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				require.NoError(t, item.Close(nil))
 				item.mu.Lock()
 				defer item.mu.Unlock()
-				require.NoError(t, item._save()) // as after a change of the fingerprint
+				if test.later == 0 {
+					require.NoError(t, item._save()) // as after a change of the fingerprint
+				}
 			})
+			if test.reboot && runtime.GOOS == "linux" {
+				assert.Equal(t, map[bool]int{true: 1}[test.zfs], first.count("does not tell which data a power cut has cost"))
+			}
 			c.opt.WriteBack = fs.Duration(10 * time.Millisecond)
 			log := captureLog(t, fs.SlogLevelNotice)
 			for i := range 2 {

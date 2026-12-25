@@ -3,6 +3,8 @@ package vfscache
 import (
 	"errors"
 	"os"
+	"syscall"
+	"time"
 
 	"github.com/rclone/rclone/lib/ranges"
 	"golang.org/x/sys/unix"
@@ -39,4 +41,28 @@ func withoutHoles(fd *os.File, rs ranges.Ranges) (found ranges.Ranges, err error
 		}
 	}
 	return found, nil
+}
+
+// knowsHoles reports whether what withoutHoles leaves out was never written or is
+// lost. ZFS also has holes where zeros were written, others were not tried. It is
+// replaced in tests.
+var knowsHoles = func(fd *os.File) bool {
+	var st unix.Statfs_t
+	if unix.Fstatfs(int(fd.Fd()), &st) != nil {
+		return false
+	}
+	switch uint32(st.Type) { //nolint:gosec // it is signed on 32 bits
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC:
+		return true
+	}
+	return false
+}
+
+// changeTime returns when a file was last changed in any way, which no program can
+// set. It is replaced in tests.
+var changeTime = func(fi os.FileInfo) time.Time {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)) //nolint:unconvert // 32 bits on some
+	}
+	return fi.ModTime()
 }

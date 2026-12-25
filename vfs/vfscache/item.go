@@ -138,6 +138,7 @@ type Info struct {
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
 	Run              string          `json:",omitempty"` // run of the cache which saved this, not set in an Item
+	Synced           time.Time       `json:",omitzero"`  // when this was saved, if the data was on the disk then, not set in an Item
 	Distrusted       ranges.Ranges   `json:",omitempty"` // which parts were present before _distrust
 	UploadGeneration string          `json:",omitempty"`
 	UploadAdmission  json.RawMessage `json:",omitempty"` // validate only through the optional store
@@ -242,7 +243,8 @@ func newItem(c *Cache, name string) (item *Item) {
 	// Try to load the metadata
 	exists, err := item.load()
 	item.mayReplace = exists && item.info.Dirty
-	rebooted := item.info.Boot != bootID()
+	rebooted, synced := item.info.Boot != bootID(), item.info.Synced
+	item.info.Synced = time.Time{}
 	fromOlder := item.info.Legacy && item.info.Boot == "" // for the first time
 	if !exists || item.info.Dirty {
 		item.info.Boot = bootID() // the data of a changed file was synced before the metadata
@@ -275,6 +277,7 @@ func newItem(c *Cache, name string) (item *Item) {
 	}
 
 	// The close sets the time of the data file to ModTime.
+	leftOut := false
 	later := statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(cmp.Or(item.info.Changed, item.info.ATime))
 	if !guarded && item.info.Dirty && item.info.Fingerprint == "" {
 		// It never had a remote version, so all that is in the file was written
@@ -295,8 +298,9 @@ func newItem(c *Cache, name string) (item *Item) {
 				started, err := host.BootTime()
 				rebooted = err != nil || fi.ModTime().Before(time.Unix(int64(started), 0))
 			}
+			unsynced := rebooted && (synced.IsZero() || changeTime(fi).After(synced))
 			if end == 0 || item.info.Legacy || item.info.CutOff {
-				item._checkCutOff(osPath, fi, recorded, later, rebooted)
+				leftOut = item._checkCutOff(osPath, fi, recorded, later, unsynced)
 			}
 			if item.info.CutOff {
 				// What is missing stays so.
@@ -308,7 +312,7 @@ func newItem(c *Cache, name string) (item *Item) {
 				size := item.info.Size
 				item.info.SourceEnd = &size
 				if size == 0 { // a program was writing it anew
-					item._checkCutOff(osPath, fi, recorded, later, rebooted)
+					item._checkCutOff(osPath, fi, recorded, later, unsynced)
 				}
 			}
 		}
@@ -350,6 +354,8 @@ func newItem(c *Cache, name string) (item *Item) {
 		} else if fromOlder && end > 0 && item.info.SourceEnd == nil {
 			fs.Logf(name, "vfs cache: rclone 1.76.1 changed this file (%v): if a program was editing it in place when rclone stopped, it has only a part of the changes, so compare it after the upload", fs.SizeSuffix(fi.Size()))
 			item.loadedInfo = nil
+		} else if leftOut {
+			item.loadedInfo = nil // it was seen in times that a start changes
 		}
 		if item.info.Changed.After(now) {
 			item.info.Changed = now // the clock was wrong, or is
@@ -361,11 +367,13 @@ func newItem(c *Cache, name string) (item *Item) {
 // _checkCutOff looks for a file that rclone or the machine stopped in the middle
 // of writing, as far as the disk tells. An upload would only do harm, so it is not
 // sent until a program has written it again. later says that its data is younger
-// than its metadata, and rebooted that the machine has started since. recorded are
-// the parts in the metadata, also those behind the end of the file.
+// than its metadata, and unsynced that the machine has started since and nothing
+// says that the data was on the disk. recorded are the parts in the metadata, also
+// those behind the end of the file. It reports whether parts are missing that a
+// program left out.
 //
 // Call with the lock held.
-func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, rebooted bool) {
+func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, unsynced bool) (leftOut bool) {
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
@@ -378,16 +386,25 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 			info.Size > end && !recorded.Present(ranges.Range{Pos: end, Size: info.Size - end})
 		beyond = len(recorded) > 0 && recorded[len(recorded)-1].End() > info.Size
 	}
-	if !unclosed && !beyond && !info.CutOff && !rebooted {
-		return
+	if !unclosed && !beyond && !info.CutOff && !unsynced {
+		return false
 	}
 	fd, err := os.Open(osPath)
 	if err == nil {
 		defer fs.CheckClose(fd, &err)
 		var found ranges.Ranges
 		found, err = withoutHoles(fd, ranges.Ranges{{Pos: 0, Size: info.Size}})
+		missing := false
 		for _, r := range info.Rs {
-			unclosed = unclosed || rebooted && !found.Present(r)
+			missing = missing || unsynced && !found.Present(r)
+		}
+		if unsynced && !knowsHoles(fd) {
+			item.c.noHoles.Do(func() {
+				fs.Logf(nil, "vfs cache: the file system of the cache does not tell which data a power cut has cost, so files that are not uploaded yet are uploaded without this check")
+			})
+		} else if missing {
+			leftOut = item.c.writtenLongBefore(fi)
+			unclosed = unclosed || !leftOut
 		}
 		// It also records too much if a file was made longer, which leaves a hole at the end.
 		unclosed = unclosed || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
@@ -399,6 +416,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to look for missing parts: %v", err)
 	}
+	return leftOut
 }
 
 // _isCutOff reports whether a stop cut off the last writing of the file, which holds
@@ -684,6 +702,9 @@ func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
 func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 	info.Run = item.c.run
 	info.addMarks()
+	if !item._unsynced() {
+		info.Synced = time.Now()
+	}
 	if err = createDir(item.c.metaTmp); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
 	}
