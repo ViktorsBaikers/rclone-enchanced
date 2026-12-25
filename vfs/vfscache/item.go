@@ -1134,6 +1134,10 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 				item.opens--
 				return item._openUnlinked(o)
 			}
+			if osPath, err = item.c.createItemDir(item.name); err != nil { // renamed meanwhile
+				item.opens--
+				return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
+			}
 		}
 		// _checkObject sized the old fd, so size the new file here
 		// or GetSize reads 0 and ReadAt returns unfetched zeros.

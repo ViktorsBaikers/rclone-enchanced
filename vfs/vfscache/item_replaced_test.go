@@ -228,6 +228,24 @@ func TestRemovedWhileOldDownloadersWrite(t *testing.T) {
 	closeHandle(t, c, first)
 }
 
+// The film is renamed while an open waits for the downloaders of the version
+// before. The data has to be in the file of the new name.
+func TestRenamedWhileOldDownloadersClose(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	newer := newVersion(c, 'b', size)
+	first, opened := openWhileOldDownloadersClose(t, c, newer)
+	require.NoError(t, c.Rename("film", "dir/film2", newer))
+	first = <-opened
+	require.NotNil(t, first)
+	assert.Equal(t, "b", readLetters(t, first, size))
+	data, err := os.ReadFile(c.toOSPath("dir/film2"))
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(bytes.Repeat([]byte("b"), size), data), "the file in the cache")
+	assert.NoFileExists(t, c.toOSPath("film"))
+	closeHandle(t, c, first)
+}
+
 // openWhileOldDownloadersClose opens newer while the downloaders of another
 // version hang. It returns meanwhile, and opened gets the item at the end.
 func openWhileOldDownloadersClose(t *testing.T, c *Cache, newer *version) (item *Item, opened chan *Item) {
