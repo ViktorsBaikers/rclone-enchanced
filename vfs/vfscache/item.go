@@ -798,24 +798,38 @@ func (item *Item) _saveSynced(sync bool) (err error) {
 //
 // call with the lock held
 func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
-	err = item.c.withReserve(func() error {
-		tmp, err = item._writeInfoOnce(info, sync)
-		return err
-	})
-	return tmp, err
+	return item._infoWriter(info, sync)()
 }
 
+// _infoWriter returns _writeInfo for a call without the lock.
+//
 // call with the lock held
-func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
+func (item *Item) _infoWriter(info Info, sync bool) func() (string, error) {
 	info.Run = item.c.run
 	info.addMarks()
 	if !item._unsynced() && !item.syncFailed {
 		info.Synced = time.Now()
 	}
-	if err = createDir(item.c.metaTmp); err != nil {
+	// An open file without contents has none to lose, and each start can
+	// hold up all who create files until the file system has committed.
+	start := item.fd == nil || info.Size > 0 || item._replacesRemote()
+	c := item.c
+	return func() (tmp string, err error) {
+		err = c.withReserve(func() error {
+			tmp, err = c.writeInfo(info, sync, start)
+			return err
+		})
+		return tmp, err
+	}
+}
+
+// writeInfo writes info to a temporary file. Without sync, start makes the disk
+// begin with it.
+func (c *Cache) writeInfo(info Info, sync, start bool) (tmp string, err error) {
+	if err = createDir(c.metaTmp); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
 	}
-	out, err := os.CreateTemp(item.c.metaTmp, ".admission-*")
+	out, err := os.CreateTemp(c.metaTmp, ".admission-*")
 	if err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to write metadata: %w", err)
 	}
@@ -834,9 +848,7 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 		if err = fsync(out); err != nil {
 			return "", fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
 		}
-	} else if item.fd == nil || info.Size > 0 || item._replacesRemote() {
-		// An open file without contents has none to lose, and each start can
-		// hold up all who create files until the file system has committed.
+	} else if start {
 		startWrite(out)
 	}
 	if err = out.Close(); err != nil {
@@ -1875,6 +1887,7 @@ func (item *Item) saveRead() {
 	info.Rs = slices.Clone(info.Rs)
 	item.savedInfo, item.loadedInfo, item.savedRead = nil, nil, info.Rs.Size()
 	item.savingRead = true
+	write := item._infoWriter(info, false)
 	item.disk.RLock()
 	var err error
 	defer func() {
@@ -1884,7 +1897,7 @@ func (item *Item) saveRead() {
 	unlockMutexForCall(&item.mu, func() {
 		defer item.disk.RUnlock()
 		var tmp string
-		if tmp, err = item._writeInfo(info, false); err == nil {
+		if tmp, err = write(); err == nil {
 			if err = os.Rename(tmp, osPathMeta); err != nil {
 				err = errors.Join(err, os.Remove(tmp))
 			}
