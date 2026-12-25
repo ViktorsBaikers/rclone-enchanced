@@ -80,7 +80,7 @@ func TestB2VFSJournalContention(t *testing.T) {
 			_, err := item.WriteAt([]byte("data"), 0)
 			require.NoError(t, err)
 			require.NoError(t, item.Close(nil))
-			c.SetModTime(item.name, b2CASModTime)
+			c.SetModTime(item.name, b2CASModTime, nil)
 			source, err := c.fcache.NewObject(ctx, item.name)
 			require.NoError(t, err)
 			require.NoError(t, source.SetModTime(ctx, b2CASModTime))

@@ -756,7 +756,7 @@ func TestCacheSetModTime(t *testing.T) {
 	require.NoError(t, potato.Truncate(5))
 	require.NoError(t, potato.Close(nil))
 
-	c.SetModTime("potato", t1)
+	c.SetModTime("potato", t1, nil)
 	osPath := potato.c.toOSPath("potato")
 	fi, err := os.Stat(osPath)
 	require.NoError(t, err)

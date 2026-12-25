@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -340,6 +341,45 @@ func TestRenameOverRunningUpload(t *testing.T) {
 	}
 }
 
+// slowEndFs keeps the first upload waiting after all data was sent.
+type slowEndFs struct {
+	*hookFs
+	once          sync.Once
+	sent, release chan struct{}
+}
+
+func (f *slowEndFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	o, err := f.hookFs.Put(ctx, in, src, options...)
+	f.once.Do(func() { close(f.sent); <-f.release })
+	return o, err
+}
+
+// A time which is set while the file is uploaded reaches the remote.
+func TestSetModTimeDuringUpload(t *testing.T) {
+	r := fstest.NewRun(t)
+	putRemote(t, r, "f", "old")
+	f := &slowEndFs{hookFs: newHookFs(r.Fremote), sent: make(chan struct{}), release: make(chan struct{})}
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(10 * time.Millisecond)
+	v := New(context.Background(), f, &opt)
+	t.Cleanup(func() { cleanupVFS(t, v) })
+	writeString(t, v, "f", "contents")
+	<-f.sent
+	node, err := v.Stat("f")
+	require.NoError(t, err)
+	require.NoError(t, node.SetModTime(t1))
+	close(f.release)
+	require.Eventually(t, func() bool {
+		s := v.cache.Stats()
+		return s["uploadsQueued"].(int)+s["uploadsInProgress"].(int) == 0
+	}, 10*time.Second, time.Millisecond)
+	assert.Equal(t, "contents", getRemote(t, r, "f"))
+	o, err := r.Fremote.NewObject(context.Background(), "f")
+	require.NoError(t, err)
+	fstest.AssertTimeEqualWithPrecision(t, "f", t1, o.ModTime(context.Background()), r.Fremote.Precision())
+}
+
 // A file which is replaced on the remote while a handle has the old version
 // open is read and changed in its new version by a new handle. The old handle
 // keeps its version and can not write.
@@ -474,7 +514,7 @@ func TestLateReaderLeavesNewVersion(t *testing.T) {
 	}
 }
 
-// Two nodes have the new version of a replaced file, as after vfs/forget, and a
+// Two nodes have the new version of a replaced file, as can be after vfs/forget, and a
 // program changes it through one of them. An open of the other one does not take
 // the file from it.
 func TestReplacedFileKeepsChangeOfOtherNode(t *testing.T) {
@@ -502,6 +542,7 @@ func TestReplacedFileKeepsChangeOfOtherNode(t *testing.T) {
 				require.NoError(t, read().Close())
 			}
 			v.FlushDirCache()
+			v.root.dropped = nil // or the listing finds the first node, unless that is in use just then
 			other, err := v.Stat("f")
 			require.NoError(t, err)
 			require.NotSame(t, node, other)

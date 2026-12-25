@@ -141,6 +141,7 @@ func (fh *RWFileHandle) openPending() (err error) {
 	}
 	defer log.Trace(fh.logPrefix(), "")("err=%v", &err)
 
+	fh.file.refresh() // by its old name the object looks like another version or can't be read
 	if err := fh.file.findObject(); err != nil && (err != ENOENT || fh.flags&os.O_CREATE == 0) {
 		return err
 	}
@@ -221,6 +222,9 @@ func (fh *RWFileHandle) close() (err error) {
 	if fh.opened {
 		err = fh.item.Close(fh.file.setObject)
 		fh.opened = false
+		if fh.file.getObject() != nil && fh.d.vfs.cache.DirtyItem(fh.file.CachePath()) == nil {
+			_ = fh.file.applyPendingModTime() // no upload takes it along
+		}
 	} else {
 		// apply any pending mod times if any
 		_ = fh.file.applyPendingModTime()

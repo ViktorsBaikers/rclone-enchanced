@@ -1127,6 +1127,11 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 		o.applyFileInfo(info.present)
 		return info.present, nil
 	}
+	unlock, err := places.lock(ctx, o.fs.place(info.dir, info.fileName))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	opts := rest.Opts{
 		Method:       "POST",
 		Path:         "/api/v1/uploads/" + info.uploadID + "/complete",

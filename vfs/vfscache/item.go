@@ -2979,13 +2979,18 @@ func (item *Item) _setModTime(modTime time.Time) {
 }
 
 // setModTime of the cache file and in the Item
-func (item *Item) setModTime(modTime time.Time) {
+func (item *Item) setModTime(modTime time.Time, o fs.Object) {
 	// defer log.Trace(item.name, "modTime=%v", modTime)("")
 	item.mu.Lock()
-	item._setObject(item.o, false)
-	if state, ok := item._admissionStateLocked(); ok && state.RequestKey != "" && item.info.Dirty && !item.guardActive {
-		// The upload that has begun names the old time, and every further
-		// attempt would be refused as one of another file.
+	if o == nil || item.info.Dirty || !sameVersion(item.info.Fingerprint, fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint)) {
+		o = item.o
+	}
+	item._setObject(o, false)
+	state, ok := item._admissionStateLocked()
+	if (item.storeCancel != nil || ok && state.RequestKey != "") && item.info.Dirty && !item.guardActive {
+		// The upload that has begun has the old time, and on a remote which
+		// admits uploads every further attempt would be refused as one of
+		// another file.
 		item._newUploadGeneration()
 		if item.storeCancel != nil {
 			item.storeCancel()
