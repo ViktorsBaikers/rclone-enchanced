@@ -402,7 +402,11 @@ func TestWriteBackFolderReplaced(t *testing.T) {
 				s.failPart = func(int, int) bool { return lost() }
 			}
 			v, restart := mountOf(t, s, tc.root)
-			require.NoError(t, v.WriteFile(strings.TrimPrefix("top/dir/film", tc.root+"/"), []byte("own data"), 0o600))
+			name := "top/dir/film"
+			if tc.root != "" {
+				name = "film"
+			}
+			require.NoError(t, v.WriteFile(name, []byte("own data"), 0o600))
 			<-tried
 			v.Shutdown()
 			s.mu.Lock()
