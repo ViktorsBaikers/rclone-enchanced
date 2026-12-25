@@ -182,10 +182,10 @@ func TestOpenWhileOldDownloadersClose(t *testing.T) {
 	const size = 1 << 20
 	_, c := newItemTestCacheHandleCaching(t, time.Minute)
 	newer := newVersion(c, 'b', size)
-	first, opened := openWhileOldDownloadersClose(t, c, newer)
+	_, opened := openWhileOldDownloadersClose(t, c, newer)
 	second := openVersion(t, c, c.HandleItem("film", 1, false), newer)
 	assert.Equal(t, "b", readLetters(t, second, size))
-	first = <-opened
+	first := <-opened
 	assert.Equal(t, "b", readLetters(t, first, size))
 	closeHandle(t, c, first)
 	closeHandle(t, c, second)
@@ -196,7 +196,7 @@ func TestOpenWhileOldDownloadersClose(t *testing.T) {
 func TestRemovedWhileOldDownloadersClose(t *testing.T) {
 	const size = 1 << 20
 	_, c := newItemTestCacheHandleCaching(t, time.Minute)
-	first, opened := openWhileOldDownloadersClose(t, c, newVersion(c, 'b', size))
+	_, opened := openWhileOldDownloadersClose(t, c, newVersion(c, 'b', size))
 	c.Remove("film")
 	writer := c.HandleItem("film", 2, true)
 	require.NoError(t, writer.Open(nil))
@@ -204,7 +204,7 @@ func TestRemovedWhileOldDownloadersClose(t *testing.T) {
 	_, err := writer.WriteAt(mine, 0)
 	require.NoError(t, err)
 
-	first = <-opened
+	first := <-opened
 	assert.Equal(t, "b", readLetters(t, first, size))
 	assert.Equal(t, "m", readLetters(t, writer, size))
 	data, err := os.ReadFile(c.toOSPath("film"))
@@ -234,9 +234,9 @@ func TestRenamedWhileOldDownloadersClose(t *testing.T) {
 	const size = 1 << 20
 	_, c := newItemTestCacheHandleCaching(t, time.Minute)
 	newer := newVersion(c, 'b', size)
-	first, opened := openWhileOldDownloadersClose(t, c, newer)
+	_, opened := openWhileOldDownloadersClose(t, c, newer)
 	require.NoError(t, c.Rename("film", "dir/film2", newer))
-	first = <-opened
+	first := <-opened
 	require.NotNil(t, first)
 	assert.Equal(t, "b", readLetters(t, first, size))
 	data, err := os.ReadFile(c.toOSPath("dir/film2"))
