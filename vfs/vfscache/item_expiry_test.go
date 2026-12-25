@@ -565,6 +565,112 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 	}
 }
 
+// A file that was cut off is sent once a program has completed it: it is longer than
+// it was, was cut to nothing and written, or its missing parts are there. A tag is
+// written into a part of a film too, so other writes leave the good version alone.
+func TestCutOffFileIsReleased(t *testing.T) {
+	const size = 1 << 20
+	write := func(s string, pos, n int) func(item *Item) error {
+		return func(item *Item) error {
+			_, err := item.WriteAt(bytes.Repeat([]byte(s), n), int64(pos))
+			return err
+		}
+	}
+	cut := func(to int64) func(item *Item) error { return func(item *Item) error { return item.Truncate(to) } }
+	both := func(steps ...func(item *Item) error) func(item *Item) error {
+		return func(item *Item) (err error) {
+			for _, step := range steps {
+				err = errors.Join(err, step(item))
+			}
+			return err
+		}
+	}
+	part := write("N", 0, size/2)
+	hole := both(cut(size), part)
+	for _, test := range []struct {
+		name  string
+		first func(item *Item) error // until the stop
+		steps []func(item *Item) error
+		kill  bool // rclone after each of them, before it closes the file
+		sent  string
+	}{
+		{name: "tag at the start", first: part, steps: []func(item *Item) error{write("T", 0, 200)}},
+		{name: "tag at the end", first: part, steps: []func(item *Item) error{write("T", size/2-128, 128), write("U", size/2-128, 128)}},
+		{name: "tag, killed", first: part, steps: []func(item *Item) error{write("T", 0, 200), write("U", 0, 200)}, kill: true},
+		{name: "end cut and written", first: part, steps: []func(item *Item) error{cut(size/2 - 128), write("T", size/2-128, 128)}},
+		{name: "resumed", first: part, steps: []func(item *Item) error{write("N", size/2, size/2)}, sent: "resumed"},
+		{name: "resumed, killed", first: part, steps: []func(item *Item) error{write("N", size/2, size/2)}, kill: true, sent: "resumed"},
+		{name: "resumed after a tag", first: part, steps: []func(item *Item) error{write("N", 0, 200), write("N", size/2, size/2)}, sent: "resumed"},
+		{name: "saved in place", first: part, steps: []func(item *Item) error{both(cut(0), write("N", 0, 5))}, sent: "short"},
+		{name: "saved in place, killed", first: part, steps: []func(item *Item) error{both(cut(0), write("N", 0, 5))}, kill: true, sent: "short"},
+		{name: "cut, later written", first: part, steps: []func(item *Item) error{cut(0), write("N", 0, 5)}, sent: "short"},
+		{name: "cut only", first: part, steps: []func(item *Item) error{cut(0)}},
+		{name: "part of the hole", first: hole, steps: []func(item *Item) error{write("N", size/2, size/4)}},
+		{name: "longer with the hole", first: hole, steps: []func(item *Item) error{write("N", size, 1)}},
+		{name: "hole", first: hole, steps: []func(item *Item) error{write("N", size/2, size/4), write("N", size*3/4, size/4)}, sent: "resumed"},
+		{name: "hole, killed", first: hole, steps: []func(item *Item) error{write("N", size/2, size/4), write("N", size*3/4, size/4)}, kill: true, sent: "resumed"},
+		{name: "cut, had a hole", first: hole, steps: []func(item *Item) error{cut(0)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hasHole := strings.Contains(test.name, "hole")
+			if hasHole && runtime.GOOS != "linux" {
+				t.Skip("nothing is known of the holes")
+			}
+			r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, time.Hour)
+			old := strings.Repeat("O", size)
+			r.WriteObject(context.Background(), "file", old, time.Now().Add(-100*time.Hour))
+			o, err := c.fremote.NewObject(context.Background(), "file")
+			require.NoError(t, err)
+			remote := func() string {
+				body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
+				require.NoError(t, err)
+				return string(body)
+			}
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(o))
+			require.NoError(t, item.Truncate(0))
+			require.NoError(t, test.first(item))
+			data, err := filepath.Rel(config.GetCacheDir(), c.toOSPath("file"))
+			require.NoError(t, err)
+			image := killImage(t)
+			if hasHole { // the image is a copy without it
+				require.NoError(t, os.Truncate(filepath.Join(image, data), size/2))
+				require.NoError(t, os.Truncate(filepath.Join(image, data), size))
+			}
+			log := captureLog(t, fs.SlogLevelNotice)
+			for _, step := range test.steps {
+				withImage(t, c, image, func(c *Cache) {
+					item, _ := c.get("file")
+					require.NoError(t, item.Open(o))
+					require.NoError(t, step(item))
+					item.Flush()
+					if test.kill {
+						image = killImage(t)
+					}
+					require.NoError(t, item.Close(nil))
+				})
+			}
+			released := log.count("but a program has written it again, so it is uploaded")
+			if test.sent == "" {
+				assert.Zero(t, released)
+				assert.Equal(t, len(test.steps), log.count("what a program has written now does not complete it, so it is still not uploaded"))
+			} else {
+				assert.Equal(t, 1, released)
+			}
+			c.opt.WriteBack = 0
+			withImage(t, c, image, func(c *Cache) {
+				require.Eventually(t, func() bool {
+					uploading, queued := c.writeback.Stats()
+					queue := c.writeback.Queue()
+					return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Held != "")
+				}, 10*time.Second, time.Millisecond)
+			})
+			want := map[string]string{"": old, "resumed": strings.Repeat("N", size), "short": "NNNNN"}[test.sent]
+			assert.True(t, want == remote(), "%d bytes, %.5q", len(remote()), remote())
+		})
+	}
+}
+
 // Of a file whose data was all lost rclone 1.76.1 leaves the same as of an empty
 // one, so an empty file is only sent under a new name.
 func TestEmptyFileOfOlderRclone(t *testing.T) {

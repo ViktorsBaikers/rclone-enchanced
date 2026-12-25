@@ -121,6 +121,8 @@ type Item struct {
 	disk              sync.RWMutex // read locked by saveRead and downloads while they write without mu, see _waitDisk
 	savingRead        bool         // saveRead is at work
 	cuts              int64        // number of times the size of the file was set
+	heldSize          string       // of the file when it was found cut off, until that is over
+	saidHeld          bool         // said that a write did not end that
 }
 
 // Info is persisted to backing store
@@ -135,6 +137,7 @@ type Info struct {
 	Changed          time.Time       `json:",omitzero"`  // last time the data was changed here, whatever ModTime was set to
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
+	CutAt            int64           `json:",omitempty"` // size of the file then, or -1 if parts were missing, see _rewritten
 	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
@@ -414,6 +417,12 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 		}
 		unclosed = unclosed || gap && end == 0
 		if err == nil && (unclosed || info.CutOff) {
+			if info.CutAt == 0 || info.Unclosed { // else it was closed since then
+				info.CutAt = info.Size
+				if !found.Present(ranges.Range{Pos: 0, Size: info.Size}) {
+					info.CutAt = -1
+				}
+			}
 			info.CutOff, info.Rs = true, found
 			item._logCutOff()
 		}
@@ -433,11 +442,37 @@ func (item *Item) _isCutOff() bool {
 	return item.info.CutOff || item.info.Unclosed && !item.modified && !item.guardActive
 }
 
+// _rewritten reports whether a program has written a file with CutOff again: the
+// parts that were missing are there, or it is longer than it was. A cut to nothing
+// takes CutAt back. Other writes, as of a tag, do not make it complete.
+//
+// Call with the lock held.
+func (item *Item) _rewritten() bool {
+	return item._present() && item.info.Size > item.info.CutAt
+}
+
+// _logWritten says what the writes to a file that was cut off have led to.
+//
+// Call with the lock held.
+func (item *Item) _logWritten() {
+	size := fs.SizeSuffix(item.info.Size)
+	if item.heldSize == "" {
+		return
+	} else if !item.info.CutOff {
+		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has written it again, so it is uploaded (%v)", item.heldSize, size)
+		item.heldSize = ""
+	} else if !item.saidHeld {
+		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not complete it, so it is still not uploaded (%v): copy it again", item.heldSize, size)
+		item.saidHeld = true
+	}
+}
+
 // _logCutOff says why the file is not uploaded.
 //
 // Call with the lock held.
 func (item *Item) _logCutOff() {
 	size, missing := item.info.Size, ""
+	item.heldSize, item.saidHeld = fs.SizeSuffix(size).String(), false
 	for _, part := range item.info.Rs.FindAll(ranges.Range{Pos: 0, Size: size}) {
 		if len(missing) > 200 {
 			missing += " and more"
@@ -838,10 +873,10 @@ func (item *Item) Flush() {
 	if !item.info.Unclosed || !item.info.Dirty || !item.modified || item.guardActive {
 		return
 	}
-	if item.info.CutOff && item._present() { // it was written again
-		item.info.Unclosed, item.info.CutOff = false, false
+	if cutAt := item.info.CutAt; item.info.CutOff && item._rewritten() {
+		item.info.Unclosed, item.info.CutOff, item.info.CutAt = false, false, 0
 		if item._save() != nil {
-			item.info.Unclosed, item.info.CutOff = true, true
+			item.info.Unclosed, item.info.CutOff, item.info.CutAt = true, true, cutAt
 		}
 	} else if item._append(appended{Closed: true}) == nil {
 		item.info.Unclosed = false
@@ -1065,6 +1100,9 @@ func (item *Item) Truncate(size int64) (err error) {
 	}
 
 	changed := true
+	if size == 0 {
+		item.info.CutAt = 0
+	}
 	if end, ok := item._sourceEnd(); !item.guardActive && (!ok || size < end) {
 		item.info.SourceEnd = &size
 	}
@@ -1891,7 +1929,10 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	}
 	if item.modified {
 		item.info.Unclosed = false
-		item.info.CutOff = item.info.CutOff && !item._present()
+		if item.info.CutOff && item._rewritten() {
+			item.info.CutOff, item.info.CutAt = false, 0
+		}
+		item._logWritten()
 	}
 	closed()
 
