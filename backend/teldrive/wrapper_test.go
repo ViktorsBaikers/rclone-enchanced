@@ -476,6 +476,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		case "overdue":
 			apiErrorReply(w, http.StatusGone, "upload_expired")
 			return
+		case "missing":
+			apiErrorReply(w, http.StatusNotFound, "not_found")
+			return
 		case "open":
 			session.State = "aborted"
 		}

@@ -2215,7 +2215,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 			if item.info.Dirty && !item.guardActive {
 				item.info.SourceEnd = new(int64) // a file made here
 			}
-			item.info.Fingerprint = remoteFingerprint
+			if state, _ := item._admissionStateLocked(); !item.info.Dirty || item.guardActive || state.RequestKey == "" {
+				item.info.Fingerprint = remoteFingerprint
+			} // else o can be newer than the upload that has begun, which _renewAdmission has to find out
 		}
 		if item.guardActive && item.info.Dirty {
 			// A dirty guarded generation owns its backing bytes and identity.
