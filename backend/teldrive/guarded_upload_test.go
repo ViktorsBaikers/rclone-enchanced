@@ -799,7 +799,7 @@ func TestMountConflictHasNoName(t *testing.T) {
 			return err
 		}
 		require.Error(t, write("first"))
-		s.failPart = nil
+		s.acceptParts()
 		for _, err := range []error{write("second one"), f.Mkdir(ctx, "d/b")} {
 			require.ErrorContains(t, err, "the outcome of an earlier transfer is unknown")
 			require.NotContains(t, err.Error(), "d/b")

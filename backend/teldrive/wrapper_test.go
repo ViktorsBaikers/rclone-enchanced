@@ -159,6 +159,13 @@ func (s *wrapServer) store(parent, name string, modTime time.Time, data []byte) 
 	return file
 }
 
+// acceptParts ends failPart. Requests of the attempt before can still run.
+func (s *wrapServer) acceptParts() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failPart = nil
+}
+
 func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := legacyContentPath(r.URL.Path)
 	id, isContent := strings.CutSuffix(strings.TrimPrefix(p, "/api/v1/files/"), "/content")
