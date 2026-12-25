@@ -142,19 +142,25 @@ func TestMissingSessionOtherAnswers(t *testing.T) {
 // again. The answer to its first upload is lost, and then change runs with the
 // lock of s.
 func writeBackMount(t *testing.T, s *wrapServer, change func()) (v *vfs.VFS, restart func() *vfs.VFS) {
-	b3CaptureLogs(t) // no other logger while a mount runs
-	cacheDir := config.GetCacheDir()
-	require.NoError(t, config.SetCacheDir(t.TempDir()))
-	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
 	s.loseDone = func(int) bool {
 		s.loseDone = nil
 		change()
 		return true
 	}
+	return mountOf(t, s, "")
+}
+
+// mountOf returns a mount of the folder root of s with an empty cache, and what
+// starts it again.
+func mountOf(t *testing.T, s *wrapServer, root string) (v *vfs.VFS, restart func() *vfs.VFS) {
+	b3CaptureLogs(t) // no other logger while a mount runs
+	cacheDir := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
 	mount := func() *vfs.VFS {
 		ctx, opt := wrapContext(t), vfscommon.Opt
 		opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(20*time.Millisecond)
-		return vfs.New(ctx, s.plain(ctx, "", false), &opt)
+		return vfs.New(ctx, s.plain(ctx, root, false), &opt)
 	}
 	v = mount()
 	t.Cleanup(func() { v.Shutdown() })
@@ -276,6 +282,126 @@ func TestWriteBackFolderGone(t *testing.T) {
 			remote, data, err := act(v)
 			require.NoError(t, err)
 			s.eventually(remote, data)
+		})
+	}
+}
+
+// The folder of a changed file is deleted on the server, which the mount does
+// not know. The file is sent to a new folder of the same name, or to the old one
+// if that is back, with the first session ended.
+func TestWriteBackFolderAgain(t *testing.T) {
+	own, changed := []byte("own data"), []byte("changed")
+	const name = "top/dir/film"
+	for _, tc := range []struct {
+		name     string
+		folder   string // that is deleted
+		begun    bool   // the upload has a session
+		restart  bool   // the request is in the journal only
+		restored bool
+	}{
+		{name: "changed", folder: "top/dir"},
+		{name: "parent", folder: "top"},
+		{name: "restart", folder: "top/dir", restart: true},
+		{name: "session", folder: "top/dir", begun: true},
+		{name: "session, restart", folder: "top", begun: true, restart: true},
+		{name: "session, restored", folder: "top/dir", begun: true, restored: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put(name, 0, own)
+			v, restart := mountOf(t, s, "")
+			_, err := v.ReadFile(name)
+			require.NoError(t, err)
+			s.mu.Lock()
+			old := s.at(tc.folder).Id
+			switch {
+			case tc.begun:
+				s.failPart = func(int, int) bool { return true }
+			case tc.restart:
+				s.refuse = func(string) int { return http.StatusForbidden }
+			default:
+				s.trash(old)
+			}
+			s.mu.Unlock()
+			require.NoError(t, v.WriteFile(name, changed, 0o600))
+			if tc.begun || tc.restart {
+				eventuallyQueued(t, v, func(q writeback.QueueInfo) bool { return q.Tries > 0 && !q.Uploading })
+				if tc.restart {
+					v.Shutdown()
+				}
+				s.mu.Lock()
+				s.trash(old)
+				s.failPart, s.refuse = nil, nil
+				if tc.restored {
+					s.sessions[s.order[0]].State, s.sessions[s.order[0]].lost = "aborted", true
+					s.files[old].Status = "active"
+				}
+				s.mu.Unlock()
+				if tc.restart {
+					restart()
+				}
+			}
+			s.eventually(name, changed)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			assert.Equal(t, tc.restored, s.at(tc.folder).Id == old)
+			wanted := []string{"completed"}
+			if tc.begun {
+				wanted = []string{"aborted", "completed"}
+			}
+			var states []string
+			for _, id := range s.order {
+				states = append(states, s.sessions[id].State)
+			}
+			assert.Equal(t, wanted, states)
+			assert.NotContains(t, b3LogSink.String(), "was deleted on the server")
+		})
+	}
+}
+
+// The answer to the only creation is lost, and then the folder is deleted: the
+// server knows the request, so no second session begins.
+func TestWriteBackFolderGoneAfterLostAnswer(t *testing.T) {
+	s := newWrapServer(t)
+	s.put("dir", 0, nil)
+	s.loseNew = func(string) bool {
+		s.loseNew = nil
+		s.trash(s.at("dir").Id)
+		return true
+	}
+	v, restart := mountOf(t, s, "")
+	require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
+	refused := func(q writeback.QueueInfo) bool { return q.Tries > 1 && !q.Uploading }
+	eventuallyQueued(t, v, refused)
+	require.Contains(t, b3LogSink.String(), `the folder \"dir\" of this file was deleted on the server`)
+	eventuallyQueued(t, restart(), refused)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Len(t, s.order, 1)
+}
+
+// The root folder of a mount is deleted on the server. It is not made again
+// while the mount runs, and the error names it.
+func TestWriteBackRootGone(t *testing.T) {
+	for _, file := range []string{"film", "dir/film"} {
+		t.Run(file, func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put("root/"+file, 0, []byte("own data"))
+			v, restart := mountOf(t, s, "root")
+			_, err := v.ReadFile(file)
+			require.NoError(t, err)
+			s.mu.Lock()
+			s.trash(s.at("root").Id)
+			s.mu.Unlock()
+			require.NoError(t, v.WriteFile(file, []byte("changed"), 0o600))
+			eventuallyQueued(t, v, func(q writeback.QueueInfo) bool { return q.Tries > 1 && !q.Uploading })
+			require.Contains(t, b3LogSink.String(), `of this file was deleted on the server`)
+			s.mu.Lock()
+			assert.Nil(t, s.at("root"))
+			assert.Empty(t, s.order)
+			s.mu.Unlock()
+			restart()
+			s.eventually("root/"+file, []byte("changed"))
 		})
 	}
 }

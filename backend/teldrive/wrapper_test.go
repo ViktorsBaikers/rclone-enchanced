@@ -40,6 +40,7 @@ type wrapSession struct {
 	parts map[int][]byte
 	guard *api.GuardedSlotExpectation // nil for an ordinary upload
 	key   string
+	lost  bool // its folder was deleted before it stored a file: over for good, also if the folder comes back
 }
 
 // refuse answers a request that needs a session which has not ended.
@@ -53,6 +54,21 @@ func (s *wrapSession) refuse(w http.ResponseWriter) bool {
 		return false
 	}
 	return true
+}
+
+// folderGone answers a request for a session whose folder is deleted.
+func (s *wrapServer) folderGone(w http.ResponseWriter, session *wrapSession) bool {
+	if session.State != "completed" && s.dead(session.ParentId) {
+		session.State, session.lost = "aborted", true
+	}
+	if session.lost {
+		apiErrorReply(w, http.StatusConflict, "upload_parent_unavailable")
+	}
+	return session.lost
+}
+
+func (s *wrapServer) dead(folder string) bool {
+	return folder != "" && (s.files[folder] == nil || s.files[folder].Status != "active")
 }
 
 // wrapServer adds uploads, server-side copies and file contents to moveServer.
@@ -299,7 +315,7 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		}
 		for _, id := range s.order {
 			if session := s.sessions[id]; session.key == r.Header.Get("Idempotency-Key") {
-				if session.refuse(w) {
+				if s.folderGone(w, session) || session.refuse(w) {
 					return
 				}
 				if s.loseNew != nil && s.loseNew(body.Name) {
@@ -310,8 +326,8 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 				return
 			}
 		}
-		if dir := s.files[body.ParentId]; body.ParentId != "" && (dir == nil || dir.Status != "active") {
-			apiErrorReply(w, http.StatusConflict, "upload_parent_unavailable")
+		if s.dead(body.ParentId) {
+			apiErrorReply(w, http.StatusNotFound, "not_found")
 			return
 		}
 		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
@@ -338,6 +354,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		return
 	}
 	number := slices.Index(s.order, session.ID) + 1
+	if r.Method != http.MethodDelete && s.folderGone(w, session) {
+		return
+	}
 	switch {
 	case r.Method == http.MethodGet && (len(segments) == 1 || segments[1] == ""):
 		if s.onGet != nil {

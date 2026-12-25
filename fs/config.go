@@ -924,7 +924,7 @@ type UploadAdmissionChecker interface {
 
 // ErrUploadAdmissionOutdated reports that the stored admission was made for other
 // data or with other options, so that no attempt can go on with it.
-var ErrUploadAdmissionOutdated = errors.New("the file or the options have changed since its upload began")
+var ErrUploadAdmissionOutdated = errors.New("the file, its folder or the options have changed since its upload began")
 
 // UploadAdmissionEnder ends the upload of the admission stored in the context.
 // Only nil says that it can not change the destination any more.
