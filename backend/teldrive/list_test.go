@@ -153,7 +153,7 @@ func TestListing404IsNotMissing(t *testing.T) {
 // error so that a sync does not delete its copy.
 func TestListingUnknownKind(t *testing.T) {
 	page := map[string]string{"": `{"items":[{"id":"a-id","parentId":"dir-id","name":"a","kind":"file"},` +
-		`{"id":"b-id","parentId":"dir-id","name":"b","kind":"link"},{"id":"c-id","parentId":"dir-id","name":"c","kind":"link"}]}`}
+		`{"id":"b-id","parentId":"dir-id","name":"b","kind":"link"},{"id":"c-id","name":"c","kind":"link"}]}`}
 	countError := fs.CountError
 	fs.CountError = func(ctx context.Context, err error) error { return accounting.Stats(ctx).Error(err) }
 	defer func() { fs.CountError = countError }()

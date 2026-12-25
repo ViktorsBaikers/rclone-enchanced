@@ -1087,6 +1087,10 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 	}
 	orphans, unknown := 0, 0
 	for i := range items {
+		if items[i].Kind != "file" && items[i].Kind != "folder" {
+			unknown++
+			continue
+		}
 		remote, ok, err := f.recursiveRemote(dir, directoryID, byID, &items[i])
 		if err != nil {
 			return err
@@ -1112,8 +1116,6 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 			if err == nil {
 				entries = append(entries, o)
 			}
-		default:
-			unknown++
 		}
 		if len(entries) >= 1000 {
 			if err := flush(false); err != nil {
