@@ -121,13 +121,17 @@ func (f *Fs) purgeFile(ctx context.Context, fileID string) error {
 	return f.deleteOnce(ctx, &opts)
 }
 
-// listTopLevelTrash walks only the active directory tree. Trashed children of
+// listTopLevelTrash walks only the active directory tree below the root folder,
+// which the server does by itself for a whole account. Trashed children of
 // each active directory are top-level trash roots; their descendants are
 // intentionally not listed separately.
 func (f *Fs) listTopLevelTrash(ctx context.Context) ([]api.FileInfo, error) {
 	root, err := f.dirCache.RootID(ctx, false)
 	if err != nil {
 		return nil, err
+	}
+	if root == rootID {
+		return f.listFilesByParent(ctx, root, "trashed")
 	}
 	parents := []string{root}
 	seen := map[string]struct{}{root: {}}
