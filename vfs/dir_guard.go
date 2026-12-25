@@ -217,7 +217,7 @@ const (
 
 // refresh reads the whole tree at the start, and again each time that every
 // directory became stale at once, as when the change events had to start anew. One
-// that changes crossed until the last try is made again after a longer pause.
+// that failed is made again after a longer pause.
 func (vfs *VFS) refresh(pause time.Duration) {
 	defer vfscommon.RecoverPanic(vfs.f, nil)
 	fs.Debugf(vfs.f, "Refreshing VFS directory cache")
@@ -240,8 +240,7 @@ func (vfs *VFS) refresh(pause time.Duration) {
 		if n == nil {
 			return
 		}
-		if dirReadInvalidated(err) {
-			n._reset()
+		if err != nil {
 			wait = min(2*wait, refreshPauseMax) // during a long import it may fail for hours
 		} else {
 			wait = pause
@@ -307,7 +306,21 @@ func (d *Dir) refreshTree() error {
 			defer d.vfs.refreshing.Store(nil)
 		}
 	}
-	return d.refresh(d.readDirTree)
+	return d.refresh(func() error {
+		n := d.vfs.namespace
+		if n == nil || d.parent != nil {
+			return d.readDirTree()
+		}
+		select {
+		case <-n.resets: // this listing begins after it
+		default:
+		}
+		err := d.readDirTree()
+		if err != nil {
+			n._reset()
+		}
+		return err
+	})
 }
 
 // refreshTries is how often a refresh is made. One more costs some pages, and

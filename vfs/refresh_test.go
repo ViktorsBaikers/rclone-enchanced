@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -251,7 +252,8 @@ func TestRefreshTries(t *testing.T) {
 	}
 }
 
-// A refresh that failed is made again, with pauses that grow to half an hour.
+// A refresh that failed for any reason is made again, with pauses that grow to
+// half an hour, and a reset that crosses a listing does not cause another one.
 func TestRefreshPauses(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -259,6 +261,19 @@ func TestRefreshPauses(t *testing.T) {
 		want []int // minutes at which it asks the remote
 	}{
 		{"crossed", func(*VFS, int) error { return errDirReadInvalidated }, []int{0, 2, 6, 14, 30, 60, 90, 120}},
+		{"server away", func(*VFS, int) error { return errors.New("server away") }, []int{0, 2, 6, 14, 30, 60, 90, 120}},
+		{"server back", func(_ *VFS, request int) error {
+			if request < 3 {
+				return errors.New("server away")
+			}
+			return nil
+		}, []int{0, 2, 6}},
+		{"reset during a listing", func(v *VFS, request int) error {
+			if request == 1 {
+				return v.namespace.invalidate(fs.ChangeScope{All: true})
+			}
+			return nil
+		}, []int{0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
