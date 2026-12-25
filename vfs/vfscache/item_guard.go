@@ -123,7 +123,7 @@ func (item *Item) _renewAdmission(ctx context.Context) error {
 	var o fs.Object
 	var endErr, err error
 	unlockMutexForCall(&item.mu, func() {
-		if endErr = ender.EndUploadAdmission(ctx); endErr == nil || writeback.IsConflict(endErr) {
+		if endErr = ender.EndUploadAdmission(ctx, name); endErr == nil || writeback.IsConflict(endErr) {
 			o, err = item.c.fremote.NewObject(ctx, name)
 		}
 	})

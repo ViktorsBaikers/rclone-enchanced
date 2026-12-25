@@ -2,6 +2,7 @@ package teldrive
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -366,17 +367,33 @@ func TestWriteBackFolderAgain(t *testing.T) {
 	}
 }
 
-// The folder of a film that waits was deleted, and another one of the same name
+// The folder of a film that waits was deleted or moved away, and another one of the same name
 // has a film of someone else. That one came later, although its time is older, so
 // the film of the mount does not replace it.
 func TestWriteBackFolderReplaced(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
-		stored, change bool // the first upload has stored the film; it is longer after the restart
-	}{{name: "session"}, {name: "session, longer", change: true}, {name: "stored, longer", stored: true, change: true}} {
+		stored, change bool   // the first upload has stored the film; it is longer after the restart
+		moved          string // this folder is moved away, instead of the deletion
+		renamed        bool   // where it is
+		root           string // of the mount
+		alone          bool   // nothing has its name afterwards
+	}{
+		{name: "session"},
+		{name: "session, longer", change: true},
+		{name: "stored, longer", stored: true, change: true},
+		{name: "moved, longer", change: true, moved: "top/dir"},
+		{name: "moved, stored, longer", stored: true, change: true, moved: "top/dir"},
+		{name: "renamed, longer", change: true, moved: "top/dir", renamed: true},
+		{name: "parent moved, longer", change: true, moved: "top"},
+		{name: "parent renamed, longer", change: true, moved: "top", renamed: true},
+		{name: "root moved, longer", change: true, moved: "top/dir", root: "top/dir"},
+		{name: "moved, longer, nothing there", change: true, moved: "top/dir", alone: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newWrapServer(t)
-			s.put("dir", 0, nil)
+			s.put("top/dir", 0, nil)
+			s.put("away", 0, nil)
 			tried := make(chan struct{}, 1000)
 			lost := func() bool { tried <- struct{}{}; return true }
 			if tc.stored {
@@ -384,18 +401,32 @@ func TestWriteBackFolderReplaced(t *testing.T) {
 			} else {
 				s.failPart = func(int, int) bool { return lost() }
 			}
-			v, restart := mountOf(t, s, "")
-			require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
+			v, restart := mountOf(t, s, tc.root)
+			name := "top/dir/film"
+			if tc.root != "" {
+				name = "film"
+			}
+			require.NoError(t, v.WriteFile(name, []byte("own data"), 0o600))
 			<-tried
 			v.Shutdown()
 			s.mu.Lock()
 			s.loseDone, s.failPart = nil, nil
-			s.trash(s.at("dir").Id)
+			switch folder := s.at(cmp.Or(tc.moved, "top/dir")); {
+			case tc.moved == "":
+				s.trash(folder.Id)
+			case tc.renamed:
+				s.files[folder.Id].Name = "renamed"
+			default:
+				s.files[folder.Id].ParentId = s.at("away").Id
+			}
 			s.mu.Unlock()
-			s.put("dir", 0, nil)
-			s.mu.Lock()
-			other := s.store(s.at("dir").Id, "film", time.Unix(1000, 0), []byte("other"))
-			s.mu.Unlock()
+			var other *api.FileInfo
+			if !tc.alone {
+				s.put("top/dir", 0, nil)
+				s.mu.Lock()
+				other = s.store(s.at("top/dir").Id, "film", time.Unix(1000, 0), []byte("other"))
+				s.mu.Unlock()
+			}
 			if tc.change {
 				require.NoError(t, filepath.WalkDir(filepath.Join(config.GetCacheDir(), "vfs"), func(path string, _ iofs.DirEntry, err error) error {
 					if filepath.Base(path) == "film" {
@@ -404,10 +435,15 @@ func TestWriteBackFolderReplaced(t *testing.T) {
 					return err
 				}))
 			}
+			if tc.alone {
+				restart()
+				s.eventually("top/dir/film", []byte("own data, longer"))
+				return
+			}
 			eventuallyQueued(t, restart(), func(q writeback.QueueInfo) bool { return q.Held != "" })
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			assert.Equal(t, other.Id, s.at("dir/film").Id)
+			assert.Equal(t, other.Id, s.at("top/dir/film").Id)
 		})
 	}
 }

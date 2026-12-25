@@ -470,24 +470,30 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 	return info, err
 }
 
+// lookupFolder returns the ID of the folder dir, as path.Dir returns it, from the
+// server. Only that of the root folder can come from the cache.
+func (f *Fs) lookupFolder(ctx context.Context, dir string) (id string, err error) {
+	err = f.retryNamespace(ctx, func() (err error) {
+		if dir == "." {
+			id, err = f.dirCache.RootID(ctx, false)
+			return err
+		}
+		err = f.refreshPath(ctx, dir)
+		id, _ = f.dirCache.Get(dir)
+		return err
+	})
+	return id, err
+}
+
 // folderLost returns the error for a stored request whose folder, directoryID, is
 // deleted on the server. A mount sends the file in a new request, which makes
 // the folder again, unless that is the root folder of this remote. session
 // reports that the request has a session; the mount ends it first, and so the
 // server tells whether it has stored the file.
 func (o *Object) folderLost(ctx context.Context, remote, directoryID string, session bool, err error) error {
-	dir, isRoot := path.Dir(remote), false
-	if dir == "." {
-		dir, isRoot = "", true
-	}
-	pathErr := o.fs.retryNamespace(ctx, func() (err error) {
-		if isRoot {
-			_, err = o.fs.dirCache.RootID(ctx, false)
-			return err
-		}
-		return o.fs.refreshPath(ctx, dir)
-	})
-	id, _ := o.fs.dirCache.Get(dir)
+	dir := path.Dir(remote)
+	isRoot := dir == "."
+	id, pathErr := o.fs.lookupFolder(ctx, dir)
 	switch {
 	case errors.Is(pathErr, fs.ErrorDirNotFound), pathErr == nil && (session || id != directoryID):
 		return errAdmissionOutdated
