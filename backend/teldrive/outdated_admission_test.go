@@ -173,7 +173,7 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 				assert.NotContains(t, lines.String()[before:], errAdmissionConflict.Error(), "an error that is solved at once")
 			} else {
 				require.Eventually(t, func() bool { return strings.Contains(lines.String(), "upload held") }, 20*time.Second, 20*time.Millisecond)
-				assert.Equal(t, 1, strings.Count(lines.String()[before:], errAdmissionConflict.Error()))
+				assert.Equal(t, 1, strings.Count(lines.String()[before:], "Failed to copy: "+errAdmissionConflict.Error()))
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
