@@ -1233,17 +1233,22 @@ func TestWritebackRetryFloor(t *testing.T) {
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	errorsLogged, debugLogged := 0, 0
+	named := false
 	for _, r := range sink.records {
 		switch {
 		case r.Level == slog.LevelError && strings.Contains(r.Message, "failed to upload"):
 			errorsLogged++
 			assert.Contains(t, r.Message, "permanent failure")
-			assert.Contains(t, r.Message, "floor")
+			r.Attrs(func(a slog.Attr) bool {
+				named = named || a.Key == "object" && a.Value.String() == "floor"
+				return true
+			})
 		case r.Level == slog.LevelDebug && strings.Contains(r.Message, "failed again"):
 			debugLogged++
 		}
 	}
 	assert.Equal(t, 1, errorsLogged)
+	assert.True(t, named)
 	assert.Equal(t, got-1, debugLogged)
 	queue := wb.Queue()
 	require.Len(t, queue, 1)
