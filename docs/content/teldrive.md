@@ -684,8 +684,10 @@ Longer counts as completed, also if a program only added a tag to the end or
 was stopped again. Copy the file again before a program does that.
 
 A held file can be complete, for example if its program had not closed it yet.
-Compare its size with the source, or play its end. If it is not complete, copy it
-again from its source.
+For the first kind in the table, compare its size with the source, or play its
+end. The other kinds have their full size from the start, so compare the contents
+with the source, as with `cmp`. If it is not complete, or you are not sure, copy
+it again from its source.
 
 Way 1: run in its folder in the mount:
 
