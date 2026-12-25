@@ -46,6 +46,14 @@ func sameVersion(a, b string) bool {
 	return sizeA == sizeB && modTimeA == modTimeB
 }
 
+// otherVersion reports whether the cache can not be used for an object with the
+// fingerprint now. An object has no hash while its directory is moved, if the
+// remote has to read the file for it.
+func otherVersion(cached, now string) bool {
+	_, _, hash := splitFingerprint(now)
+	return cached != now && (hash != "" || !sameVersion(cached, now))
+}
+
 // SameVersion reports whether a and b have the same content, as far as their
 // remotes can tell without extra requests.
 func SameVersion(ctx context.Context, a, b fs.Object) bool {
