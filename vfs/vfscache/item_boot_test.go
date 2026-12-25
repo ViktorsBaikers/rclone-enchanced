@@ -184,6 +184,7 @@ func TestStartDoesNotSync(t *testing.T) {
 func TestChangeKeepsCacheAfterRestart(t *testing.T) {
 	for _, machine := range []bool{false, true} {
 		_, c, obj := cacheAfterRestart(t, machine, len(original))
+		c.writeback.Suspend() // an upload would replace the "f" of the next round
 		item, _ := c.get("f")
 		require.NoError(t, item.Open(obj))
 		_, err := item.WriteAt([]byte("n"), 500)
