@@ -5,6 +5,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -23,6 +24,8 @@ type dirNamespace struct {
 	changed map[string]dirChange // path -> last changes, bounded
 
 	removing map[string]ownRemoval // ID -> entries this VFS removes, until their event
+
+	connected chan struct{} // closed by the first change that covers every directory, if somebody waits
 }
 
 // ownRemoval is the entry at path which the VFS removes from the directory
@@ -87,6 +90,10 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 		n.all = n.epoch
 		clear(n.listed)
 		clear(n.removing) // their events may be lost
+		if n.connected != nil {
+			close(n.connected)
+			n.connected = nil
+		}
 		return nil
 	}
 	own := n.removing[scope.RemovedID]
@@ -190,6 +197,104 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 		}
 	}
 	return true
+}
+
+// refreshStartLimit is how long a refresh at the start waits for the first
+// connection of the change events.
+const refreshStartLimit = 5 * time.Second
+
+// waitForChanges waits until the change events are connected. That makes every
+// earlier listing stale, as a change between the two would be lost, while a
+// listing that begins afterwards is good.
+func (vfs *VFS) waitForChanges() {
+	n := vfs.namespace
+	if n == nil || vfs.Opt.PollInterval <= 0 {
+		return
+	}
+	n.mu.Lock()
+	if n.all != 0 {
+		n.mu.Unlock()
+		return
+	}
+	if n.connected == nil {
+		n.connected = make(chan struct{})
+	}
+	connected := n.connected
+	n.mu.Unlock()
+	select {
+	case <-connected:
+	case <-time.After(refreshStartLimit):
+		fs.Debugf(vfs.f, "Refreshing the directory cache without change events")
+	case <-vfs.ctx.Done():
+	}
+}
+
+// A reader of a folder that a running refresh covers waits for it, or each of
+// thousands of folders is asked for twice. The first ones do not, so that a film
+// opens at once; a walk of the whole tree then waits longer with each folder.
+const (
+	refreshWaitFree  = 8                      // folders without a wait
+	refreshWaitStep  = 10 * time.Millisecond  // longer for each folder
+	refreshWaitMax   = 100 * time.Millisecond // for one folder, as a film may open beside the walk
+	refreshWaitLimit = 30 * time.Second       // after the start of the refresh nobody waits
+)
+
+// treeRefresh is a running refresh of the tree at path.
+type treeRefresh struct {
+	path    string
+	started time.Time
+	readers atomic.Int64 // folders somebody asked for
+	done    chan struct{}
+}
+
+// _waitForRefresh waits a short time for a refresh that covers d. It reports
+// whether it did. Call with d.mu held; it is released meanwhile.
+func (d *Dir) _waitForRefresh() bool {
+	r := d.vfs.refreshing.Load()
+	if r == nil || r.path != "" && d.path != r.path && !strings.HasPrefix(d.path, r.path+"/") || time.Since(r.started) > refreshWaitLimit {
+		return false
+	}
+	n := r.readers.Add(1) - refreshWaitFree
+	if n <= 0 {
+		return false
+	}
+	timer := time.NewTimer(min(time.Duration(n)*refreshWaitStep, refreshWaitMax))
+	defer timer.Stop()
+	d.mu.Unlock()
+	defer d.mu.Lock()
+	select {
+	case <-r.done:
+	case <-timer.C:
+	case <-d.vfs.ctx.Done():
+	}
+	return true
+}
+
+// refreshTree is refresh for the directory with everything below it.
+func (d *Dir) refreshTree() error {
+	if d.vfs.namespace != nil {
+		r := &treeRefresh{path: d.Path(), started: time.Now(), done: make(chan struct{})}
+		if d.vfs.refreshing.CompareAndSwap(nil, r) {
+			defer close(r.done)
+			defer d.vfs.refreshing.Store(nil)
+		}
+	}
+	return d.refresh(d.readDirTree)
+}
+
+// refreshTries is how often a refresh is made. One more costs some pages, and
+// without it a walk asks for each folder.
+const refreshTries = 6
+
+// refresh runs read, which is readDir or readDirTree of d, again if a change
+// crossed it. Nobody holds a lock meanwhile, so it may take its time.
+func (d *Dir) refresh(read func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := read()
+		if attempt == refreshTries || !d.vfs.retryDirRead(min(attempt, maxDirReadRetries-1), time.Now(), err) {
+			return err
+		}
+	}
 }
 
 // _readDirRetry reads the directory, repeating a read crossed by a namespace

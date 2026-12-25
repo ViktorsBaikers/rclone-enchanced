@@ -609,6 +609,10 @@ func (d *Dir) DelVirtual(leaf string) {
 func (d *Dir) _readDir() (err error) {
 	when := time.Now()
 	age, stale, epoch := d._readState(when)
+	if stale && d._waitForRefresh() {
+		when = time.Now()
+		age, stale, epoch = d._readState(when)
+	}
 	if !stale {
 		return nil
 	}
@@ -957,7 +961,7 @@ func (d *Dir) readDirTree() error {
 	if err != nil {
 		return err
 	}
-	fs.Debugf(d.path, "Reading directory tree done in %s", time.Since(when))
+	fs.Infof(d.vfs.f, "Refreshed the directory cache below %q: %d folders in %v", d.path, len(dt), time.Since(when).Round(time.Millisecond))
 	return nil
 }
 

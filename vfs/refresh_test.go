@@ -1,0 +1,164 @@
+package vfs
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/backend/teldrive/api"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/rc"
+	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/require"
+)
+
+// The first connection of the change events makes every listing stale that was
+// asked for before it, so the refresh at the start begins after it.
+func TestRefreshAtStart(t *testing.T) {
+	vfscommon.Opt.Refresh = true
+	t.Cleanup(func() { vfscommon.Opt.Refresh = false })
+	c := new(b3VFSCatalog)
+	c.replace(b3VFSNestedRows(false)...)
+	f, streams := b3VFSBackend(t, "", c.serve)
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	s := b3VFSNext(t, streams, "")
+	time.Sleep(50 * time.Millisecond) // a refresh that does not wait has its listing by now
+	c.replace(b3VFSNestedRows(true)...)
+	s.send(t, b3VFSReady("baseline", 10))
+	require.Eventually(t, func() bool {
+		v.namespace.mu.Lock()
+		defer v.namespace.mu.Unlock()
+		return v.namespace.listed["a/b"] != 0
+	}, 5*time.Second, time.Millisecond, "the refresh failed")
+	b3VFSID(t, v, "a/new-a", b3NewA)
+	b3VFSID(t, v, "a/b/new-b", b3NewB)
+	require.Equal(t, 1, c.count(), "requests")
+}
+
+// A refresh crossed by a change is made again and loses no change.
+func TestRefreshCrossedByChange(t *testing.T) {
+	root := b3VFSNestedRows(false)[:2]
+	oldA, newA := b3VFSLocation(b3A, "old-a"), b3VFSLocation(b3A, "new-a")
+	for _, tc := range []struct {
+		name  string
+		rows  []api.FileInfo // after the change
+		event string         // empty is a stream that starts anew
+		want  []string       // in a
+	}{
+		{"create", append(b3VFSNestedRows(false), b3VFSRow(b3NewA, b3A, "new-a", "file")),
+			b3VFSChange(11, "file.created", b3NewA, "file", "", newA), []string{"b", "new-a", "old-a"}},
+		{"rename", append(root[:2:2], b3VFSRow(b3OldA, b3A, "new-a", "file")),
+			b3VFSChange(11, "file.updated", b3OldA, "file", oldA, newA), []string{"b", "new-a"}},
+		{"rename folder", append(root[:1:1], b3VFSRow(b3B, b3A, "c", "folder")),
+			b3VFSChange(11, "file.updated", b3B, "folder", b3VFSLocation(b3A, "b"), b3VFSLocation(b3A, "c")), []string{"c"}},
+		{"delete", root, b3VFSChange(11, "file.trashed", b3OldA, "file", oldA, ""), []string{"b"}},
+		{"new start of the stream", b3VFSNestedRows(true), "", []string{"b", "new-a"}},
+	} {
+		for _, how := range []string{"start", "rc recursive", "rc"} {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				c := new(b3VFSCatalog)
+				c.replace(b3VFSNestedRows(false)...)
+				f, streams := b3VFSBackend(t, "", c.serve)
+				v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+				s := b3VFSStart(t, streams)
+				s.send(t, b3VFSReady("replay", 10))
+				dir := ""
+				if how == "rc" {
+					b3VFSID(t, v, "a", b3A)
+					dir = b3A
+				}
+				before := c.count()
+				gate, release := b3VFSGate(t, dir, how != "rc")
+				c.mu.Lock()
+				c.gate = gate
+				c.mu.Unlock()
+				result := make(chan error, 1)
+				go func() {
+					if how == "start" {
+						result <- v.root.refreshTree()
+						return
+					}
+					in := rc.Params{"fs": fs.ConfigString(f), "recursive": fmt.Sprint(how != "rc")}
+					if how == "rc" {
+						in["dir"] = "a"
+					}
+					out, err := rc.Calls.Get("vfs/refresh").Fn(t.Context(), in)
+					for _, answer := range out["result"].(map[string]string) {
+						if err == nil && answer != "OK" {
+							err = fmt.Errorf("%s", answer)
+						}
+					}
+					result <- err
+				}()
+				b3VFSReceive(t, gate.entered)
+				c.replace(tc.rows...)
+				if tc.event != "" {
+					b3VFSApply(t, s, streams, 11, tc.event)
+				} else {
+					s.send(t, "event: sync.required\ndata: {\"reason\":\"cursor_expired\"}\n\n")
+					b3VFSApply(t, b3VFSNext(t, streams, ""), streams, 20, b3VFSReady("baseline", 20))
+				}
+				release()
+				require.NoError(t, b3VFSReceive(t, result))
+				require.LessOrEqual(t, c.count()-before, 4, "requests")
+				infos, err := v.ReadDir("a")
+				require.NoError(t, err)
+				var names []string
+				for _, info := range infos {
+					names = append(names, info.Name())
+				}
+				require.Equal(t, tc.want, names)
+			})
+		}
+	}
+}
+
+// While a refresh runs, a film opens without waiting for it, and a walk of the
+// tree does not ask for every folder itself.
+func TestReadersDuringRefresh(t *testing.T) {
+	const folders = 100
+	var rows []api.FileInfo
+	for i := range folders {
+		rows = append(rows, b3VFSRow(b3VFSResource(i), "", fmt.Sprintf("d%02d", i), "folder"),
+			b3VFSRow(b3VFSResource(1000+i), b3VFSResource(i), "film", "file"))
+	}
+	c := new(b3VFSCatalog)
+	c.replace(rows...)
+	f, streams := b3VFSBackend(t, "", c.serve)
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	b3VFSStart(t, streams).send(t, b3VFSReady("replay", 10))
+	gate, release := b3VFSGate(t, "", true)
+	c.gate = gate
+	result := make(chan error, 1)
+	go func() { result <- v.root.refreshTree() }()
+	b3VFSReceive(t, gate.entered)
+
+	b3VFSID(t, v, "d00/film", b3VFSResource(1000)) // the refresh hangs and this returns
+
+	time.AfterFunc(300*time.Millisecond, release)
+	for i := range folders {
+		b3VFSID(t, v, fmt.Sprintf("d%02d/film", i), b3VFSResource(1000+i))
+	}
+	require.NoError(t, b3VFSReceive(t, result))
+	require.Less(t, c.count(), folders/2, "requests")
+}
+
+// Several changes in a row, as when a season arrives, do not end a refresh, and
+// a folder that never stops changing does.
+func TestRefreshTries(t *testing.T) {
+	c := new(b3VFSCatalog)
+	f, _ := b3VFSBackend(t, "", c.serve)
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	v.dirReadWait = func(time.Duration) {}
+	for _, crossed := range []int{0, refreshTries - 1, refreshTries} {
+		tries := 0
+		err := v.root.refresh(func() error {
+			if tries++; tries <= crossed {
+				return errDirReadInvalidated
+			}
+			return nil
+		})
+		require.Equal(t, crossed == refreshTries, err != nil)
+		require.Equal(t, min(crossed+1, refreshTries), tries)
+	}
+}

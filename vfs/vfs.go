@@ -192,7 +192,8 @@ type VFS struct {
 	pollMu           sync.Mutex
 	pollChan         chan time.Duration
 	namespace        *dirNamespace // only for backends with scoped notifications
-	inUse            atomic.Int32  // count of number of opens
+	refreshing       atomic.Pointer[treeRefresh]
+	inUse            atomic.Int32 // count of number of opens
 
 	dirReadWait func(time.Duration) // nil sleeps for real
 }
@@ -301,7 +302,8 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 func (vfs *VFS) refresh() {
 	defer vfscommon.RecoverPanic(vfs.f, nil)
 	fs.Debugf(vfs.f, "Refreshing VFS directory cache")
-	err := vfs.root.readDirTree()
+	vfs.waitForChanges()
+	err := vfs.root.refreshTree()
 	if err != nil {
 		fs.Errorf(vfs.f, "Error refreshing VFS directory cache: %v", err)
 	}
