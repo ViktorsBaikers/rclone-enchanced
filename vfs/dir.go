@@ -1542,8 +1542,8 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	if err := destDir.checkName(newName); err != nil {
 		return err
 	}
-	oldPath := path.Join(d.path, oldName)
-	newPath := path.Join(destDir.path, newName)
+	oldPath := path.Join(d.Path(), oldName)
+	newPath := path.Join(destDir.Path(), newName)
 	// fs.Debugf(oldPath, "Dir.Rename to %q", newPath)
 	oldNode, err := d.stat(oldName)
 	if err != nil {

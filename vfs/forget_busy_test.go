@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -121,4 +122,51 @@ func TestSizeOfReplacedFileOpenToWrite(t *testing.T) {
 	assert.Equal(t, int64(11), fi.Size())
 	require.NoError(t, h.Close())
 	runtime.KeepAlive(node)
+}
+
+// Files with unsent changes are renamed in a directory while that moves. Each of
+// the two keeps files back that the other one wants.
+func TestFileRenameDuringDirRename(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	const n = 8 // the order in which the directory takes its files is random
+	for i := range n {
+		writeString(t, v, fmt.Sprintf("a/new%d", i), "old")
+	}
+	var renames sync.WaitGroup
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "dirmove" {
+			for i := range n {
+				writeString(t, v, fmt.Sprintf("a/a%d", i), fmt.Sprint("changed ", i))
+				renames.Go(func() { _ = v.Rename(fmt.Sprintf("a/a%d", i), fmt.Sprintf("a/new%d", i)) })
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return nil
+	}
+	done := make(chan error)
+	go func() {
+		err := v.Rename("a", "b")
+		renames.Wait()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the renames wait for each other")
+	}
+	found := map[string]int{}
+	for _, dir := range []string{"a", "b"} {
+		entries, _ := v.ReadDir(dir)
+		for _, entry := range entries {
+			b, err := v.ReadFile(dir + "/" + entry.Name())
+			assert.NoError(t, err)
+			t.Log(dir, entry.Name(), string(b))
+			found[string(b)]++
+		}
+	}
+	for i := range n {
+		assert.Equal(t, 1, found[fmt.Sprint("changed ", i)])
+	}
 }

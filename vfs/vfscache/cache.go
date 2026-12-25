@@ -1599,26 +1599,53 @@ type Pause struct {
 func (c *Cache) PauseUploads(names ...string) *Pause {
 	pause := &Pause{c: c}
 	slices.Sort(names) // or two of them could wait for each other
+	names = slices.Compact(names)
 	var stopped []string
-	for _, name := range slices.Compact(names) {
-		item := c.DirtyItem(name)
+	var ids []writeback.Handle
+	for i := 0; i < len(names); i++ {
+		item := c.DirtyItem(names[i])
 		if item == nil {
 			continue
 		}
 		item.mu.Lock()
-		for item.admissionChanging {
-			item.cond.Wait()
+		if item.admissionChanging {
+			// Start again with nothing held: who changes this one can be another
+			// rename, which got to a file that this pause has.
+			item.mu.Unlock()
+			pause.resumeItems()
+			item.mu.Lock()
+			for item.admissionChanging {
+				item.cond.Wait()
+			}
+			item.mu.Unlock()
+			pause.items, stopped, ids = nil, nil, nil
+			i = -1
+			continue
 		}
 		item.admissionChanging, item.pause = true, pause
-		id := item.writeBackID
+		ids = append(ids, item.writeBackID)
 		item.mu.Unlock()
+		pause.items, stopped = append(pause.items, item), append(stopped, clean(names[i]))
+	}
+	for _, id := range ids {
 		c.writeback.Cancel(id) // each before the first wait, as a wait can take seconds
-		pause.items, stopped = append(pause.items, item), append(stopped, clean(name))
 	}
 	for i, item := range pause.items {
 		item.stopStore(stopped[i])
 	}
 	return pause
+}
+
+// Covers reports whether no upload of name can run: the pause has it, or it has
+// no changes.
+func (pause *Pause) Covers(name string) bool {
+	item := pause.c.DirtyItem(name)
+	if item == nil {
+		return true
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.pause == pause
 }
 
 // PauseDirUploads is PauseUploads for all files below the directory dir.
@@ -1631,6 +1658,10 @@ func (pause *Pause) Resume() {
 	pause.dropRecord()
 	pause.c.removeRecord(pause.dirRecord)
 	pause.dirRecord = ""
+	pause.resumeItems()
+}
+
+func (pause *Pause) resumeItems() {
 	for _, item := range pause.items {
 		item.mu.Lock()
 		item._resume(pause)

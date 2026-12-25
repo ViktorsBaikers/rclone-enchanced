@@ -250,6 +250,10 @@ func (f *File) applyPendingRename() {
 	}
 }
 
+// errDirMoved says that a directory above moved during the rename of a file. With
+// the names from before its changes would stay in the old directory.
+var errDirMoved = errors.New("directory was moved meanwhile")
+
 // rename attempts to immediately rename a file if there are no open writers.
 // Otherwise it will queue the rename operation on the remote until no writers
 // remain.
@@ -354,6 +358,9 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		fs.Debugf(f.Path(), "Updating file with %v %p", newObject, f)
 		commit := func(swap func() error) error {
 			finish := func() error {
+				if !delayed && newObject == nil && (f._cachePath() != oldPath || path.Join(destDir.path, newCacheName) != newPath) {
+					return errDirMoved
+				}
 				err := swap()
 				if err == nil || newObject != nil {
 					f.pendingRenameFun = nil
@@ -377,7 +384,9 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		if d.vfs.cache == nil {
 			return commit(func() error { return nil })
 		}
-		if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture, pause, commit); err != nil {
+		if err := d.vfs.cache.RenameCaptured(oldPath, newPath, newObject, capture, pause, commit); errors.Is(err, errDirMoved) {
+			return err
+		} else if err != nil {
 			fs.Errorf(f.Path(), "File.Rename failed in Cache: %v", err)
 			if newObject == nil {
 				return err // the file is only in the cache, under its old name
@@ -405,7 +414,10 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		})
 	}
 
-	return renameCall(ctx)
+	if err := renameCall(ctx); !errors.Is(err, errDirMoved) {
+		return err
+	}
+	return f.rename(ctx, destDir, newName)
 }
 
 // replacedObject returns the file on the remote that the changes at cachePath
@@ -1041,17 +1053,28 @@ func (f *File) Remove() (err error) {
 		}
 	}
 
-	if d.vfs.cache != nil {
-		// The end of a running upload needs mu
-		defer d.vfs.cache.PauseUploads(f.CachePath()).Resume()
-	}
-
 	// Remove the object from the remote and the cache
 	f.removing.Store(true)
 	defer f.removing.Store(false)
-	f.muRW.Lock() // muRW must be locked before mu to avoid
-	f.mu.Lock()   // deadlock in RWFileHandle.openPending and .close
-	if f.gone {   // and another file may have its name
+	for {
+		var pause *vfscache.Pause
+		if d.vfs.cache != nil {
+			pause = d.vfs.cache.PauseUploads(f.CachePath()) // the end of a running upload needs mu
+		}
+		f.muRW.Lock() // muRW must be locked before mu to avoid
+		f.mu.Lock()   // deadlock in RWFileHandle.openPending and .close
+		if pause == nil {
+			break
+		}
+		if f.gone || pause.Covers(f._cachePath()) {
+			defer pause.Resume()
+			break
+		}
+		f.mu.Unlock() // it was renamed or changed meanwhile, and its upload may run
+		f.muRW.Unlock()
+		pause.Resume()
+	}
+	if f.gone { // and another file may have its name
 		f.mu.Unlock()
 		f.muRW.Unlock()
 		return nil
