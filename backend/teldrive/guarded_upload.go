@@ -940,6 +940,11 @@ func (o *Object) completeGuardedUpload(ctx context.Context, info *uploadInfo) (*
 	} else if err := info.verifyLocalSource(ctx, manifest); err != nil {
 		return nil, err
 	}
+	unlock, err := places.lock(ctx, o.fs.place(info.dir, info.fileName))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	opts := rest.Opts{
 		Method: http.MethodPost, Path: "/api/v1/uploads/guarded/" + url.PathEscape(info.uploadID) + "/complete",
 		ExtraHeaders: map[string]string{"Idempotency-Key": info.guarded.completeKey, recoveryIncarnationHeader: info.guarded.incarnation},

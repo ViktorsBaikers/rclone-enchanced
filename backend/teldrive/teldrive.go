@@ -1387,10 +1387,19 @@ func nameTaken(err error) bool {
 }
 
 func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, dstDirectoryID string) error {
+	if srcDirectoryID == dstDirectoryID && srcLeaf == dstLeaf {
+		return nil
+	}
+	onWay := []place{f.place(dstDirectoryID, dstLeaf)}
+	if srcDirectoryID != dstDirectoryID && srcLeaf != dstLeaf {
+		onWay = append(onWay, f.place(dstDirectoryID, srcLeaf), f.place(srcDirectoryID, dstLeaf))
+	}
+	unlock, err := places.lock(ctx, onWay...)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if srcDirectoryID == dstDirectoryID {
-		if srcLeaf == dstLeaf {
-			return nil
-		}
 		if err := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: f.opt.Enc.FromStandardName(dstLeaf)}, id); err != nil {
 			return fmt.Errorf("move: failed rename: %w", err)
 		}
@@ -1741,11 +1750,16 @@ func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (string, error)
 		Path:         "/api/v1/folders",
 		ExtraHeaders: map[string]string{"Idempotency-Key": uuid.NewString()},
 	}
+	unlock, err := places.lock(ctx, f.place(pathID, leaf))
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	mkdir := api.FolderCreateRequest{
 		ParentId: requestParentID(pathID), Name: f.opt.Enc.FromStandardName(leaf), ConflictPolicy: "fail",
 	}
 	var info api.FileInfo
-	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+	err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, &mkdir, &info)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -2427,6 +2441,10 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	limit := fs.GetConfig(ctx).LowLevelRetries
 	for wait := true; wait; {
 		wait = false
+		unlock, lockErr := places.lock(ctx, place{parentIDOrRoot(selected.copyRequest.ParentId), selected.copyRequest.Name})
+		if lockErr != nil {
+			return nil, lockErr
+		}
 		err = f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 			attempts++
 			resp, err := f.srv.CallJSON(ctx, &opts, selected.copyRequest, &info)
@@ -2444,6 +2462,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			}
 			return retry, err
 		})
+		unlock()
 		if wait {
 			// Not in the pacer, which would slow down all other calls.
 			select {
