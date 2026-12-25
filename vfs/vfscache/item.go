@@ -1609,8 +1609,12 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 		}
 	}
 
+	for item.closing != nil { // by the close of a handle which was opened meanwhile
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
+	}
 	if item.opens > 0 || opened && item.fd == nil {
-		return nil // opened again meanwhile, so a later close does the rest
+		return nil // opened again meanwhile, so a later close does the rest, or that has done it
 	}
 
 	// Accumulate and log errors

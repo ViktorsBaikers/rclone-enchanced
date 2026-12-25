@@ -23,8 +23,9 @@ type version struct {
 	fs.Object
 	letter  byte
 	modTime time.Time
-	gone    atomic.Bool // replaced
-	hang    atomic.Bool // reads wait until they are cancelled
+	gone    atomic.Bool   // replaced
+	hang    atomic.Bool   // reads wait until they are cancelled
+	hold    chan struct{} // each open waits until this is closed, if it is set
 	opens   atomic.Int32
 }
 
@@ -41,6 +42,9 @@ func (v *version) ID() string { return string(v.letter) }
 
 func (v *version) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	v.opens.Add(1)
+	if v.hold != nil {
+		<-v.hold
+	}
 	if v.gone.Load() {
 		return nil, fs.ErrorObjectNotFound
 	}
@@ -237,6 +241,39 @@ func TestRemovedWhileOldDownloadersClose(t *testing.T) {
 	assert.True(t, bytes.Equal(mine, data), "the file in the cache")
 	closeHandle(t, c, first)
 	closeHandle(t, c, writer)
+}
+
+// The close of a changed file fetches its missing parts first. Another handle can
+// open the file and close it meanwhile, but it is closed only once.
+func TestCloseChangedFileTwice(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	c.opt.WriteBack = fs.Duration(time.Hour)
+	film := newVersion(c, 'a', size)
+	film.hold = make(chan struct{})
+	item := openVersion(t, c, c.HandleItem("film", 1, false), film)
+	_, err := item.WriteAt([]byte("mine"), size)
+	require.NoError(t, err)
+	closed := make(chan error, 2)
+	fetching := func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.opens == 0 && film.opens.Load() > 0
+	}
+	go func() { closed <- item.Close(nil) }()
+	require.Eventually(t, fetching, 10*time.Second, time.Millisecond)
+	require.Same(t, item, openVersion(t, c, c.HandleItem("film", 1, false), film))
+	go func() { closed <- item.Close(nil) }()
+	require.Eventually(t, fetching, 10*time.Second, time.Millisecond)
+	time.Sleep(20 * time.Millisecond) // until the second one waits too
+	close(film.hold)
+	require.NoError(t, <-closed)
+	require.NoError(t, <-closed)
+	require.NoError(t, item.Open(film))
+	assert.Equal(t, "am", readLetters(t, item, size+1))
+	_, err = item.WriteAt([]byte("mine"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
 }
 
 // A player that needs parts of a replaced film which are not cached gets errors.
