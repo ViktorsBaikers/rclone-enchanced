@@ -461,14 +461,14 @@ func (info *Info) read(osPathMeta string) (exists bool, err error) {
 	if err != nil {
 		return true, fmt.Errorf("vfs cache item: corrupt metadata: %w", err)
 	}
-	// Those from _appendRange. After a power cut their data can be missing.
+	// Those from _append. After a power cut the data of the ranges can be missing.
 	for info.Boot == bootID() {
-		var r ranges.Range
-		if decoder.Decode(&r) != nil { // the end, or a write that was cut short
+		var a appended
+		if decoder.Decode(&a) != nil { // the end, or a write that was cut short
 			break
 		}
-		info.Rs.Insert(r)
-		info.Unclosed = true // the close saves all
+		info.Rs.Insert(a.Range)
+		info.Unclosed = !a.Closed
 	}
 	return true, nil
 }
@@ -716,21 +716,42 @@ func (item *Item) _saveRanges() error {
 	if end, ok := item._sourceEnd(); ok && item.changed.Pos >= end {
 		return nil // newItem knows
 	}
-	if item._appendRange(item.changed) != nil {
+	if item._append(appended{Range: item.changed}) != nil {
 		return item._save()
 	}
 	return nil
 }
 
-// _appendRange adds a range to the metadata on the disk without a sync, which
-// is enough for a kill.
+// appended is what follows the metadata on the disk: the range of a write, or
+// that a program has closed the file.
+type appended struct {
+	ranges.Range
+	Closed bool `json:",omitempty"`
+}
+
+// Flush notes that a program has closed the file, before the program knows. The
+// handle ends later, and a file which is complete must not count as cut off if
+// rclone is killed in between. The next write takes it back.
+func (item *Item) Flush() {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	for item.admissionChanging {
+		item.cond.Wait()
+	}
+	if item.info.Unclosed && item.info.Dirty && !item.guardActive && item._append(appended{Closed: true}) == nil {
+		item.info.Unclosed = false
+	}
+}
+
+// _append adds to the metadata on the disk without a sync, which is enough for a
+// kill.
 //
 // Call with the lock held.
-func (item *Item) _appendRange(r ranges.Range) (err error) {
+func (item *Item) _append(a appended) (err error) {
 	if item.unlinked {
 		return nil
 	}
-	body, err := json.Marshal(r)
+	body, err := json.Marshal(a)
 	if err != nil {
 		return err
 	}

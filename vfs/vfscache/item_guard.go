@@ -877,6 +877,7 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		if begin {
 			item._newUploadGeneration()
 		}
+		wasClosed := !item.info.Unclosed
 		item.modified, item.info.Dirty, item.info.Conflict, item.info.Unclosed = true, true, false, true
 		item.info.Legacy = false
 		item.info.ModTime = time.Now()
@@ -897,11 +898,16 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		// unguarded write saves only with a new generation, as upstream.
 		if begin || marker != "" || item.guardActive {
 			err = item._save()
-		} else if item.info.Fingerprint != "" {
+		} else if item.info.Fingerprint != "" || wasClosed {
 			for item.admissionChanging {
 				item.cond.Wait() // a rename may have saved the ranges already
 			}
-			err = item._saveRanges()
+			if wasClosed && item._append(appended{Range: item.changed}) != nil {
+				err = item._save()
+			}
+			if err == nil && item.info.Fingerprint != "" {
+				err = item._saveRanges()
+			}
 		}
 		if err != nil && marker != "" {
 			// The bytes changed but the ranges and generation were not

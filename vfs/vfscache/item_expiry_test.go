@@ -412,7 +412,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				require.NoError(t, err)
 				return string(body)
 			}
-			before, log := remote(), captureLog(t, fs.SlogLevelNotice)
+			before := remote()
 			// The first start is too short for an upload, but a program reads the file.
 			c.opt.WriteBack = fs.Duration(time.Hour)
 			withImage(t, c, image, func(c *Cache) {
@@ -426,7 +426,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				require.NoError(t, item._save()) // as after a change of the fingerprint
 			})
 			c.opt.WriteBack = fs.Duration(10 * time.Millisecond)
-			log = captureLog(t, fs.SlogLevelNotice)
+			log := captureLog(t, fs.SlogLevelNotice)
 			for i := range 2 {
 				withImage(t, c, image, func(c *Cache) {
 					require.Eventually(t, func() bool {
@@ -475,6 +475,73 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				require.Eventually(t, func() bool { return remote() == "copied again" }, 10*time.Second, time.Millisecond)
 			})
 		})
+	}
+}
+
+// A program knows that its file is closed before the handle is gone, and a reader
+// closes nothing.
+func TestClosedFileIsNotCutOff(t *testing.T) {
+	for _, base := range []bool{false, true} {
+		for _, test := range []struct {
+			name  string
+			steps func(t *testing.T, item *Item, write func())
+			sent  bool
+		}{
+			{"closed", func(t *testing.T, item *Item, write func()) { write(); item.Flush() }, true},
+			{"closed twice", func(t *testing.T, item *Item, write func()) { write(); item.Flush(); write(); item.Flush() }, true},
+			{"written after a close", func(t *testing.T, item *Item, write func()) { write(); item.Flush(); write() }, false},
+			{"written after a sync", func(t *testing.T, item *Item, write func()) { write(); require.NoError(t, item.Sync()); write() }, false},
+			{"synced", func(t *testing.T, item *Item, write func()) { write(); require.NoError(t, item.Sync()) }, true},
+		} {
+			for _, reboot := range []bool{false, true} {
+				if reboot && test.name != "synced" {
+					continue // what follows the last sync can be lost
+				}
+				t.Run(fmt.Sprintf("%s/over another %v/power cut %v", test.name, base, reboot), func(t *testing.T) {
+					r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
+					var o fs.Object
+					if base {
+						var err error
+						r.WriteObject(context.Background(), "file", strings.Repeat("O", 500), time.Now().Add(-100*time.Hour))
+						o, err = c.fremote.NewObject(context.Background(), "file")
+						require.NoError(t, err)
+					}
+					item, _ := c.get("file")
+					require.NoError(t, item.Open(o))
+					require.NoError(t, item.Truncate(0))
+					n := 0
+					test.steps(t, item, func() {
+						for range 20 {
+							_, err := item.WriteAt([]byte("new "), int64(n))
+							require.NoError(t, err)
+							n += 4
+						}
+					})
+					image := killImage(t)
+					root, err := filepath.Rel(config.GetCacheDir(), c.toOSPathMeta("file"))
+					require.NoError(t, err)
+					if reboot {
+						body, err := os.ReadFile(filepath.Join(image, root))
+						require.NoError(t, err)
+						require.NoError(t, os.WriteFile(filepath.Join(image, root), bytes.ReplaceAll(body, []byte(bootID()), []byte("earlier")), 0o600))
+					}
+					withImage(t, c, image, func(c *Cache) {
+						require.Eventually(t, func() bool {
+							uploading, queued := c.writeback.Stats()
+							return uploading+queued == 0
+						}, 10*time.Second, time.Millisecond)
+					})
+					body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
+					if !os.IsNotExist(err) {
+						require.NoError(t, err)
+					}
+					assert.Equal(t, test.sent, string(body) == strings.Repeat("new ", n/4), "%q", body)
+					if !test.sent {
+						assert.Equal(t, base, len(body) == 500)
+					}
+				})
+			}
+		}
 	}
 }
 
