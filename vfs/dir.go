@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"sort"
@@ -219,8 +220,10 @@ func (d *Dir) addVirtual(n int32) {
 // It does not invalidate or clear the cache of the parent directory.
 //
 // It returns true if the directory or any of its children had virtual
-// entries so could not be forgotten. Children which didn't have
-// virtual entries will be forgotten even if true is returned.
+// entries. Such a directory keeps its entries until it is read again.
+//
+// The folders stay in any case: whoever holds one, as the kernel does, may be
+// putting something into it. The next listing drops those that are gone.
 func (d *Dir) ForgetAll() (hasVirtual bool) {
 	// We run this part with RLock only to avoid deadlocks in the recursion
 
@@ -243,13 +246,14 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	// Purge any unnecessary virtual entries
 	d._purgeVirtual()
 
+	d._forgetListing()
+	d.read = time.Time{}
+
 	// Don't clear directory entries if there are virtual entries in this
 	// directory or any children
 	hasVirtual = d.hasVirtual()
 	if !hasVirtual {
-		d._forgetListing()
-		d.read = time.Time{}
-		d.items = make(map[string]Node)
+		maps.DeleteFunc(d.items, func(_ string, node Node) bool { return !node.IsDir() })
 		if len(d.own) != 0 {
 			d.own, d.forgot = nil, time.Now()
 		}
@@ -846,6 +850,10 @@ func (mv manageVirtuals) end(d *Dir) {
 			case vAddFile, vAddDir:
 				// virtually added so leave virtual item
 			default:
+				if dir, ok := d.items[name].(*Dir); ok && dir.ForgetAll() {
+					// a file in it, not sent yet, makes the folder again
+					continue
+				}
 				// otherwise delete it
 				delete(d.items, name)
 			}
