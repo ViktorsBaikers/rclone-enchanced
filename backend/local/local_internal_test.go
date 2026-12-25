@@ -2104,3 +2104,29 @@ func TestCopyLinksLoop(t *testing.T) {
 		assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors(), "global errors found")
 	})
 }
+
+// A directory which can't be looked up isn't known to be missing
+func TestListLookupError(t *testing.T) {
+	ctx := context.Background()
+	for _, links := range []string{"false", "true"} {
+		t.Run("links="+links, func(t *testing.T) {
+			dir := t.TempDir()
+			f, err := NewFs(ctx, "local", dir, configmap.Simple{"links": links})
+			require.NoError(t, err)
+			if err := os.Symlink("loop", filepath.Join(dir, "loop")); err != nil {
+				t.Skipf("no symlinks: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "loop")); os.IsNotExist(err) {
+				t.Skip("a circular symlink doesn't exist here")
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), nil, 0600))
+			_, err = f.List(ctx, "loop")
+			require.Error(t, err)
+			require.NotErrorIs(t, err, fs.ErrorDirNotFound)
+			for _, missing := range []string{"missing", "missing/sub", "file/sub"} {
+				_, err = f.List(ctx, missing)
+				require.ErrorIs(t, err, fs.ErrorDirNotFound, missing)
+			}
+		})
+	}
+}
