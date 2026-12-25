@@ -42,10 +42,16 @@ func newMount(t *testing.T, dir string) *mountlib.MountPoint {
 	return mountlib.NewMountPoint(mount, dir, f, &opt, &vfscommon.Opt)
 }
 
+// requireFilm does not use os.File: its poller asks the mount, which this process
+// serves, and both then wait for each other for ever.
 func requireFilm(t *testing.T, dir string) {
-	got, err := os.ReadFile(filepath.Join(dir, "film"))
+	fd, err := unix.Open(filepath.Join(dir, "film"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	require.NoError(t, err)
-	require.Equal(t, "film", string(got))
+	defer func() { _ = unix.Close(fd) }()
+	got := make([]byte, 10)
+	n, err := unix.Read(fd, got)
+	require.NoError(t, err)
+	require.Equal(t, "film", string(got[:n]))
 }
 
 func TestMountOnDeadMount(t *testing.T) {
