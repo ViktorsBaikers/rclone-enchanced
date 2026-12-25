@@ -783,13 +783,14 @@ func (f *File) _applyPendingModTime() error {
 
 		// set the time of the object
 		f.mu.Unlock()
+		d.mu.Lock()
+		d._newTime(leaf) // or a listing from before takes o, which has its new time soon, for another version
+		d.mu.Unlock()
 		err := o.SetModTime(f.ctx, modTime)
 		// A listing from before the request must not come between this and f.mu.
 		d.mu.Lock()
-		if _, ok := d.items[leaf]; err == nil && ok {
-			d._ownChange(leaf)
-		} else if err == nil {
-			d.forgot = time.Now() // or the listing leaves out the name
+		if err == nil {
+			d._newTime(leaf)
 		}
 		f.mu.Lock()
 		d.mu.Unlock()

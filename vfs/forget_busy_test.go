@@ -229,3 +229,43 @@ func TestSetModTimeWhileForgotten(t *testing.T) {
 	_, err = v.Stat("a/f")
 	assert.NoError(t, err)
 }
+
+// A listing from before a new time does not take the file from a reader and give
+// it its old time back, also where only the time tells two versions apart.
+func TestReaderKeepsFileAtNewTime(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "f", "0123456789")
+	h, err := v.OpenFile("f", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	_, err = h.ReadAt(make([]byte, 3), 0)
+	require.NoError(t, err)
+	file := h.Node().(*File)
+	started := time.Now()
+	entries, err := r.Fremote.List(t.Context(), "")
+	require.NoError(t, err)
+	file.mu.Lock()
+	file.pendingModTime = t1
+	file.o = &listDuringSetModTime{Object: file.o, merge: func() {
+		v.root.mu.Lock()
+		defer v.root.mu.Unlock()
+		assert.NoError(t, v.root._readDirFromEntries(entries, nil, started, 0))
+	}}
+	require.NoError(t, file._applyPendingModTime())
+	file.mu.Unlock()
+	node, err := v.Stat("f")
+	require.NoError(t, err)
+	assert.True(t, node == Node(file), "a second file for one name")
+	assert.True(t, node.ModTime().Equal(t1), node.ModTime())
+	require.NoError(t, h.Close())
+}
+
+type listDuringSetModTime struct {
+	fs.Object
+	merge func()
+}
+
+func (o *listDuringSetModTime) SetModTime(ctx context.Context, modTime time.Time) error {
+	err := o.Object.SetModTime(ctx, modTime)
+	o.merge()
+	return err
+}

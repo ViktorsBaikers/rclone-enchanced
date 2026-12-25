@@ -535,6 +535,17 @@ func (d *Dir) _ownChange(leaf string) {
 	d.own[leaf] = time.Now()
 }
 
+// _newTime notes that the VFS sets the time of leaf on the remote. If leaf was
+// forgotten, a listing under way starts again, as it would leave the name out.
+// Call with d.mu held.
+func (d *Dir) _newTime(leaf string) {
+	if _, ok := d.items[leaf]; ok {
+		d._ownChange(leaf)
+	} else {
+		d.forgot = time.Now()
+	}
+}
+
 // _localStatLocked resolves a locally held pending node when the origin cannot
 // be listed. Call with d.mu held.
 func (d *Dir) _localStatLocked(leaf string) (Node, bool) {
