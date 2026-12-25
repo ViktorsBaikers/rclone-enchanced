@@ -52,6 +52,7 @@ type March struct {
 	dstListDir   listDirFn // function to call to list a directory in the dst
 	transforms   []matchTransformFn
 	newObjectSem *semaphore.Weighted // make sure we don't call too many NewObjects simultaneously
+	unreadable   sync.Map            // error by directory and key of the dst entries which couldn't be read
 }
 
 // Marcher is called on each match
@@ -70,7 +71,10 @@ func (m *March) init(ctx context.Context) {
 	ci := fs.GetConfig(ctx)
 	m.srcListDir = m.makeListDir(ctx, m.Fsrc, m.SrcIncludeAll, m.srcKey, false)
 	if !m.NoTraverse {
-		m.dstListDir = m.makeListDir(ctx, m.Fdst, m.DstIncludeAll, m.dstKey, !m.AllowHeld)
+		listDir := m.makeListDir(ctx, m.Fdst, m.DstIncludeAll, m.dstKey, !m.AllowHeld)
+		m.dstListDir = func(ctx context.Context, dir string, callback fs.ListRCallback) error {
+			return listDir(fs.WithCompleteListing(ctx, m.Fdst, m.noteUnreadable), dir, callback)
+		}
 	}
 	// Now create the matching transform
 	// ..normalise the UTF8 first
@@ -121,6 +125,29 @@ func (m *March) srcKey(entry fs.DirEntry) string {
 // dstKey turns a directory entry into a sort key using the defined transforms.
 func (m *March) dstKey(entry fs.DirEntry) string {
 	return m.srcOrDstKey(entry, false)
+}
+
+// noteUnreadable notes an entry which is missing in the listing of the
+// destination because it couldn't be read.
+func (m *March) noteUnreadable(remote string, err error) {
+	name := path.Base(remote)
+	for _, transform := range m.transforms {
+		name = transform(name)
+	}
+	m.unreadable.Store(path.Join(path.Dir(remote), name), err)
+}
+
+// unreadableDst returns the error if the match of src in dir of the
+// destination couldn't be read.
+func (m *March) unreadableDst(dir string, src fs.DirEntry) error {
+	key := m.srcKey(src)
+	key = path.Join(dir, key[:len(key)-1]) // without the type
+	for _, name := range []string{key, strings.TrimSuffix(key, fs.LinkSuffix)} {
+		if err, ok := m.unreadable.Load(name); ok {
+			return err.(error)
+		}
+	}
+	return nil
 }
 
 // makeListDir constructs a listing function for the given fs
@@ -561,6 +588,10 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 			return
 		default:
 		}
+		if err := m.unreadableDst(job.dstRemote, src); err != nil {
+			lookupErrors.Store(src.Remote(), err)
+			return
+		}
 		recurse := m.Callback.SrcOnly(src)
 		if recurse && job.srcDepth > 0 {
 			jobs = append(jobs, listDirJob{
@@ -624,10 +655,14 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		dstListErr = nil
 	}
 	if err := joinDestinationErrors(dstListErr, lookupErrs); err != nil {
+		skipped := ""
+		if dstListErr != nil {
+			skipped = ", skipping it"
+		}
 		if job.dstRemote != "" {
-			fs.ErrorfCtx(m.Ctx, job.dstRemote, "error reading destination directory: %v", err)
+			fs.ErrorfCtx(m.Ctx, job.dstRemote, "error reading destination directory%s: %v", skipped, err)
 		} else {
-			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory: %v", err)
+			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory%s: %v", skipped, err)
 		}
 		err = fs.CountError(m.Ctx, err)
 		if dstListErr != nil {

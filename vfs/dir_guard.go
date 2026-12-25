@@ -486,7 +486,7 @@ func (d *Dir) _beginReadPublication(when time.Time, epoch uint64) (overtaken boo
 // readers of read get its entries and the next one asks again.
 func (d *Dir) _publishRead(read *dirRead, when time.Time) error {
 	d.merged = read
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+	d.cleanupTimer.Reset(d.vfs.dirCleanupAfter())
 	if d.expired.After(read.started) {
 		return nil
 	}

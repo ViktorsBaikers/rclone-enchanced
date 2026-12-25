@@ -3433,3 +3433,17 @@ func TestSyncKeepsErrorWhenNotDeleting(t *testing.T) {
 	}
 	require.ErrorIs(t, Sync(ctx, r.Fremote, r.Flocal, false), fs.ErrorImmutableModified)
 }
+
+// The log says what follows from a destination directory which can't be listed
+func TestSyncUnlistableDestinationMessage(t *testing.T) {
+	ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+	r := fstest.NewRun(t)
+	r.WriteFile("dir/file.txt", "not sent", t1)
+	r.WriteObject(ctx, "dir/file.txt", "good", t2)
+	for _, dir := range []string{"", "dir"} {
+		output := bilib.CaptureOutput(func() {
+			require.Error(t, CopyDir(ctx, newUnlistableFs(r.Fremote, dir, errors.New("the listing failed")), r.Flocal, false))
+		})
+		require.Contains(t, string(output), "directory, skipping it: the listing failed")
+	}
+}

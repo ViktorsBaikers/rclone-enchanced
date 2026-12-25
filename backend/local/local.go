@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -716,7 +717,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	} else {
 		_, err = os.Stat(fsDirPath)
 		if err != nil {
-			return nil, fs.ErrorDirNotFound
+			return nil, dirStatError(err)
 		}
 	}
 	var parents []os.FileInfo // fsDirPath and its parents, read on first use
@@ -726,7 +727,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		isPerm := os.IsPermission(err)
 		err = fmt.Errorf("failed to open directory %q: %w", dir, err)
 		fs.Errorf(dir, "%v", err)
-		if isPerm {
+		if isPerm && !fs.CompleteListing(ctx) {
 			_ = accounting.Stats(ctx).Error(fserrors.NoRetryError(err))
 			err = nil // ignore error but fail sync
 		}
@@ -776,6 +777,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 							}
 						}
 						fierr = fmt.Errorf("failed to get info about directory entry %q: %w", namepath, fierr)
+						if !fs.LeaveOutUnreadable(ctx, f, f.cleanRemote(dir, name), fierr) {
+							return nil, fierr
+						}
 						fs.Errorf(dir, "%v", fierr)
 						_ = accounting.Stats(ctx).Error(fserrors.NoRetryError(fierr)) // fail the sync
 						continue
@@ -1764,9 +1768,21 @@ func (f *Fs) openDirRoot(localPath string) (*os.Root, error) {
 		_ = root.Close()
 	}()
 	if _, err = root.Stat(rel); err != nil {
-		return nil, fs.ErrorDirNotFound
+		if _, outside := root.Lstat(".."); errors.Is(err, errors.Unwrap(outside)) {
+			return nil, fs.ErrorDirNotFound
+		}
+		return nil, dirStatError(err)
 	}
 	return root.OpenRoot(rel)
+}
+
+// dirStatError returns the error for a directory which Stat failed on. Only
+// one which doesn't exist is missing: a sync overwrites what is in it.
+func dirStatError(err error) error {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return fs.ErrorDirNotFound
+	}
+	return fmt.Errorf("failed to look up directory: %w", err)
 }
 
 // confineReads reports whether paths are resolved through os.Root when

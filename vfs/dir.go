@@ -85,8 +85,15 @@ func newDir(vfs *VFS, f fs.Fs, parent *Dir, fsDir fs.Directory) *Dir {
 	// Set timer up like this to avoid race of d.cacheCleanup being called
 	// before d.cleanupTimer is assigned to
 	d.cleanupTimer = time.AfterFunc(time.Hour, d.cacheCleanup)
-	d.cleanupTimer.Reset(time.Duration(vfs.Opt.DirCacheTime * 2))
+	d.cleanupTimer.Reset(vfs.dirCleanupAfter())
 	return d
+}
+
+// dirCleanupAfter returns when to clean up a directory. A directory which has
+// virtual entries, and with it its parents, starts over each time, so without
+// a minimum a small DirCacheTime keeps the CPU busy.
+func (vfs *VFS) dirCleanupAfter() time.Duration {
+	return max(time.Duration(vfs.Opt.DirCacheTime)*2, time.Second)
 }
 
 func (d *Dir) cacheCleanup() {
@@ -268,7 +275,7 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 		}
 		d.cleanupTimer.Stop()
 	} else {
-		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+		d.cleanupTimer.Reset(d.vfs.dirCleanupAfter())
 	}
 
 	return hasVirtual

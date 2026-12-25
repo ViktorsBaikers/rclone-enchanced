@@ -25,6 +25,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
+	rclonesync "github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/encoder"
@@ -2103,4 +2104,55 @@ func TestCopyLinksLoop(t *testing.T) {
 		assert.Equal(t, []string{"folder-A/file-A", "folder-A/link-to-B"}, got)
 		assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors(), "global errors found")
 	})
+}
+
+// A directory which can't be looked up isn't known to be missing
+func TestListLookupError(t *testing.T) {
+	ctx := context.Background()
+	for _, links := range []string{"false", "true"} {
+		t.Run("links="+links, func(t *testing.T) {
+			dir := t.TempDir()
+			f, err := NewFs(ctx, "local", dir, configmap.Simple{"links": links})
+			require.NoError(t, err)
+			if err := os.Symlink("loop", filepath.Join(dir, "loop")); err != nil {
+				t.Skipf("no symlinks: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "loop")); os.IsNotExist(err) {
+				t.Skip("a circular symlink doesn't exist here")
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), nil, 0600))
+			_, err = f.List(ctx, "loop")
+			require.Error(t, err)
+			require.NotErrorIs(t, err, fs.ErrorDirNotFound)
+			for _, missing := range []string{"missing", "missing/sub", "file/sub"} {
+				_, err = f.List(ctx, missing)
+				require.ErrorIs(t, err, fs.ErrorDirNotFound, missing)
+			}
+		})
+	}
+}
+
+// A sync must not take what it can't read in the destination for missing
+func TestSyncUnreadableDestination(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs permissions")
+	}
+	ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+	for _, perm := range []os.FileMode{0300, 0600} { // can't be listed, entries can't be looked up
+		src, dst := t.TempDir(), t.TempDir()
+		for _, dir := range []string{src, dst} {
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "d", "file"), []byte(dir), 0600))
+		}
+		require.NoError(t, os.Chmod(filepath.Join(dst, "d"), perm))
+		fsrc, err := fs.NewFs(ctx, src)
+		require.NoError(t, err)
+		fdst, err := fs.NewFs(ctx, dst)
+		require.NoError(t, err)
+		require.Error(t, rclonesync.CopyDir(ctx, fdst, fsrc, false))
+		require.NoError(t, os.Chmod(filepath.Join(dst, "d"), 0700))
+		got, err := os.ReadFile(filepath.Join(dst, "d", "file"))
+		require.NoError(t, err)
+		assert.Equal(t, dst, string(got))
+	}
 }

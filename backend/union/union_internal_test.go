@@ -3,14 +3,18 @@ package union
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
 	"github.com/rclone/rclone/lib/random"
@@ -162,4 +166,42 @@ func TestMoveCopy(t *testing.T) {
 			assert.Equal(t, fileMemory.Size, obj.Size())
 		})
 	})
+}
+
+// A sync must not delete the copies of what an upstream has while that can't
+// be listed
+func TestSyncUnlistedUpstream(t *testing.T) {
+	accounting.Start(context.Background()) // sets fs.CountError
+	for _, useListR := range []bool{false, true} {
+		t.Run(fmt.Sprintf("FastList=%v", useListR), func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ctx = accounting.WithStatsGroup(ctx, t.Name())
+			ci.UseListR = useListR
+			ci.DeleteMode = fs.DeleteModeDuring
+			dirs := MakeTestDirs(t, 3)
+			f, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s %s':", dirs[0], dirs[1]))
+			require.NoError(t, err)
+			fdst, err := fs.NewFs(ctx, dirs[2])
+			require.NoError(t, err)
+			for _, file := range []string{dirs[0] + "/a", dirs[1] + "/b", dirs[2] + "/a", dirs[2] + "/b"} {
+				require.NoError(t, os.WriteFile(file, []byte("x"), 0600))
+			}
+			u := f.(*Fs).upstreams[1]
+			u.Fs = unlistableFs{u.Fs}
+			require.Error(t, sync.Sync(ctx, fdst, f, false))
+			assert.FileExists(t, dirs[2]+"/b")
+			// The entries of the others are still there
+			entries, err := f.List(ctx, "")
+			require.NoError(t, err)
+			assert.Len(t, entries, 1)
+		})
+	}
+}
+
+type unlistableFs struct {
+	fs.Fs
+}
+
+func (unlistableFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	return nil, errors.New("offline")
 }

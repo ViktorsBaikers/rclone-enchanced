@@ -950,3 +950,55 @@ func TestMarchJoinsLookupErrors(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// partialFs can't read the entries in unreadable.
+type partialFs struct {
+	*mockfs.Fs
+	unreadable []string
+}
+
+func (f *partialFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	for _, remote := range f.unreadable {
+		if !fs.LeaveOutUnreadable(ctx, f, remote, fs.ErrorPermissionDenied) {
+			return nil, fs.ErrorPermissionDenied
+		}
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+type srcOnlyMarcher struct {
+	noopMarcher
+	remotes []string
+}
+
+func (m *srcOnlyMarcher) SrcOnly(src fs.DirEntry) bool {
+	m.remotes = append(m.remotes, src.Remote())
+	return false
+}
+
+// An unreadable destination entry keeps only the source entry of its name back.
+func TestMarchUnreadableDestination(t *testing.T) {
+	ctx := context.Background()
+	newFs := func(names ...string) *mockfs.Fs {
+		f, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		for _, name := range names {
+			f.(*mockfs.Fs).AddObject(mockobject.Object(name))
+		}
+		return f.(*mockfs.Fs)
+	}
+	dst := &partialFs{Fs: newFs(), unreadable: []string{"B", "link", "other"}}
+	dst.Features().CaseInsensitive = true
+	callback := &srcOnlyMarcher{}
+	m := &March{Ctx: ctx, Fsrc: newFs("a", "b", "c", "link.rclonelink"), Fdst: dst, Callback: callback}
+	require.ErrorIs(t, m.Run(ctx), fs.ErrorPermissionDenied)
+	assert.Equal(t, []string{"a", "c"}, callback.remotes)
+
+	// Below a wrapper the name isn't known, so the directory is kept back
+	callback = &srcOnlyMarcher{}
+	m = &March{Ctx: ctx, Fsrc: newFs("a", "b"), Fdst: &wrapperFs{dst}, Callback: callback}
+	require.ErrorIs(t, m.Run(ctx), fs.ErrorPermissionDenied)
+	assert.Empty(t, callback.remotes)
+}
+
+type wrapperFs struct{ fs.Fs }
