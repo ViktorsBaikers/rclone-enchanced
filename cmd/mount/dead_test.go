@@ -1,0 +1,88 @@
+//go:build linux
+
+package mount
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"bazil.org/fuse"
+	"github.com/rclone/rclone/cmd/mountlib"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/require"
+)
+
+func skipWithoutFUSE(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("no FUSE")
+	}
+}
+
+// deadMount leaves a mount behind as an rclone does that is killed.
+func deadMount(t *testing.T, dir, subtype string) {
+	c, err := fuse.Mount(dir, fuse.Subtype(subtype), fuse.FSName("earlier:"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fuse.Unmount(dir) })
+	require.NoError(t, c.Close())
+	_, err = os.ReadDir(dir)
+	require.ErrorContains(t, err, "not connected")
+}
+
+func newMount(t *testing.T, dir string) *mountlib.MountPoint {
+	source := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(source, "film"), []byte("film"), 0o600))
+	f, err := fs.NewFs(context.Background(), source)
+	require.NoError(t, err)
+	opt := mountlib.Opt
+	return mountlib.NewMountPoint(mount, dir, f, &opt, &vfscommon.Opt)
+}
+
+func requireFilm(t *testing.T, dir string) {
+	got, err := os.ReadFile(filepath.Join(dir, "film"))
+	require.NoError(t, err)
+	require.Equal(t, "film", string(got))
+}
+
+func TestMountOnDeadMount(t *testing.T) {
+	skipWithoutFUSE(t)
+	t.Run("own", func(t *testing.T) {
+		dir := t.TempDir()
+		deadMount(t, dir, "rclone")
+		mnt := newMount(t, dir)
+		_, err := mnt.Mount()
+		require.NoError(t, err)
+		requireFilm(t, dir)
+		require.NoError(t, mnt.Unmount())
+		require.NoError(t, mnt.Wait())
+	})
+	t.Run("of another program", func(t *testing.T) {
+		dir := t.TempDir()
+		deadMount(t, dir, "other")
+		_, err := newMount(t, dir).Mount()
+		require.ErrorContains(t, err, "already mounted")
+		require.Error(t, mountlib.CheckMountEmpty(dir), "unmounted")
+	})
+	t.Run("alive", func(t *testing.T) {
+		dir := t.TempDir()
+		mnt := newMount(t, dir)
+		_, err := mnt.Mount()
+		require.NoError(t, err)
+		_, err = newMount(t, dir).Mount()
+		require.ErrorContains(t, err, "already mounted")
+		requireFilm(t, dir)
+		require.NoError(t, mnt.Unmount())
+		require.NoError(t, mnt.Wait())
+	})
+	t.Run("folder with files", func(t *testing.T) {
+		dir := t.TempDir()
+		deadMount(t, dir, "rclone")
+		require.NoError(t, fuse.Unmount(dir))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "a"), nil, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "b"), nil, 0o600))
+		_, err := newMount(t, dir).Mount()
+		require.ErrorContains(t, err, "holds 2 files or folders")
+	})
+}

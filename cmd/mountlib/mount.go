@@ -388,6 +388,11 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 	m.SetVolumeName(m.MountOpt.VolumeName)
 	m.SetDeviceName(m.MountOpt.DeviceName)
 
+	// Before the daemon starts, or the dead mount would count as its mount
+	if err := removeDeadMounts(m.MountPoint); err != nil {
+		return nil, err
+	}
+
 	// Start background task if --daemon is specified
 	if m.MountOpt.Daemon {
 		mountDaemon, err = daemonize.StartDaemon(os.Args)
