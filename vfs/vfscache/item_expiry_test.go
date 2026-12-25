@@ -556,7 +556,8 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 			if test.sent {
 				return
 			}
-			assert.Positive(t, log.count("1 of them are not complete and wait for a new copy"))
+			assert.Positive(t, log.count("1 of them are not complete and wait for a new copy), 1 of them are due now"))
+			assert.Equal(t, 2, log.count("1 of them are not complete and wait for a new copy), they stay in the cache and the others are uploaded after the next start"))
 			assert.Zero(t, log.count("its remote source is missing"))
 			withImage(t, c, image, func(c *Cache) {
 				item, _ := c.get("file")

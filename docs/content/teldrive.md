@@ -647,6 +647,45 @@ power cut costs at most the last second or so of writes. A new file is not
 synced: if the power goes within about half a minute after it was written, it
 can be lost or incomplete, as on a local disk.
 
+### Files that are held as not complete
+
+If rclone or the machine stops while a program writes a file, the cache has only
+a part of it. An upload could replace a good version on the remote, so rclone
+holds such a file: the mount shows it, but it is not uploaded. Each start logs an
+error, the stop says how many there are, and `rclone rc vfs/queue` lists them
+with the reason in `held`:
+
+```text
+ERROR : dir/file.mkv: vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (45Mi, the remote keeps the version before it): copy it again, or if you know that it is complete, copy it to another name and move that over it; deleting it here also deletes the version on the remote
+```
+
+It is uploaded once a program has completed it, and the log says so:
+
+- the file is copied again, or saved by a program that first cuts it to nothing;
+- it is longer than when it was found, as after a download that was resumed;
+- the parts that were missing are written, as by a torrent client.
+
+Other writes, such as a new tag, stay in the cache, and the file stays held.
+Only a file that a program was changing in place, where the rest comes from the
+remote, is uploaded after any write.
+
+A held file can be complete, for example if its program had not closed it yet.
+Compare its size with the source, or play its end. If it is complete, run in its
+folder in the mount:
+
+```sh
+cp X X.new && mv X.new X
+```
+
+If `cp` says "Input/output error", a part of the file is missing in the cache.
+It can be one that never had data, or one that a power cut has cost. If you know
+that the file is complete, delete `X.new` and copy the file from the cache
+directory, `<cache dir>/vfs/<remote>/X`, over the one in the mount. Otherwise
+copy it again from its source.
+
+Do not delete a held file in the mount to get rid of it: that also deletes the
+version on the remote.
+
 ## Limitations
 
 Invalid UTF-8 bytes will be replaced as they can't be used in JSON

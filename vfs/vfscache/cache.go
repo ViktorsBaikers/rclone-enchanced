@@ -240,7 +240,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cache: %w", err)
 	}
-	unsent := c.unsent()
+	unsent, _ := c.unsent()
 	if due, next := c.writeback.Resume(); unsent != "" {
 		then := ""
 		if next > 0 {
@@ -887,14 +887,19 @@ func (c *Cache) Wait() {
 		item.endGrace()
 		item.saveRead()
 	}
-	if unsent := c.unsent(); unsent != "" {
-		fs.Logf(c.fremote, "vfs cache: %s, they stay in the cache and are uploaded after the next start", unsent)
+	if unsent, held := c.unsent(); unsent != "" {
+		then := "are uploaded after the next start"
+		if held > 0 {
+			then = "the others " + then
+		}
+		fs.Logf(c.fremote, "vfs cache: %s, they stay in the cache and %s", unsent, then)
 	}
 }
 
-// unsent says how many files have changes that are not uploaded yet, if any.
-func (c *Cache) unsent() (text string) {
-	files, cutOff, size := 0, 0, fs.SizeSuffix(0)
+// unsent says how many files have changes that are not uploaded yet, if any. The
+// ones that were cut off wait for a new copy.
+func (c *Cache) unsent() (text string, cutOff int) {
+	files, size := 0, fs.SizeSuffix(0)
 	c.mu.Lock()
 	items := slices.Collect(maps.Values(c.item))
 	c.mu.Unlock()
@@ -915,7 +920,7 @@ func (c *Cache) unsent() (text string) {
 	if cutOff > 0 {
 		text += fmt.Sprintf(" (%d of them are not complete and wait for a new copy)", cutOff)
 	}
-	return text
+	return text, cutOff
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.

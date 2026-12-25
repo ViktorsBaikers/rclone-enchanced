@@ -463,6 +463,8 @@ func (item *Item) _rewritten() bool {
 	return item._present() && item.info.Size > item.info.CutAt
 }
 
+const cutOffAdvice = "copy it again, or if you know that it is complete, copy it to another name and move that over it"
+
 // _logWritten says what the writes to a file that was cut off have led to.
 //
 // Call with the lock held.
@@ -474,7 +476,7 @@ func (item *Item) _logWritten() {
 		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has written it again, so it is uploaded (%v)", item.heldSize, size)
 		item.heldSize = ""
 	} else if !item.saidHeld {
-		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not complete it, so it is still not uploaded (%v): copy it again", item.heldSize, size)
+		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not complete it, so it is still not uploaded (%v): %s", item.heldSize, size, cutOffAdvice)
 		item.saidHeld = true
 	}
 }
@@ -498,7 +500,7 @@ func (item *Item) _logCutOff() {
 		missing += ", the remote keeps the version before it"
 		deleted = "; deleting it here also deletes the version on the remote"
 	}
-	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): copy it again%s", fs.SizeSuffix(size), missing, deleted)
+	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): %s%s", fs.SizeSuffix(size), missing, cutOffAdvice, deleted)
 }
 
 // _dataMissing drops an unguarded dirty item whose data file is gone: there is
