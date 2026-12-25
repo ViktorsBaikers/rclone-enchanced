@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -471,10 +471,7 @@ func TestOutageLoggedOnce(t *testing.T) {
 		"TelDrive itself": {http.StatusInternalServerError, folders, "", time.Minute, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sink := &b4LogCapture{}
-			previous := slog.Default().Handler()
-			fs.SetLogger(sink)
-			t.Cleanup(func() { fs.SetLogger(previous) })
+			logs := b3CaptureLogs(t)
 			synctest.Test(t, func(t *testing.T) {
 				x := newPacerFixture(t, throttle{})
 				f, start := x.o.fs, time.Now()
@@ -498,7 +495,9 @@ func TestOutageLoggedOnce(t *testing.T) {
 				}
 				waiting.Wait()
 			})
-			lines := sink.messages()
+			lines := slices.DeleteFunc(strings.Split(logs.String(), "\n"), func(line string) bool {
+				return !strings.Contains(line, "TelDrive cannot be reached") && !strings.Contains(line, "TelDrive answers again")
+			})
 			require.Len(t, lines, tc.lines)
 			if tc.lines == 2 {
 				assert.Contains(t, lines[0], "cannot be reached")
