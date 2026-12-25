@@ -893,7 +893,7 @@ func (c *Cache) unsent() (text string) {
 		if item.info.Dirty && !item.unlinked {
 			files++
 			size += fs.SizeSuffix(item.info.Size)
-			if item.info.CutOff {
+			if item._isCutOff() {
 				cutOff++
 			}
 		}

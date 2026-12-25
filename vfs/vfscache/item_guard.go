@@ -881,7 +881,7 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		}
 		wasClosed := !item.info.Unclosed
 		item.modified, item.info.Dirty, item.info.Conflict, item.info.Unclosed = true, true, false, true
-		item.info.Legacy = false
+		item.info.Legacy, item.waited = false, false
 		item.info.ModTime = time.Now()
 		item.info.ATime, item.info.Changed = item.info.ModTime, item.info.ModTime
 		if marker != "" && (marker == item.info.UploadGeneration || marker == mutationMarkerPending || begin) {
@@ -937,7 +937,7 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 				err = saveErr
 			}
 		} else if begin && !item.writeWasDirty {
-			item.info.Dirty = false
+			item.info.Dirty, item.info.Unclosed = false, false
 			err = item._save()
 		}
 	}

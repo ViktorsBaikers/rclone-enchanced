@@ -30,7 +30,7 @@ const unreadableMetaSuffix = ".#vfs-unreadable-meta-"
 var keptUnreadableName = regexp.MustCompile(regexp.QuoteMeta(unreadableMetaSuffix) + `[0-9]+$`)
 
 // lookupFailed handles a dirty item whose destination lookup failed at
-// reload. A fully cached item proceeds to upload as upstream does. Otherwise
+// reload. A fully cached item is queued, and _compareWithRemote looks again. Otherwise
 // the missing ranges cannot be filled, so the item stays dirty and listed
 // and the reload is retried through the write-back queue with its backoff.
 func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bool, err error) {
@@ -42,7 +42,7 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 	present, name := !unknown && item._present(), item.name
 	item.mu.Unlock()
 	if present && !fs.IsUploadAdmissionError(lookupErr) {
-		fs.Errorf(name, "vfs cache: destination lookup failed, uploading cached file: %v", lookupErr)
+		fs.Errorf(name, "vfs cache: destination lookup failed, trying again before the upload: %v", lookupErr)
 		return true, nil
 	}
 	fs.Errorf(name, "vfs cache: destination lookup failed, retrying before upload: %v", lookupErr)
@@ -164,7 +164,7 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 			return fmt.Errorf("vfs cache: failed to compare with the remote version: %w", err)
 		}
 	}
-	if item.info.CutOff {
+	if item._isCutOff() {
 		return &writeback.HeldError{Reason: errCutOff.Error()}
 	}
 	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {

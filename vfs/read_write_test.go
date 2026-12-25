@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -791,4 +794,25 @@ func TestRWCacheUpdate(t *testing.T) {
 		assert.Equal(t, int64(len(contents)), fi.Size())
 		fstest.AssertTimeEqualWithPrecision(t, filename, modTime, fi.ModTime(), r.Fremote.Precision())
 	}
+}
+
+// The close of a handle that changed nothing does not finish what a program is
+// writing through another one.
+func TestCloseOfOtherWriter(t *testing.T) {
+	r, vfs, fh := rwHandleCreateWriteOnly(t)
+	_, err := fh.WriteString("part")
+	require.NoError(t, err)
+	other, err := vfs.OpenFile("file1", os.O_WRONLY, 0)
+	require.NoError(t, err)
+	unclosed := func() bool {
+		body, err := os.ReadFile(filepath.Join(config.GetCacheDir(), "vfsMeta", r.Fremote.Name(), filepath.FromSlash(r.Fremote.Root()), "file1"))
+		require.NoError(t, err)
+		return !strings.Contains(string(body), `"Closed":true`)
+	}
+	require.NoError(t, other.(*RWFileHandle).Flush())
+	assert.True(t, unclosed())
+	require.NoError(t, fh.Flush())
+	assert.False(t, unclosed())
+	require.NoError(t, other.Close())
+	require.NoError(t, fh.Close())
 }
