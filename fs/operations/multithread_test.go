@@ -403,3 +403,60 @@ func TestMultithreadCopyWriterAtErrors(t *testing.T) {
 		}
 	}
 }
+
+// storingWriter stores the file although its upload is canceled meanwhile.
+type storingWriter struct {
+	cancel context.CancelFunc
+	stored fs.Object
+}
+
+func (w *storingWriter) WriteChunk(_ context.Context, _ int, reader io.ReadSeeker) (int64, error) {
+	return io.Copy(io.Discard, reader)
+}
+
+func (w *storingWriter) Close(context.Context) error {
+	w.cancel()
+	return nil
+}
+
+func (w *storingWriter) Abort(context.Context) error { return nil }
+
+func (w *storingWriter) StoredObject() fs.Object { return w.stored }
+
+// The caller has to learn which object a canceled upload has stored, or it goes on
+// with the one that was replaced. The object of a wrapped remote is not it.
+func TestMultithreadCopyStoredByCanceledUpload(t *testing.T) {
+	for _, own := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		info, err := mockfs.NewFs(ctx, "potato", "", nil)
+		require.NoError(t, err)
+		f := &canceledFs{Fs: info}
+		stored := mockobject.New("file.txt").WithContent(make([]byte, 100), mockobject.SeekModeNone)
+		if own {
+			stored.SetFs(f)
+		} else {
+			stored.SetFs(info)
+		}
+		info.Features().OpenChunkWriter = func(context.Context, string, fs.ObjectInfo, ...fs.OpenOption) (fs.ChunkWriterInfo, fs.ChunkWriter, error) {
+			return fs.ChunkWriterInfo{ChunkSize: 50, Concurrency: 1}, &storingWriter{cancel: cancel, stored: stored}, nil
+		}
+		src := mockobject.New("file.txt").WithContent(make([]byte, 100), mockobject.SeekModeNone)
+		src.SetFs(info)
+		tr := accounting.GlobalStats().NewTransfer(src, nil)
+		obj, err := multiThreadCopy(ctx, f, "file.txt", src, 1, tr)
+		tr.Done(ctx, err)
+		if own {
+			require.NoError(t, err)
+			assert.Same(t, stored, obj)
+		} else {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	}
+}
+
+type canceledFs struct{ fs.Fs }
+
+func (f *canceledFs) NewObject(ctx context.Context, _ string) (fs.Object, error) {
+	return nil, ctx.Err()
+}

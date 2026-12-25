@@ -157,6 +157,11 @@ func (w *objectChunkWriter) Close(ctx context.Context) error {
 	return w.o.confirmUpload(ctx, w.uploadInfo)
 }
 
+// StoredObject returns the file which Close has stored.
+func (w *objectChunkWriter) StoredObject() fs.Object {
+	return w.o
+}
+
 // confirmUpload finishes the admission of a completed upload. A replayed
 // receipt is adopted only while its file is still at this name.
 func (o *Object) confirmUpload(ctx context.Context, info *uploadInfo) error {
