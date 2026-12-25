@@ -727,8 +727,8 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		tempF.dirCache = dircache.NewPinned(newRoot, rootID, &tempF)
 		tempF.root = newRoot
 		err = tempF.dirCache.FindRoot(ctx, false)
-		if errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) {
-			// No root so return old f
+		if errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorIsFile) {
+			// No root, or a path below a file, so return old f
 			return f, nil
 		}
 		if err != nil {
