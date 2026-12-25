@@ -145,6 +145,73 @@ func TestOpenTwoVersionsAtOnce(t *testing.T) {
 	closeHandle(t, c, reader)
 }
 
+// The downloaders of the version before are closed at the next open, which takes
+// time if the source hangs. Another handle can open the file meanwhile.
+func TestOpenWhileOldDownloadersClose(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+	older.hang.Store(true)
+	item := c.HandleItem("film", 1, false)
+	require.NoError(t, item.Open(older))
+	go func() { _, _ = item.ReadAt(make([]byte, 10), 0) }()
+	require.Eventually(t, func() bool { return older.opens.Load() > 0 }, 10*time.Second, time.Millisecond)
+	closeHandle(t, c, item) // in its grace period now
+
+	first, second := c.HandleItem("film", 1, false), c.HandleItem("film", 1, false)
+	opened := make(chan *Item)
+	go func() { opened <- openVersion(t, c, first, newer) }()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.opens == 1 && item.fd == nil
+	}, 10*time.Second, time.Millisecond)
+	second = openVersion(t, c, second, newer)
+	assert.Equal(t, "b", readLetters(t, second, size))
+	first = <-opened
+	assert.Equal(t, "b", readLetters(t, first, size))
+	closeHandle(t, c, first)
+	closeHandle(t, c, second)
+}
+
+// The file is removed and written anew while an open waits for the downloaders of
+// the version before. That open has no part in the new file.
+func TestRemovedWhileOldDownloadersClose(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+	older.hang.Store(true)
+	item := c.HandleItem("film", 1, false)
+	require.NoError(t, item.Open(older))
+	go func() { _, _ = item.ReadAt(make([]byte, 10), 0) }()
+	require.Eventually(t, func() bool { return older.opens.Load() > 0 }, 10*time.Second, time.Millisecond)
+	closeHandle(t, c, item)
+
+	first := c.HandleItem("film", 1, false)
+	opened := make(chan *Item)
+	go func() { opened <- openVersion(t, c, first, newer) }()
+	require.Eventually(t, func() bool {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		return item.opens == 1 && item.fd == nil
+	}, 10*time.Second, time.Millisecond)
+	c.Remove("film")
+	writer := c.HandleItem("film", 2, true)
+	require.NoError(t, writer.Open(nil))
+	mine := bytes.Repeat([]byte("m"), size)
+	_, err := writer.WriteAt(mine, 0)
+	require.NoError(t, err)
+
+	first = <-opened
+	assert.Equal(t, "b", readLetters(t, first, size))
+	assert.Equal(t, "m", readLetters(t, writer, size))
+	data, err := os.ReadFile(c.toOSPath("film"))
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(mine, data), "the file in the cache")
+	closeHandle(t, c, first)
+	closeHandle(t, c, writer)
+}
+
 // A file that takes the name leaves the item to the handles of the one before.
 // A change through those is not lost without a word.
 func TestNameTakenFromCleanWriter(t *testing.T) {

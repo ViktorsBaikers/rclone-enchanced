@@ -1122,9 +1122,17 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 		if item.downloaders != nil {
 			dls := item.downloaders
 			item.downloaders = nil
-			item.mu.Unlock()
-			_ = dls.Close(nil)
-			item.mu.Lock()
+			closing := make(chan struct{})
+			item.closing = closing // another open waits, or it goes on without a file
+			defer func() {
+				item.closing = nil
+				close(closing)
+			}()
+			unlockMutexForCall(&item.mu, func() { _ = dls.Close(nil) })
+			if item.unlinked { // removed meanwhile, so the path is not ours
+				item.opens--
+				return item._openUnlinked(o)
+			}
 		}
 		// _checkObject sized the old fd, so size the new file here
 		// or GetSize reads 0 and ReadAt returns unfetched zeros.
