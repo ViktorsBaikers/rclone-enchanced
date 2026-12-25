@@ -588,6 +588,13 @@ func (c *Cache) _makeRoom(name string) {
 	}
 }
 
+// makeRoom is _makeRoom without the lock held.
+func (c *Cache) makeRoom(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c._makeRoom(clean(name))
+}
+
 // _get gets name from the cache or creates a new one
 //
 // It returns the item and found as to whether this item was found in
@@ -1281,9 +1288,7 @@ func (c *Cache) DirRenameFile(name string, newName string, pause *Pause, commit 
 // rename renames the item in the cache. overwrites says that newName can be a
 // file on the remote.
 func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, pause *Pause, commit renameCommit) (err error) {
-	c.mu.Lock()
-	c._makeRoom(newName)
-	c.mu.Unlock()
+	c.makeRoom(newName)
 	for {
 		c.mu.Lock()
 		item := c.item[name]

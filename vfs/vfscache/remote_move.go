@@ -28,6 +28,7 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool)
 	if len(pause.items) == 0 && !replaces || c.guarded() {
 		return nil
 	}
+	c.makeRoom(newName)
 	info := Info{
 		MoveCheck: true, Fingerprint: fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint),
 		Dirty: c.DirtyItem(name) != nil,
@@ -60,6 +61,7 @@ func (pause *Pause) RecordDirMove(name, newName string) (err error) {
 	if len(pause.items) == 0 || c.guarded() {
 		return nil
 	}
+	c.makeRoom(newName)
 	info := Info{MoveCheck: true, MoveDir: true}
 	names := make([]string, len(pause.items))
 	for i, item := range pause.items {

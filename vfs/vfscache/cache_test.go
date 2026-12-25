@@ -16,6 +16,7 @@ import (
 	_ "github.com/rclone/rclone/backend/local" // import the local backend
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
@@ -909,4 +910,20 @@ func TestCacheFileAndFolderChangePlaces(t *testing.T) {
 	clean("a/b/file")
 	require.NoError(t, c.Rename("old", "a", nil))
 	assert.Equal(t, int64(7), assertPathExist(t, c.toOSPath("a")).Size())
+
+	require.NoError(t, write("moved/file", "unsent"))
+	for _, record := range []func(*Pause) error{
+		func(pause *Pause) error {
+			return pause.RecordMove("moved/file", "a/file", object.NewMemoryObject("moved/file", time.Now(), []byte("unsent")), false)
+		},
+		func(pause *Pause) error { return pause.RecordDirMove("moved", "a/moved") },
+	} {
+		clean("a")
+		pause := c.PauseUploads("moved/file")
+		assert.NoError(t, record(pause))
+		pause.dropRecord()
+		pause.Resume()
+		assert.False(t, c.has("a"))
+		require.NoError(t, write("a", "a file again"))
+	}
 }
