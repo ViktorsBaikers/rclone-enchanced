@@ -104,6 +104,7 @@ type Item struct {
 	handles           int          // file handles that hold the item, opened or not
 	owner             any          // the file of the first of these handles
 	waited            bool         // changed in an earlier run and not since, see _compareWithRemote
+	compared          time.Time    // when it was compared with the remote last
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	savedRead         int64        // how much of the file was present at the last of them
@@ -377,16 +378,16 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
-	beyond := false
+	beyond, gap := false, false
 	if info.Legacy {
 		// rclone 1.76.1 saves the parts only at the close. At each start it opens and
 		// closes the file, which sets the size and the time to those of the file and
 		// the metadata, but keeps the parts.
-		unclosed = end == 0 && (later || len(recorded) == 0 && !fi.ModTime().Equal(info.ModTime)) ||
-			info.Size > end && !recorded.Present(ranges.Range{Pos: end, Size: info.Size - end})
+		unclosed = end == 0 && (later || len(recorded) == 0 && !fi.ModTime().Equal(info.ModTime))
+		gap = info.Size > end && !recorded.Present(ranges.Range{Pos: end, Size: info.Size - end})
 		beyond = len(recorded) > 0 && recorded[len(recorded)-1].End() > info.Size
 	}
-	if !unclosed && !beyond && !info.CutOff && !unsynced {
+	if !unclosed && !beyond && !gap && !info.CutOff && !unsynced {
 		return false
 	}
 	fd, err := os.Open(osPath)
@@ -407,7 +408,11 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 			unclosed = unclosed || !leftOut
 		}
 		// It also records too much if a file was made longer, which leaves a hole at the end.
-		unclosed = unclosed || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
+		gap = gap || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
+		if gap && end > 0 {
+			info.Unclosed = true // the remote has the start of it
+		}
+		unclosed = unclosed || gap && end == 0
 		if err == nil && (unclosed || info.CutOff) {
 			info.CutOff, info.Rs = true, found
 			item._logCutOff()
@@ -2028,6 +2033,9 @@ func (item *Item) reload(ctx context.Context) error {
 	if !renamed && !begun && obj != nil {
 		item._checkNewer(obj)
 	}
+	if obj != nil || errors.Is(lookupErr, fs.ErrorObjectNotFound) {
+		item.compared = time.Now()
+	}
 	item.mu.Unlock()
 	if renamed {
 		return errors.New("reload: file was renamed meanwhile") // so that is not its object
@@ -2086,13 +2094,18 @@ func (item *Item) _checkNewer(o fs.Object) {
 	}
 }
 
+// compareAge is how long a comparison with the remote is good enough for an upload.
+// The start needs it for files which are due at once.
+const compareAge = 10 * time.Second
+
 // _compareWithRemote is _checkNewer right before the upload, as the start can be a
 // day ago, or could not reach the remote. An upload waits until this can be told. It
-// returns the version on the remote, if there is one.
+// returns the version on the remote, if there is one and it had to look.
 //
 // Call with the lock held. It may unlock.
 func (item *Item) _compareWithRemote(ctx context.Context) (o fs.Object, err error) {
-	if state, _ := item._admissionStateLocked(); !item.waited || item.info.Conflict || item._isCutOff() || state.RequestKey != "" {
+	if state, _ := item._admissionStateLocked(); !item.waited || item.info.Conflict || item._isCutOff() || state.RequestKey != "" ||
+		time.Since(item.compared) < compareAge {
 		return nil, nil
 	}
 	name := item.name
