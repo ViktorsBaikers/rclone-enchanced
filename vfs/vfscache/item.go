@@ -114,7 +114,8 @@ type Item struct {
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
 	syncErr           error        // the last failure to sync the data, for the next fsync of a program
-	savedInfo         *Info        // what the metadata on the disk is, if it was synced
+	savedInfo         *Info        // what the metadata of a changed file on the disk is
+	savedSynced       bool         // whether a power cut leaves savedInfo there
 	loadedInfo        *Info        // what it was at the start, until the first save
 	rangeSaves        int          // immediate saves of written ranges since the file was opened
 	saveTimer         *time.Timer  // pending save of written ranges
@@ -141,6 +142,7 @@ type Info struct {
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
 	Run              string          `json:",omitempty"` // run of the cache which saved this, not set in an Item
+	Synced           time.Time       `json:",omitzero"`  // when this was saved, if the data was on the disk then, not set in an Item
 	Distrusted       ranges.Ranges   `json:",omitempty"` // which parts were present before _distrust
 	UploadGeneration string          `json:",omitempty"`
 	UploadAdmission  json.RawMessage `json:",omitempty"` // validate only through the optional store
@@ -245,7 +247,8 @@ func newItem(c *Cache, name string) (item *Item) {
 	// Try to load the metadata
 	exists, err := item.load()
 	item.mayReplace = exists && item.info.Dirty
-	rebooted := item.info.Boot != bootID()
+	rebooted, synced := item.info.Boot != bootID(), item.info.Synced
+	item.info.Synced = time.Time{}
 	fromOlder := item.info.Legacy && item.info.Boot == "" // for the first time
 	if !exists || item.info.Dirty {
 		item.info.Boot = bootID() // the data of a changed file was synced before the metadata
@@ -278,6 +281,7 @@ func newItem(c *Cache, name string) (item *Item) {
 	}
 
 	// The close sets the time of the data file to ModTime.
+	leftOut := false
 	later := statErr == nil && fi.ModTime().After(item.info.ModTime) && fi.ModTime().After(cmp.Or(item.info.Changed, item.info.ATime))
 	if !guarded && item.info.Dirty && item.info.Fingerprint == "" {
 		// It never had a remote version, so all that is in the file was written
@@ -298,8 +302,9 @@ func newItem(c *Cache, name string) (item *Item) {
 				started, err := host.BootTime()
 				rebooted = err != nil || fi.ModTime().Before(time.Unix(int64(started), 0))
 			}
+			unsynced := rebooted && (synced.IsZero() || changeTime(fi).After(synced))
 			if end == 0 || item.info.Legacy || item.info.CutOff {
-				item._checkCutOff(osPath, fi, recorded, later, rebooted)
+				leftOut = item._checkCutOff(osPath, fi, recorded, later, unsynced)
 			}
 			if item.info.CutOff {
 				// What is missing stays so.
@@ -311,7 +316,7 @@ func newItem(c *Cache, name string) (item *Item) {
 				size := item.info.Size
 				item.info.SourceEnd = &size
 				if size == 0 { // a program was writing it anew
-					item._checkCutOff(osPath, fi, recorded, later, rebooted)
+					item._checkCutOff(osPath, fi, recorded, later, unsynced)
 				}
 			}
 		}
@@ -353,6 +358,8 @@ func newItem(c *Cache, name string) (item *Item) {
 		} else if fromOlder && end > 0 && item.info.SourceEnd == nil {
 			fs.Logf(name, "vfs cache: rclone 1.76.1 changed this file (%v): if a program was editing it in place when rclone stopped, it has only a part of the changes, so compare it after the upload", fs.SizeSuffix(fi.Size()))
 			item.loadedInfo = nil
+		} else if leftOut {
+			item.loadedInfo = nil // it was seen in times that a start changes
 		}
 		if item.info.Changed.After(now) {
 			item.info.Changed = now // the clock was wrong, or is
@@ -364,11 +371,13 @@ func newItem(c *Cache, name string) (item *Item) {
 // _checkCutOff looks for a file that rclone or the machine stopped in the middle
 // of writing, as far as the disk tells. An upload would only do harm, so it is not
 // sent until a program has written it again. later says that its data is younger
-// than its metadata, and rebooted that the machine has started since. recorded are
-// the parts in the metadata, also those behind the end of the file.
+// than its metadata, and unsynced that the machine has started since and nothing
+// says that the data was on the disk. recorded are the parts in the metadata, also
+// those behind the end of the file. It reports whether parts are missing that a
+// program left out.
 //
 // Call with the lock held.
-func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, rebooted bool) {
+func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, unsynced bool) (leftOut bool) {
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
@@ -381,16 +390,25 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 		gap = info.Size > end && !recorded.Present(ranges.Range{Pos: end, Size: info.Size - end})
 		beyond = len(recorded) > 0 && recorded[len(recorded)-1].End() > info.Size
 	}
-	if !unclosed && !beyond && !gap && !info.CutOff && !rebooted {
-		return
+	if !unclosed && !beyond && !gap && !info.CutOff && !unsynced {
+		return false
 	}
 	fd, err := os.Open(osPath)
 	if err == nil {
 		defer fs.CheckClose(fd, &err)
 		var found ranges.Ranges
 		found, err = withoutHoles(fd, ranges.Ranges{{Pos: 0, Size: info.Size}})
+		missing := false
 		for _, r := range info.Rs {
-			unclosed = unclosed || rebooted && !found.Present(r)
+			missing = missing || unsynced && !found.Present(r)
+		}
+		if unsynced && !knowsHoles(fd) {
+			item.c.noHoles.Do(func() {
+				fs.Logf(nil, "vfs cache: the file system of the cache does not tell which data a power cut has cost, so files that are not uploaded yet are uploaded without this check")
+			})
+		} else if missing {
+			leftOut = item.c.writtenLongBefore(fi)
+			unclosed = unclosed || !leftOut
 		}
 		// It also records too much if a file was made longer, which leaves a hole at the end.
 		gap = gap || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
@@ -406,6 +424,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to look for missing parts: %v", err)
 	}
+	return leftOut
 }
 
 // _isCutOff reports whether a stop cut off the last writing of the file, which holds
@@ -657,10 +676,10 @@ func (item *Item) _saveSynced(sync bool) (err error) {
 			return err
 		}
 	}
-	if !sync && item.info.Dirty && item.opens == 0 && (item._unsynced() || !item._isSaved()) {
+	if !sync && item.info.Dirty && item.opens == 0 && (item._unsynced() || !item._isSaved(true)) {
 		item.c.syncSoon(item)
 	}
-	if item._isSaved() {
+	if item._isSaved(sync) {
 		return nil
 	}
 	item._waitDisk()
@@ -691,6 +710,9 @@ func (item *Item) _writeInfo(info Info, sync bool) (tmp string, err error) {
 func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 	info.Run = item.c.run
 	info.addMarks()
+	if !item._unsynced() {
+		info.Synced = time.Now()
+	}
 	if err = createDir(item.c.metaTmp); err != nil {
 		return "", fmt.Errorf("vfs cache item: failed to create metadata temporary directory: %w", err)
 	}
@@ -713,7 +735,9 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 		if err = fsync(out); err != nil {
 			return "", fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
 		}
-	} else {
+	} else if item.fd == nil || info.Size > 0 || item._replacesRemote() {
+		// An open file without contents has none to lose, and each start can
+		// hold up all who create files until the file system has committed.
 		startWrite(out)
 	}
 	if err = out.Close(); err != nil {
@@ -728,20 +752,29 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 func (item *Item) _noteSaved(synced bool) {
 	item.savedInfo, item.loadedInfo = nil, nil
 	item.savedRead = item.info.Rs.Size()
-	if synced && item.info.Dirty {
+	if item.info.Dirty {
 		info := item.info
 		info.Rs = slices.Clone(info.Rs)
-		item.savedInfo = &info
+		item.savedInfo, item.savedSynced = &info, synced
 	}
 }
 
 // _isSaved reports whether the metadata of a changed file is on the disk
-// already, so that opening and reading it costs no syncs. The access time does
-// not count, since the file does not expire.
+// already, and synced if that is asked for, so that opening and reading it
+// costs neither saves nor syncs. The access time does not count, since the file
+// does not expire.
 //
 // call with the lock held
-func (item *Item) _isSaved() bool {
-	return item.savedInfo != nil && item._equalsInfo(item.savedInfo)
+func (item *Item) _isSaved(synced bool) bool {
+	return item.savedInfo != nil && (item.savedSynced || !synced) && item._equalsInfo(item.savedInfo)
+}
+
+// _isNew reports whether there is nothing of the file yet, neither here nor on
+// the remote. Its first save can wait for its first change.
+//
+// call with the lock held
+func (item *Item) _isNew() bool {
+	return !item.info.Dirty && item.info.Size == 0 && len(item.info.Rs) == 0 && !item._replacesRemote() && !item._mustSync()
 }
 
 // _isUnchanged reports whether a file with changes from an earlier run is still
@@ -1135,10 +1168,12 @@ func (item *Item) Exists() bool {
 	return item._exists()
 }
 
-// _dirty marks the item as changed and needing writeback
+// _dirty marks the item as changed and needing writeback. It returns an error
+// only for a new file, which is not there then.
 //
 // call with lock held
-func (item *Item) _dirty() {
+func (item *Item) _dirty() error {
+	isNew := item._isNew()
 	item.info.ModTime = time.Now()
 	item.info.ATime, item.info.Changed = item.info.ModTime, item.info.ModTime
 	save := !item.info.Dirty
@@ -1146,7 +1181,10 @@ func (item *Item) _dirty() {
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to persist dirty marker: %v", err)
 	} else if begin {
-		if err := item._finishWrite(begin, true); err != nil {
+		if err := item._finishWrite(begin, true); err != nil && isNew {
+			item.modified, item.info.Dirty = false, false
+			return err
+		} else if err != nil {
 			fs.Errorf(item.name, "vfs cache: failed to save upload generation: %v", err)
 		}
 		save = false // the generation save was already attempted
@@ -1157,15 +1195,17 @@ func (item *Item) _dirty() {
 			fs.Errorf(item.name, "vfs cache: failed to save item info: %v", err)
 		}
 	}
+	return nil
 }
 
-// Dirty marks the item as changed and needing writeback
-func (item *Item) Dirty() {
+// Dirty marks the item as changed and needing writeback. It returns an error if
+// a new file could not be created.
+func (item *Item) Dirty() error {
 	item.preAccess()
 	defer item.postAccess()
 	item.mu.Lock()
-	item._dirty()
-	item.mu.Unlock()
+	defer item.mu.Unlock()
+	return item._dirty()
 }
 
 // IsDirty returns true if the item data is dirty
@@ -1198,6 +1238,9 @@ func (item *Item) _createFile(osPath string) (err error) {
 	}
 	item.fd = fd
 
+	if item._isNew() {
+		return nil
+	}
 	err = item._saveUnchanged()
 	if err != nil {
 		closeErr := item.fd.Close()

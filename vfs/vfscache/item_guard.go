@@ -848,6 +848,7 @@ func (item *Item) _beginWrite() (bool, error) {
 	}
 	item.mu.Lock()
 	item.writeWasDirty = item.info.Dirty
+	isNew := item._isNew() // then _finishWrite saves soon enough
 	if !item.writeWasDirty {
 		item.info.SourceEnd = nil
 		item._distrust()
@@ -866,7 +867,7 @@ func (item *Item) _beginWrite() (bool, error) {
 	item.info.Unclosed = item.info.Unclosed || !item.writeWasDirty && !item.guardActive
 	// Retain the old admission until bytes actually change. A crash here must
 	// not replay an old clean flag over newly written source bytes.
-	if !item.writeWasDirty || item.admissionUnsaved {
+	if !item.writeWasDirty && !isNew || item.admissionUnsaved {
 		if err := item._saveDirty(); err != nil {
 			item.info.Dirty = item.writeWasDirty
 			item.admissionChanging = false

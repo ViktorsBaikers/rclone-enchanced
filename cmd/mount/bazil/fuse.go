@@ -212,7 +212,7 @@ func initMount(c *Conn, conf *mountConfig) error {
 	}
 	c.proto = proto
 
-	c.flags = r.Flags & (InitBigWrites | InitParallelDirOps | conf.initFlags)
+	c.flags = r.Flags & (InitBigWrites | InitParallelDirOps | InitMaxPages | conf.initFlags)
 	s := &initResponse{
 		Library:             proto,
 		MaxReadahead:        conf.maxReadahead,
@@ -419,26 +419,47 @@ var bufSize = maxRequestSize + maxWrite
 // Messages in the pool are guaranteed to have conn and off zeroed,
 // buf allocated and len==bufSize, and hdr set.
 var reqPool = sync.Pool{
-	New: allocMessage,
+	New: func() any { return allocMessage(bufSize) },
 }
 
-func allocMessage() interface{} {
-	m := &message{buf: make([]byte, bufSize)}
+// smallPool is a pool of messages with len(buf)==smallSize for the requests
+// that fit, so that many waiting reads do not keep a large buffer each.
+var smallPool = sync.Pool{
+	New: func() any { return allocMessage(smallSize) },
+}
+
+const smallSize = 512
+
+// emptied has messages of reqPool whose request went to smallPool. The next
+// read takes one of them, while a pool may have dropped it.
+var emptied = make(chan *message, 4)
+
+func allocMessage(size int) *message {
+	m := &message{buf: make([]byte, size)}
 	m.hdr = (*inHeader)(unsafe.Pointer(&m.buf[0]))
 	return m
 }
 
 func getMessage(c *Conn) *message {
-	m := reqPool.Get().(*message)
+	var m *message
+	select {
+	case m = <-emptied:
+	default:
+		m = reqPool.Get().(*message)
+	}
 	m.conn = c
 	return m
 }
 
 func putMessage(m *message) {
-	m.buf = m.buf[:bufSize]
+	m.buf = m.buf[:cap(m.buf)]
 	m.conn = nil
 	m.off = 0
-	reqPool.Put(m)
+	if len(m.buf) == smallSize {
+		smallPool.Put(m)
+	} else {
+		reqPool.Put(m)
+	}
 }
 
 // a message represents the bytes of a single FUSE message
@@ -577,6 +598,18 @@ func (c *Conn) ReadRequest() (Request, error) {
 		return nil, io.EOF
 	}
 	m.buf = m.buf[:n]
+	if n <= smallSize {
+		small := smallPool.Get().(*message)
+		small.conn = c
+		small.buf = small.buf[:copy(small.buf, m.buf)]
+		m.buf = m.buf[:bufSize]
+		select {
+		case emptied <- m:
+		default:
+			putMessage(m)
+		}
+		m = small
+	}
 
 	if n < inHeaderSize {
 		putMessage(m)
@@ -1458,6 +1491,11 @@ func (r *initRequest) Respond(resp *initResponse) {
 	if out.MaxWrite > maxWrite {
 		out.MaxWrite = maxWrite
 	}
+	if resp.Flags&InitMaxPages != 0 {
+		out.MaxPages = uint16(maxWrite / syscall.Getpagesize())
+	} else if out.MaxWrite > maxWithoutMaxPages {
+		out.MaxWrite = maxWithoutMaxPages
+	}
 
 	switch {
 	case resp.Library.LT(Protocol{7, 23}):
@@ -1977,34 +2015,53 @@ func (r *ReadRequest) String() string {
 // resp must not be used afterwards.
 func (r *ReadRequest) Respond(resp *ReadResponse) {
 	n := len(resp.Data)
-	if resp.buf == nil || n > r.Size || n > 0 && &resp.Data[0] != &resp.buf[outHeaderSize] {
+	if resp.buf == nil || n > r.Size || n > 0 && &resp.Data[0] != &resp.buf.data[outHeaderSize] {
 		buf := newBuffer(uintptr(n))
 		buf = append(buf, resp.Data...)
 		r.respond(buf)
 		return
 	}
-	clear(resp.buf[:outHeaderSize])
-	r.respond(resp.buf[:outHeaderSize+n])
-	readBuffers.Put(resp.buf)
+	clear(resp.buf.data[:outHeaderSize])
+	r.respond(resp.buf.data[:outHeaderSize+n])
+	resp.buf.pool.Put(resp.buf)
 }
 
 const outHeaderSize = int(unsafe.Sizeof(outHeader{}))
 
-// A readBuffer has room for the header and the data of the largest read that
-// the kernel sends without InitMaxPages.
-type readBuffer [outHeaderSize + maxWrite]byte
+// A readBuffer has room for the header and the data of a read.
+type readBuffer struct {
+	data []byte
+	pool *sync.Pool
+}
 
-var readBuffers = sync.Pool{New: func() any { return new(readBuffer) }}
+// readBuffers has a pool for the reads of the default readahead, and others for
+// reads of up to 2, 4 and 8 times that. With InitMaxPages the kernel sends those
+// for a program that reads as much at once.
+var readBuffers [4]sync.Pool
+
+func getReadBuffer(size int) *readBuffer {
+	room := maxWithoutMaxPages
+	for i := range readBuffers {
+		if size <= room {
+			if buf, ok := readBuffers[i].Get().(*readBuffer); ok {
+				return buf
+			}
+			return &readBuffer{make([]byte, outHeaderSize+room), &readBuffers[i]}
+		}
+		room *= 2
+	}
+	return nil
+}
 
 // NewResponse returns a response with empty Data that has room for r.Size
 // bytes, which Respond can send without a copy. That room holds old data of other
 // reads: Data must not become longer than what was written to it.
 func (r *ReadRequest) NewResponse() *ReadResponse {
-	if r.Size > maxWrite {
+	buf := getReadBuffer(r.Size)
+	if buf == nil {
 		return &ReadResponse{Data: make([]byte, 0, r.Size)}
 	}
-	buf := readBuffers.Get().(*readBuffer)
-	return &ReadResponse{Data: buf[outHeaderSize : outHeaderSize : outHeaderSize+r.Size], buf: buf}
+	return &ReadResponse{Data: buf.data[outHeaderSize : outHeaderSize : outHeaderSize+r.Size], buf: buf}
 }
 
 // A ReadResponse is the response to a ReadRequest.

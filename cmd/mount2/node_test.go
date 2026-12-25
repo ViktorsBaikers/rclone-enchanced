@@ -59,6 +59,7 @@ func TestDirStreamSeekdir(t *testing.T) {
 // A listed file whose content is lost is not a missing one.
 func TestTranslateContentLost(t *testing.T) {
 	assert.Equal(t, syscall.EIO, translateError(fmt.Errorf("read: %w", fs.ErrorContentLost)))
+	assert.Equal(t, syscall.ENOSPC, translateError(fmt.Errorf("write: %w", &os.PathError{Op: "write", Err: syscall.ENOSPC})))
 	assert.Equal(t, syscall.ENOENT, translateError(fmt.Errorf("read: %w", fs.ErrorObjectNotFound)))
 }
 

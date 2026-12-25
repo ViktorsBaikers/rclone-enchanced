@@ -164,7 +164,7 @@ func (d *Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.Cr
 	}
 	node = &File{file, d.fsys}
 	file.SetAux(d.fsys, node) // cache the FUSE node for later
-	return node, &FileHandle{fh}, err
+	return node, d.fsys.newHandle(fh, req.Flags, &resp.OpenResponse), err
 }
 
 var _ fusefs.NodeMkdirer = (*Dir)(nil)

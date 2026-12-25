@@ -652,6 +652,9 @@ func translateError(err error) (errc int) {
 		return -fuse.EISDIR
 	}
 	fs.Errorf(nil, "IO error: %v", err)
+	if fserrors.IsErrNoSpace(err) { // in the cache
+		return -fuse.ENOSPC
+	}
 	return -fuse.EIO
 }
 

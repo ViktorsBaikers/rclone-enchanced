@@ -15,6 +15,7 @@ import (
 // FileHandle is an open for read file handle on a File
 type FileHandle struct {
 	vfs.Handle
+	released func() // tells openFiles that the kernel has no such handle any more
 }
 
 // Check interface satisfied
@@ -78,5 +79,6 @@ var _ fusefs.HandleReleaser = (*FileHandle)(nil)
 // the kernel
 func (fh *FileHandle) Release(ctx context.Context, req *fuse.ReleaseRequest) (err error) {
 	defer log.Trace(fh, "")("err=%v", &err)
+	fh.released() // first, so that who opens the file next is not taken for a reader during the write
 	return translateError(fh.Handle.Release())
 }

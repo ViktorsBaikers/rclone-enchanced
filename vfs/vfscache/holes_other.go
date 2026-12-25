@@ -4,6 +4,7 @@ package vfscache
 
 import (
 	"os"
+	"time"
 
 	"github.com/rclone/rclone/lib/ranges"
 )
@@ -15,3 +16,10 @@ var startWrite = func(*os.File) {}
 func withoutHoles(_ *os.File, rs ranges.Ranges) (ranges.Ranges, error) {
 	return rs, nil
 }
+
+// knowsHoles reports false, as nothing is known of the holes here. It is replaced
+// in tests.
+var knowsHoles = func(*os.File) bool { return false }
+
+// changeTime returns when the data was last changed. It is replaced in tests.
+var changeTime = func(fi os.FileInfo) time.Time { return fi.ModTime() }

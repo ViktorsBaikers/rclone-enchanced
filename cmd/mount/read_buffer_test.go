@@ -26,6 +26,7 @@ func TestReadBuffers(t *testing.T) {
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no FUSE")
 	}
+	releaseAtDeadline(t)
 	want := make([]byte, 16<<20+4321)
 	_, _ = rand.New(rand.NewSource(1)).Read(want)
 	dir := t.TempDir()
@@ -66,17 +67,19 @@ func TestReadBuffers(t *testing.T) {
 	}
 	wg.Wait()
 
-	fd := open()
-	b := make([]byte, 128<<10)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for off := 0; off < len(want); off += len(b) {
-		_, err := syscall.Pread(fd, b, int64(off))
-		require.NoError(t, err)
+	for _, size := range []int{128 << 10, 256 << 10, 1 << 20} { // cat reads 256 KiB at once
+		fd := open()
+		b := make([]byte, size)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for off := 0; off < len(want); off += len(b) {
+			_, err := syscall.Pread(fd, b, int64(off))
+			require.NoError(t, err)
+		}
+		runtime.ReadMemStats(&after)
+		require.NoError(t, syscall.Close(fd))
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(want)), "bytes allocated to read %d bytes in parts of %d", len(want), size)
 	}
-	runtime.ReadMemStats(&after)
-	require.NoError(t, syscall.Close(fd))
-	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(want)), "bytes allocated to read %d bytes", len(want))
 
 	require.NoError(t, unmount())
 	require.NoError(t, <-errChan)

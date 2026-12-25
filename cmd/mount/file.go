@@ -82,7 +82,7 @@ func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenR
 		resp.Flags |= fuse.OpenDirectIO
 	}
 
-	return &FileHandle{handle}, nil
+	return f.fsys.newHandle(handle, req.Flags, resp), nil
 }
 
 // Check interface satisfied

@@ -75,7 +75,9 @@ func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 			return nil, err
 		}
 		// we definitely need to write back the item even if we don't write to it
-		fh.item.Dirty()
+		if err = fh.item.Dirty(); err != nil {
+			return nil, fmt.Errorf("cache open failed to create file: %w", err)
+		}
 	}
 
 	if !fh.readOnly() {
