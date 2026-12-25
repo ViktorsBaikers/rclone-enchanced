@@ -1367,7 +1367,7 @@ func (d *Dir) Remove() error {
 		return ENOTEMPTY
 	}
 	// remove directory
-	removed := d.vfs.namespace.removes(d.parent, d.path, d.entry)
+	removed := d.vfs.namespace.removes(d.parent, d.path, d.DirEntry())
 	err = d.f.Rmdir(d.vfs.ctx, d.path)
 	if err != nil {
 		removed(false)
@@ -1418,6 +1418,8 @@ func (d *Dir) RemoveAll() error {
 
 // DirEntry returns the underlying fs.DirEntry
 func (d *Dir) DirEntry() (entry fs.DirEntry) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.entry
 }
 
