@@ -34,6 +34,9 @@ func newVersion(c *Cache, letter byte, size int) *version {
 
 func (v *version) ModTime(context.Context) time.Time { return v.modTime }
 
+// ID says that an older version is not looked up by its name.
+func (v *version) ID() string { return string(v.letter) }
+
 func (v *version) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	v.opens.Add(1)
 	if v.gone.Load() {
