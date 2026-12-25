@@ -549,6 +549,9 @@ func (item *Item) _logCutOff() {
 		missing += ", the remote keeps the version before it"
 		deleted = "; deleting it here also deletes the version on the remote"
 	}
+	if !item.info.CutOff {
+		deleted += "; a program was changing it in place, so its size does not show whether it is complete"
+	}
 	fs.Errorf(item.name, "vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (%v%s): %s%s", fs.SizeSuffix(size), missing, item._cutOffAdvice(), deleted)
 }
 

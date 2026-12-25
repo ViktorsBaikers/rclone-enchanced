@@ -1011,6 +1011,7 @@ func TestCutOffEditIsNotSent(t *testing.T) {
 			}
 			require.Eventually(t, held, 10*time.Second, time.Millisecond)
 			assert.Equal(t, i+1, log.count("(27, the remote keeps the version before it): copy it again"))
+			assert.Equal(t, i+1, log.count("a program was changing it in place, so its size does not show whether it is complete"))
 			item, _ := c.get("file")
 			require.NoError(t, item.Open(o))
 			buf := make([]byte, len(old))

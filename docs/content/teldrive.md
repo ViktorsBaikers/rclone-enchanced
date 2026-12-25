@@ -682,15 +682,18 @@ These leave a file held:
   file but leaves it held: use way 1.
 
 What several programs add, also with restarts of rclone between them, counts
-together. If rclone stops again while a program writes the file, it counts from
-the size at that stop. A download that was resumed and then stopped by its own
-program counts as completed after 1 MiB, though it is not.
+together. Replaced zeros only count until rclone is started again. If rclone
+stops again while a program writes the file, it counts from the size at that
+stop. A download that was resumed and then stopped by its own program counts as
+completed after 1 MiB, though it is not.
 
 A held file can be complete, for example if its program had not closed it yet.
 For the first kind in the table, compare its size with the source, or play its
-end. The other kinds have their full size from the start, so compare the contents
-with the source, as with `cmp`. If it is not complete, or you are not sure, copy
-it again from its source.
+end. The other kinds have their full size from the start, so compare the
+contents with the source, as with `cmp`. The error names missing parts and says
+if a program was changing the file in place. If you do not know how it was
+written, the size is not enough. If it is not complete, or you are not sure,
+copy it again from its source.
 
 Way 1: run in its folder in the mount:
 
@@ -700,8 +703,11 @@ cp X X.new && mv X.new X
 
 Way 2, only if the error names a path in the cache directory: `cp` in the mount
 can say "Input/output error" here. A program can leave empty parts in a complete
-file, but they can also be what a power cut has cost. Copy the file from that path
-to a place outside of the mount, and that copy over the file in the mount:
+file, but they can also be what a power cut has cost. After a power cut a
+torrent client stops with this error too when it checks the file: let it
+download to another folder, and copy that file over this one. Copy the file from
+that path to a place outside of the mount, and that copy over the file in the
+mount:
 
 ```sh
 cp '<path in the cache directory>' <other folder>/X && cp <other folder>/X X
