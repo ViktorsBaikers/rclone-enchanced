@@ -417,6 +417,7 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		ci                     = fs.GetConfig(m.Ctx)
 		dstCtx, dstCancel      = context.WithCancel(m.Ctx)
 		srcFailed              = make(chan struct{}) // closed if the src directory couldn't be listed
+		dstFailed              = make(chan struct{}) // closed if the dst directory couldn't be listed
 	)
 	defer dstCancel()
 	var lookupErrors sync.Map
@@ -455,6 +456,9 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 			})
 			if dstCtx.Err() != nil {
 				dstListCancelled = true
+			}
+			if dstListErr != nil && !errors.Is(dstListErr, fs.ErrorDirNotFound) {
+				close(dstFailed)
 			}
 			close(dstChan)
 		})
@@ -550,6 +554,13 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		if _, failed := lookupErrors.Load(src.Remote()); failed {
 			return
 		}
+		select {
+		case <-dstFailed:
+			// It isn't known what is in the dst directory, so
+			// sending this could replace something newer
+			return
+		default:
+		}
 		recurse := m.Callback.SrcOnly(src)
 		if recurse && job.srcDepth > 0 {
 			jobs = append(jobs, listDirJob{
@@ -607,7 +618,7 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		srcListErr = fs.CountError(m.Ctx, srcListErr)
 		return nil, srcListErr
 	}
-	if dstListCancelled || dstListErr == fs.ErrorDirNotFound {
+	if dstListCancelled || errors.Is(dstListErr, fs.ErrorDirNotFound) {
 		// Ignore the destination listing error: the listing was
 		// cancelled, or the directory does not exist so copy anyway.
 		dstListErr = nil

@@ -3304,3 +3304,97 @@ func TestSyncDoesNotDeleteWhenSourceIsMissing(t *testing.T) {
 		})
 	}
 }
+
+// unlistableFs is an Fs which fails to list dir with err
+type unlistableFs struct {
+	fs.Fs
+	features fs.Features
+	dir      string
+	err      error
+}
+
+func newUnlistableFs(f fs.Fs, dir string, err error) fs.Fs {
+	u := &unlistableFs{Fs: f, features: *f.Features(), dir: dir, err: err}
+	u.features.ListP = nil
+	u.features.ListR = func(context.Context, string, fs.ListRCallback) error {
+		return err
+	}
+	return u
+}
+
+func (u *unlistableFs) Features() *fs.Features {
+	return &u.features
+}
+
+func (u *unlistableFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if dir == u.dir {
+		return nil, u.err
+	}
+	return u.Fs.List(ctx, dir)
+}
+
+// What is in a destination directory which can't be listed isn't known, so
+// nothing may be sent there: it could replace a newer file
+func TestSyncUnlistableDestination(t *testing.T) {
+	for _, fastList := range []bool{false, true} {
+		for name, set := range map[string]func(ci *fs.ConfigInfo){
+			"Plain":          func(ci *fs.ConfigInfo) {},
+			"IgnoreExisting": func(ci *fs.ConfigInfo) { ci.IgnoreExisting = true },
+			"Update":         func(ci *fs.ConfigInfo) { ci.UpdateOlder = true },
+			"Immutable":      func(ci *fs.ConfigInfo) { ci.Immutable = true },
+			"Suffix":         func(ci *fs.ConfigInfo) { ci.Suffix = ".bak" },
+			"TrackRenames":   func(ci *fs.ConfigInfo) { ci.TrackRenames = true },
+			"DeleteDuring":   func(ci *fs.ConfigInfo) { ci.DeleteMode = fs.DeleteModeDuring },
+		} {
+			for op, run := range map[string]func(ctx context.Context, fdst, fsrc fs.Fs) error{
+				"Copy": func(ctx context.Context, fdst, fsrc fs.Fs) error { return CopyDir(ctx, fdst, fsrc, false) },
+				"Sync": func(ctx context.Context, fdst, fsrc fs.Fs) error { return Sync(ctx, fdst, fsrc, false) },
+				"Move": func(ctx context.Context, fdst, fsrc fs.Fs) error { return MoveDir(ctx, fdst, fsrc, true, false) },
+			} {
+				t.Run(fmt.Sprintf("%s/%s/FastList=%v", op, name, fastList), func(t *testing.T) {
+					ctx, ci := fs.AddConfig(context.Background())
+					ctx = accounting.WithStatsGroup(ctx, t.Name())
+					set(ci)
+					ci.UseListR = fastList
+					r := fstest.NewRun(t)
+					src1 := r.WriteFile("dir/file.txt", "old", t1)
+					src2 := r.WriteFile("dir/sub/file.txt", "old", t1)
+					src3 := r.WriteFile("other/file.txt", "is sent", t1)
+					dst1 := r.WriteObject(ctx, "dir/file.txt", "newer and good", t2)
+					dst2 := r.WriteObject(ctx, "dir/sub/file.txt", "newer and good", t2)
+					var src4, dst4 fstest.Item
+					if fastList {
+						src4 = r.WriteFile("file.txt", "old", t1)
+						dst4 = r.WriteObject(ctx, "file.txt", "newer and good", t2)
+					}
+
+					failure := errors.New("the listing failed")
+					err := run(ctx, newUnlistableFs(r.Fremote, "dir", failure), r.Flocal)
+					require.ErrorIs(t, err, failure)
+					local, remote := []fstest.Item{src1, src2, src3}, []fstest.Item{dst1, dst2}
+					if fastList { // which reads everything at once
+						local, remote = append(local, src4), append(remote, dst4)
+					} else {
+						remote = append(remote, src3)
+						if op == "Move" {
+							local = local[:2]
+						}
+					}
+					r.CheckLocalItems(t, local...)
+					r.CheckRemoteItems(t, remote...)
+				})
+			}
+		}
+	}
+}
+
+// A missing directory is empty, however the backend says so
+func TestSyncMissingDestinationIsWrapped(t *testing.T) {
+	ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+	r := fstest.NewRun(t)
+	file := r.WriteFile("dir/file.txt", "is sent", t1)
+	r.Mkdir(ctx, r.Fremote)
+	missing := fmt.Errorf("404: %w", fs.ErrorDirNotFound)
+	require.NoError(t, CopyDir(ctx, newUnlistableFs(r.Fremote, "", missing), r.Flocal, false))
+	r.CheckRemoteItems(t, file)
+}
