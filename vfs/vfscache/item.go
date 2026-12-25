@@ -1067,11 +1067,11 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 	if uploads >= 0 && item.uploads != uploads {
 		return errUploaded
 	}
+	if uploads >= 0 && item._hasOther(o) {
+		return errUploaded // another handle was faster, see detachOther
+	}
 	if item.unlinked {
 		return item._openUnlinked(o)
-	}
-	if uploads >= 0 && item._hasOther(o) {
-		return errUploaded // another handle was faster, see freshItem
 	}
 	if errors.Is(item.admissionErr, errMoveUnknown) {
 		return item.admissionErr

@@ -1116,14 +1116,20 @@ var errUploaded = errors.New("vfs cache: the file was uploaded or replaced meanw
 // OpenHandle opens the item for a file handle that has got item. object returns
 // the object of the file, which may be nil. As the end of an upload changes it,
 // it is read again if one ends meanwhile: the uploaded file would be taken for
-// one that was deleted on the remote.
-func (c *Cache) OpenHandle(item *Item, object func() fs.Object) (*Item, error) {
+// one that was deleted on the remote. again is HandleItem for the file, or fails
+// if that is gone.
+func (c *Cache) OpenHandle(item *Item, object func() fs.Object, again func() (*Item, error)) (*Item, error) {
 	for {
 		item.mu.Lock()
 		uploads := item.uploads
 		item.mu.Unlock()
 		o := object()
-		if fresh := c.freshItem(item, o, uploads); fresh != item {
+		if c.detachOther(item, o, uploads) {
+			fresh, err := again()
+			if err != nil {
+				return item, err
+			}
+			c.ReleaseHandle(item)
 			item = fresh
 			continue
 		}
@@ -1133,42 +1139,51 @@ func (c *Cache) OpenHandle(item *Item, object func() fs.Object) (*Item, error) {
 	}
 }
 
-// freshItem returns the item to open for a file handle that has got item and
-// whose file had the object o, which may be nil, after that many uploads.
+// detachOther reports whether a file handle that has got item and whose file had
+// the object o, which may be nil, after that many uploads needs another item.
 //
-// This is a new one if other handles have a version of the file open which was
-// replaced on the remote. They go on reading that version and can not write.
-func (c *Cache) freshItem(item *Item, o fs.Object, uploads int) *Item {
+// That is so if other handles have a version of the file open which was replaced
+// on the remote. They go on reading that version and can not write.
+func (c *Cache) detachOther(item *Item, o fs.Object, uploads int) bool {
 	item.mu.Lock()
-	stale := item.uploads == uploads && item._hasOther(o)
+	other := item._hasOther(o)
 	item.mu.Unlock()
-	if !stale {
-		return item
+	if !other {
+		return false
 	}
 	c.mu.Lock()
 	item.mu.Lock()
-	name, owner := item.name, item.owner
-	if item.uploads != uploads || !item._hasOther(o) || c.item[name] != item {
+	if item.uploads != uploads || !item._hasOther(o) || !item.unlinked && c.item[item.name] != item {
 		item.mu.Unlock()
 		c.mu.Unlock()
-		return item
+		return false
+	}
+	if item.unlinked { // by another handle, before this one has opened it
+		item.mu.Unlock()
+		c.mu.Unlock()
+		return true
 	}
 	item.stale = true
 	c._detach(item, "stale (remote is different)")
 	c.mu.Unlock()
 	item._unlink()
 	item.mu.Unlock()
-	c.ReleaseHandle(item)
-	return c.HandleItem(name, owner, false)
+	return true
 }
 
-// _hasOther reports whether handles have another version of the file than o open.
-// One with changes is the file, whatever the remote has.
+// _hasOther reports whether the item has another version of the file than o and
+// handles which use that. One with changes is the file, whatever the remote has.
 //
 // Call with the lock held.
 func (item *Item) _hasOther(o fs.Object) bool {
-	return item.opens > 0 && !item.unlinked && !item.info.Dirty && item.info.Fingerprint != "" &&
-		(o == nil || item.info.Fingerprint != fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint))
+	ctx, fingerprint := item.c.ctx, item.info.Fingerprint
+	if item.info.Dirty || fingerprint == "" {
+		return false
+	}
+	if item.unlinked { // o can be gone too, and then it has no hash
+		return o != nil && !sameVersion(fingerprint, fs.Fingerprint(ctx, o, true))
+	}
+	return item.opens > 0 && (o == nil || fingerprint != fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
 }
 
 // RemoveCreated removes the item of a file which could not be created. It does

@@ -3,6 +3,7 @@ package vfscache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -61,7 +62,7 @@ func (h hanging) Read([]byte) (int, error) {
 // openVersion does what a file handle does at its first use.
 func openVersion(t *testing.T, c *Cache, item *Item, v *version) *Item {
 	t.Helper()
-	item, err := c.OpenHandle(item, func() fs.Object { return v })
+	item, err := c.OpenHandle(item, func() fs.Object { return v }, func() (*Item, error) { return c.HandleItem("film", 1, false), nil })
 	require.NoError(t, err)
 	return item
 }
@@ -144,6 +145,31 @@ func TestOpenTwoVersionsAtOnce(t *testing.T) {
 	assert.ErrorIs(t, err, errStale)
 	closeHandle(t, c, writer)
 	closeHandle(t, c, reader)
+}
+
+// Three handles have the item of a film that is replaced then. One has the old
+// version open, and the next opens the new one. The last one gets that too.
+func TestOpenLateAfterReplacement(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+	first, second, last := c.HandleItem("film", 1, false), c.HandleItem("film", 1, false), c.HandleItem("film", 1, false)
+	first = openVersion(t, c, first, older)
+	second = openVersion(t, c, second, newer)
+	old := last
+	gone := errors.New("gone")
+	_, err := c.OpenHandle(last, func() fs.Object { return newer }, func() (*Item, error) { return nil, gone })
+	require.ErrorIs(t, err, gone, "the file is not there any more")
+	last = openVersion(t, c, last, newer)
+	require.NotSame(t, old, last)
+	require.Same(t, second, last)
+	assert.Equal(t, "a", readLetters(t, first, size))
+	assert.Equal(t, "b", readLetters(t, last, size))
+	_, err = last.WriteAt([]byte("b"), 0)
+	require.NoError(t, err)
+	for _, item := range []*Item{first, second, last} {
+		closeHandle(t, c, item)
+	}
 }
 
 // The downloaders of the version before are closed at the next open, which takes

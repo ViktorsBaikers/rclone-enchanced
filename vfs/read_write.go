@@ -145,7 +145,10 @@ func (fh *RWFileHandle) openPending() (err error) {
 	fh.file.muRW.Lock()
 	defer fh.file.muRW.Unlock()
 
-	fh.item, err = fh.d.vfs.cache.OpenHandle(fh.item, fh.file.getObject)
+	fh.item, err = fh.d.vfs.cache.OpenHandle(fh.item, fh.file.getObject, func() (*vfscache.Item, error) {
+		item, _, err := fh.file.handleItem(0)
+		return item, err
+	})
 	if err != nil {
 		return fmt.Errorf("open RW handle failed to open cache file: %w", err)
 	}
