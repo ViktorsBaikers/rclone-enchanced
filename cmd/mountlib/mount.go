@@ -221,6 +221,7 @@ type MountPoint struct {
 	UnmountFn       UnmountFn
 	ErrChan         <-chan error
 	vfsShutdownOnce sync.Once
+	mountID         int // of the mount that MountFn made
 }
 
 // shutdownVFS shuts down the VFS instance exactly once
@@ -388,6 +389,11 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 	m.SetVolumeName(m.MountOpt.VolumeName)
 	m.SetDeviceName(m.MountOpt.DeviceName)
 
+	// Before the daemon starts, or the dead mount would count as its mount
+	if err := removeDeadMounts(m.MountPoint); err != nil {
+		return nil, err
+	}
+
 	// Start background task if --daemon is specified
 	if m.MountOpt.Daemon {
 		mountDaemon, err = daemonize.StartDaemon(os.Args)
@@ -397,6 +403,14 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 	}
 
 	m.VFS = vfs.New(m.Ctx, m.Fs, &m.VFSOpt)
+
+	// Several that start at once would mount on top of each other, and take the
+	// mount of another one for their own
+	unlock, err := lockFolder(m.MountPoint)
+	if err != nil {
+		fs.Debugf(m.MountPoint, "Mounting without a lock: %v", err)
+	}
+	defer unlock()
 
 	var actualMountpoint string
 	m.ErrChan, m.UnmountFn, actualMountpoint, err = m.MountFn(m.VFS, m.MountPoint, &m.MountOpt)
@@ -410,6 +424,7 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 	if actualMountpoint != "" {
 		m.MountPoint = actualMountpoint
 	}
+	m.mountID = mountID(m.MountPoint)
 	m.MountedOn = time.Now()
 	return nil, nil
 }
@@ -418,27 +433,34 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 func (m *MountPoint) Wait() error {
 	// Unmount on exit
 	var finaliseOnce sync.Once
-	finalise := func() {
+	finalise := func(ended bool) {
 		finaliseOnce.Do(func() {
 			defer m.shutdownVFS()
 			// Unmount only if directory was mounted by rclone, e.g. don't unmount autofs hooks.
-			if err := CheckMountReady(m.MountPoint); err != nil {
+			if !isMounted(m.MountPoint, m.mountID, ended) {
 				fs.Debugf(m.MountPoint, "Unmounted externally. Just exit now.")
 				return
 			}
-			if err := m.Unmount(); err != nil {
-				fs.Errorf(m.MountPoint, "Failed to unmount: %v", err)
-			} else {
+			err := m.Unmount()
+			if err == nil {
 				fs.Logf(m.MountPoint, "Unmounted rclone mount")
+				return
 			}
+			// Nobody serves the mount any more, and left behind it would block
+			// the path.
+			if lazyErr := detachMount(m.MountPoint, m.mountID); lazyErr != nil {
+				fs.Errorf(m.MountPoint, "Failed to unmount: %v, and lazily: %v", err, lazyErr)
+				return
+			}
+			fs.Logf(m.MountPoint, "Unmounted rclone mount, which is still in use: files open in it give errors from now on")
 		})
 	}
-	fnHandle := atexit.Register(finalise)
+	fnHandle := atexit.Register(func() { finalise(false) })
 	defer atexit.Unregister(fnHandle)
 
 	err := <-m.ErrChan
 
-	finalise()
+	finalise(true)
 
 	if err != nil {
 		return fmt.Errorf("failed to umount FUSE fs: %w", err)
