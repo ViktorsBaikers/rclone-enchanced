@@ -103,6 +103,10 @@ the folder "backup" of this file was deleted on the server: restart rclone, then
 
 The file stays in the cache until you do one of the two.
 
+If the folder was moved away on the server and another folder has its name now,
+a file whose upload had begun is held, so that it replaces nothing there. A
+mount of crypt over TelDrive does not have this protection.
+
 ### Checksums
 
 TelDrive uses its own checksum, `teldrive`: BLAKE3 of every 16 MiB block of the

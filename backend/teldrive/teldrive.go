@@ -1450,6 +1450,9 @@ func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, d
 			ctx, cancel := rollbackContext(ctx)
 			defer cancel()
 			rollbackErr := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedSrc}, id)
+			if rollbackErr != nil {
+				f.logHalfMoved(srcLeaf, f.pathIn(srcDirectoryID, dstLeaf))
+			}
 			return errors.Join(fmt.Errorf("couldn't move file: %w", err), rollbackErr)
 		}
 		return nil
@@ -1464,9 +1467,28 @@ func (f *Fs) moveTo(ctx context.Context, id, srcLeaf, dstLeaf, srcDirectoryID, d
 		ctx, cancel := rollbackContext(ctx)
 		defer cancel()
 		rollbackErr := f.moveFileToParent(ctx, id, srcDirectoryID)
+		if rollbackErr != nil {
+			f.logHalfMoved(srcLeaf, f.pathIn(dstDirectoryID, srcLeaf))
+		}
 		return errors.Join(fmt.Errorf("move: failed rename: %w", err), rollbackErr)
 	}
 	return nil
+}
+
+// pathIn returns the path of leaf in the folder, from the top of the account.
+func (f *Fs) pathIn(directoryID, leaf string) string {
+	dir, ok := f.dirCache.GetInv(directoryID)
+	if !ok {
+		return fmt.Sprintf("%s in the folder with the ID %s", leaf, directoryID)
+	}
+	return path.Join(f.root, dir, leaf)
+}
+
+// logHalfMoved says where the entry leaf is after a move that failed in the
+// middle and could not be undone, as nothing keeps its place free any more.
+func (f *Fs) logHalfMoved(leaf string, at ...string) {
+	fs.Errorf(f, "%q was only moved halfway, and that could not be undone. It should now be at \"%s\". Move or rename it from there before another file is written with that name, or that file replaces it for good",
+		leaf, strings.Join(at, `" or "`))
 }
 
 // moveRollbackTimeout bounds the undoing of a move, which goes on after ctx
@@ -1505,6 +1527,7 @@ func (f *Fs) moveBothTaken(ctx context.Context, id, encodedSrc, encodedDst, srcD
 	renameErr := f.updateFileInformation(ctx, &api.UpdateFileInformation{Name: encodedSrc}, id)
 	err = fmt.Errorf("move through a temporary name failed: %w", err)
 	if rollbackErr := errors.Join(moveErr, renameErr); rollbackErr != nil {
+		f.logHalfMoved(f.opt.Enc.ToStandardName(encodedSrc), f.pathIn(srcDirectoryID, tempName), f.pathIn(dstDirectoryID, tempName))
 		return errors.Join(err, fmt.Errorf("rollback failed, the entry may be left as %q: %w", tempName, rollbackErr))
 	}
 	return err

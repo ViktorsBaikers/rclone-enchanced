@@ -103,6 +103,42 @@ func TestMoveBothNamesTakenRollbackLost(t *testing.T) {
 	s.requireFiles("dst/b/one", "src/b/two", "dst/a/three")
 }
 
+// The log says where a file is that was moved halfway, as nothing keeps its
+// place free any more.
+func TestMoveHalfwayIsLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before []string // besides src/a
+		fail   int      // the first change request that fails
+		left   string
+	}{
+		{"moved, not renamed", []string{"dst/other"}, 2, "dst/a"},
+		{"renamed, not moved", []string{"dst/a"}, 2, "src/b"},
+		{"temporary name", []string{"src/b", "dst/a"}, 3, "src/.rclone-move-ID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b3CaptureLogs(t)
+			ctx := moveContext(t)
+			s := newMoveServer(t, append(tc.before, "src/a")...)
+			f := s.remote(ctx, "")
+			src, err := f.NewObject(ctx, "src/a")
+			require.NoError(t, err)
+			s.setOutcome(func(change int) moveOutcome {
+				if change >= tc.fail {
+					return moveFailed
+				}
+				return moveWorks
+			})
+			_, err = f.Move(ctx, src, "dst/b")
+			require.Error(t, err)
+			left := strings.Replace(tc.left, "ID", src.(*Object).id, 1)
+			s.requireFiles(append(tc.before, left)...)
+			log := strings.ReplaceAll(b3LogSink.String(), `\"`, `"`)
+			assert.Contains(t, log, `"a" was only moved halfway, and that could not be undone. It should now be at "`+left+`"`)
+		})
+	}
+}
+
 // A file which was left under its temporary name in either folder is moved by
 // the next attempt, whether that looks the source up again or not.
 func TestMoveRetryFromTemporaryName(t *testing.T) {
