@@ -493,3 +493,28 @@ func graceWithSlowDownloader(t *testing.T, c *Cache, film *version) *Item {
 	closeHandle(t, c, item)
 	return item
 }
+
+// A program reads a film that was replaced on the remote. The mount renames the
+// file, which is the new version by then. The program does not get parts of it.
+func TestRenameWhileReplacedVersionIsRead(t *testing.T) {
+	const size = 8 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	var ci *fs.ConfigInfo
+	c.ctx, ci = fs.AddConfig(c.ctx)
+	ci.BufferSize, c.opt.ChunkSize = 64<<10, 64<<10
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size+1)
+	player := openVersion(t, c, c.HandleItem("film", 1, false), older)
+	assert.Equal(t, "a", readLetters(t, player, 4096))
+	older.gone.Store(true)
+	require.NoError(t, c.Rename("film", "other", newer))
+	buf := make([]byte, 4096)
+	_, err := player.ReadAt(buf, size/2)
+	assert.ErrorIs(t, err, fs.ErrorContentLost)
+	assert.NotContains(t, string(buf), "b")
+	closeHandle(t, c, player)
+	reader := c.HandleItem("other", 1, false)
+	reader, err = c.OpenHandle(reader, func() fs.Object { return newer }, func() (*Item, error) { return c.HandleItem("other", 1, false), nil })
+	require.NoError(t, err)
+	assert.Equal(t, "b", readLetters(t, reader, size+1))
+	closeHandle(t, c, reader)
+}

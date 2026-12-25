@@ -174,6 +174,7 @@ func (item *Item) _sourceEnd() (end int64, ok bool) {
 //
 // Call with the lock held.
 func (item *Item) _setObject(o fs.Object, moved bool) {
+	previous := item.o
 	item.o = o
 	if o == nil {
 		return
@@ -183,6 +184,9 @@ func (item *Item) _setObject(o fs.Object, moved bool) {
 		size, modTime, hash := splitFingerprint(item.info.Fingerprint)
 		newSize, newModTime, newHash := splitFingerprint(fingerprint)
 		if size != newSize || hash != "" && newHash != "" && hash != newHash {
+			if previous != nil && !item.info.Dirty {
+				item.o = previous // the handles go on with the version they have
+			}
 			return
 		}
 		if moved && !item.info.Dirty && (hash == "" || newHash == "") && modTime != newModTime {
