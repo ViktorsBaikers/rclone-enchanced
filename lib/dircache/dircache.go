@@ -29,6 +29,9 @@ type DirCache struct {
 	dirSeq      uint64            // moves on every directory or global bump
 	dirFloor    uint64            // fence of every directory absent from dirEpochs
 
+	findMu  sync.Mutex               // protects finding - leaf lock
+	finding map[string]chan struct{} // paths being looked up with pinRoot, closed afterwards
+
 	mu           sync.Mutex // protects the below
 	fs           DirCacher  // Interface to find and make directories
 	trueRootID   string     // ID of the absolute root
@@ -533,40 +536,94 @@ func SplitPath(path string) (directory, leaf string) {
 func (dc *DirCache) FindDir(ctx context.Context, path string, create bool) (pathID string, err error) {
 	epoch := dc.NamespaceEpoch()
 	dc.mu.Lock()
-	defer dc.mu.Unlock()
 	err = dc._findRoot(ctx, create, epoch)
+	rootID := dc.rootID
 	if err != nil {
+		dc.mu.Unlock()
 		return "", err
 	}
-	return dc._findDir(ctx, path, create, epoch)
+	if dc.pinRoot {
+		// The epoch refuses a lookup crossed by a change of the root, so one
+		// slow folder need not hold up the lookups of all others.
+		dc.mu.Unlock()
+	} else {
+		defer dc.mu.Unlock()
+	}
+	return dc.findDir(ctx, rootID, path, create, epoch)
 }
 
-// Unlocked findDir
+// lookupPath begins the lookup of path, one at a time. Call done after it.
+func (dc *DirCache) lookupPath(ctx context.Context, path string) (done func(), err error) {
+	for {
+		dc.findMu.Lock()
+		busy, ok := dc.finding[path]
+		if !ok {
+			busy = make(chan struct{})
+			if dc.finding == nil {
+				dc.finding = make(map[string]chan struct{})
+			}
+			dc.finding[path] = busy
+		}
+		dc.findMu.Unlock()
+		if !ok {
+			return func() {
+				dc.findMu.Lock()
+				delete(dc.finding, path)
+				dc.findMu.Unlock()
+				close(busy)
+			}, nil
+		}
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// getAtEpoch returns the cached ID of path unless the namespace has changed.
+func (dc *DirCache) getAtEpoch(path string, epoch uint64) (pathID string, ok bool, err error) {
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	if dc.epoch != epoch {
+		return "", false, ErrNamespaceChanged
+	}
+	pathID, ok = dc.cache[path]
+	return pathID, ok, nil
+}
+
+// findDir is FindDir below the root rootID, which was found.
 //
-// Call with a lock on mu
-func (dc *DirCache) _findDir(ctx context.Context, path string, create bool, epoch uint64) (pathID string, err error) {
+// Call with a lock on mu unless pinRoot is set.
+func (dc *DirCache) findDir(ctx context.Context, rootID, path string, create bool, epoch uint64) (pathID string, err error) {
 	// If it is the root, then return it
 	if path == "" {
-		return dc.rootID, dc.CheckNamespace(epoch)
+		return rootID, dc.CheckNamespace(epoch)
 	}
 
 	// If it is in the cache then return it
-	dc.cacheMu.RLock()
-	pathID, ok := dc.cache[path]
-	current := dc.epoch == epoch
-	dc.cacheMu.RUnlock()
-	if !current {
-		return "", ErrNamespaceChanged
+	pathID, ok, err := dc.getAtEpoch(path, epoch)
+	if err != nil || ok {
+		return pathID, err
 	}
-	if ok {
-		return pathID, nil
+	if dc.pinRoot {
+		// A lookup holds its path and waits for the parent, never the reverse.
+		done, err := dc.lookupPath(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		pathID, ok, err = dc.getAtEpoch(path, epoch)
+		if err != nil || ok {
+			return pathID, err
+		}
 	}
 
 	// Split the path into directory, leaf
 	directory, leaf := SplitPath(path)
 
 	// Recurse and find pathID for parent directory
-	parentPathID, err := dc._findDir(ctx, directory, create, epoch)
+	parentPathID, err := dc.findDir(ctx, rootID, directory, create, epoch)
 	if err != nil {
 		return "", err
 
@@ -650,7 +707,7 @@ func (dc *DirCache) _findRoot(ctx context.Context, create bool, epoch uint64) er
 	if create {
 		dc.forgetAboveRoot()
 	}
-	rootID, err := dc._findDir(ctx, dc.root, create, epoch)
+	rootID, err := dc.findDir(ctx, dc.rootID, dc.root, create, epoch)
 	if err != nil {
 		return err
 	}
@@ -732,7 +789,7 @@ func (dc *DirCache) RootParentID(ctx context.Context, create bool) (ID string, e
 		if create {
 			dc.forgetAboveRoot()
 		}
-		rootParentID, err := dc._findDir(ctx, rootParent, create, epoch)
+		rootParentID, err := dc.findDir(ctx, dc.rootID, rootParent, create, epoch)
 		if err != nil {
 			return "", err
 		}

@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"context"
 	"errors"
 	"path"
 	"strings"
@@ -9,7 +10,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/list"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
@@ -155,11 +156,13 @@ func (n *dirNamespace) removes(d *Dir, path string, entry fs.DirEntry) (done fun
 	}
 }
 
+// dirRead is a listing of the directory at path.
 type dirRead struct {
-	path  string
-	epoch uint64
-	done  chan struct{}
-	err   error
+	path    string
+	epoch   uint64
+	started time.Time
+	done    chan struct{}
+	err     error // set before done is closed
 }
 
 var errRootMissing = errors.New("root folder of the mount is missing on the server")
@@ -197,6 +200,51 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 		}
 	}
 	return true
+}
+
+// listOutage is how long the listing of a folder waits for a server that is
+// away. It is checked after each try, which takes longer if many folders wait.
+// Plex takes a folder with an error for an empty one and deletes its films from
+// the library.
+const listOutage = 2 * time.Minute
+
+// _readDirWait is _readDirRetry, which outlasts an outage of the server. The end
+// of ctx counts only after the first failure: a mount ends ctx for every signal
+// that the reader gets, and a reader may take that for the end of the folder.
+// Call with d.mu held; it is released while it waits.
+func (d *Dir) _readDirWait(ctx context.Context) error {
+	start := time.Now()
+	err := d._readDirRetry(d.vfs.ctx)
+	away := err != nil && serverIsAway(err)
+	// After an outage the events of that time can cross several listings.
+	for away && err != nil && (serverIsAway(err) || dirReadInvalidated(err)) && time.Since(start) < listOutage {
+		fs.Debugf(d.path, "Server is or was away, waiting to list the folder: %v", err)
+		d.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-d.vfs.ctx.Done():
+		case <-time.After(time.Second):
+		}
+		d.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.vfs.ctx.Err() != nil {
+			return err
+		}
+		err = d._readDirRetry(ctx)
+	}
+	return err
+}
+
+// serverIsAway reports whether the server or a proxy before it gave no answer,
+// rather than one about the folder.
+func serverIsAway(err error) bool {
+	var answer interface{ ServerIsAway() bool }
+	if errors.As(err, &answer) {
+		return answer.ServerIsAway()
+	}
+	return !dirReadInvalidated(err) && fserrors.ShouldRetry(err)
 }
 
 // refreshStartLimit is how long a refresh at the start waits for the first
@@ -300,10 +348,10 @@ func (d *Dir) refresh(read func() error) error {
 // _readDirRetry reads the directory, repeating a read crossed by a namespace
 // event at most maxDirReadRetries times in all. Call with d.mu held; it is
 // released during a delay, never after a successful read.
-func (d *Dir) _readDirRetry() error {
+func (d *Dir) _readDirRetry(ctx context.Context) error {
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
-		err := d._readDir()
+		err := d._readDir(ctx)
 		if err == nil {
 			return nil
 		}
@@ -347,6 +395,18 @@ func (d *Dir) _readState(when time.Time) (age time.Duration, stale bool, epoch u
 	return
 }
 
+// _expire makes the next reader ask the remote again, also if a listing is under
+// way, which may be older than what the caller knows. Call with d.mu held.
+func (d *Dir) _expire() {
+	d.read, d.expired = time.Time{}, time.Now()
+}
+
+// _joinable reports whether a new reader may use the unfinished listing r. Call
+// with d.mu held.
+func (d *Dir) _joinable(r *dirRead) bool {
+	return r.path == d.path && !d.expired.After(r.started) && (d.vfs.namespace == nil || d.vfs.namespace._joinable(r, d.path))
+}
+
 // _joinable reports whether an unfinished read of dir is not crossed by any
 // change so far. Call with Dir.mu held.
 func (n *dirNamespace) _joinable(r *dirRead, dir string) bool {
@@ -356,31 +416,42 @@ func (n *dirNamespace) _joinable(r *dirRead, dir string) bool {
 }
 
 // _beginReadPublication keeps a partially merged listing stale if an event wins the race.
-// when is the time at which the read started.
-func (d *Dir) _beginReadPublication(when time.Time, epoch uint64) error {
+// when is the time at which the read started. A read overtaken by a later one is
+// not to be merged.
+func (d *Dir) _beginReadPublication(when time.Time, epoch uint64) (overtaken bool, err error) {
 	if d.forgot.After(when) {
-		return errDirReadInvalidated
+		return false, errDirReadInvalidated
 	}
+	overtaken = d.merged != nil && when.Before(d.merged.started)
 	if n := d.vfs.namespace; n != nil {
 		n.mu.Lock()
 		if n._crossed(d.path, epoch) {
 			n.mu.Unlock()
-			return errDirReadInvalidated
+			return false, errDirReadInvalidated
 		}
-		if n.listed[d.path] == d.inode {
+		if n.listed[d.path] == d.inode && !overtaken {
 			delete(n.listed, d.path)
 		}
 		n.mu.Unlock()
 	}
-	d.read = time.Time{}
-	return nil
+	if !overtaken {
+		d.read = time.Time{}
+	}
+	return overtaken, nil
 }
 
-// _publishRead commits freshness only if no change since epoch covers this directory.
-func (d *Dir) _publishRead(when time.Time, epoch uint64) error {
+// _publishRead commits freshness as of when only if no change since the start of
+// read covers this directory. If somebody asked to read again meanwhile, the
+// readers of read get its entries and the next one asks again.
+func (d *Dir) _publishRead(read *dirRead, when time.Time) error {
+	d.merged = read
+	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+	if d.expired.After(read.started) {
+		return nil
+	}
 	if n := d.vfs.namespace; n != nil {
 		n.mu.Lock()
-		if n._crossed(d.path, epoch) {
+		if n._crossed(d.path, read.epoch) {
 			n.mu.Unlock()
 			return errDirReadInvalidated
 		}
@@ -390,7 +461,6 @@ func (d *Dir) _publishRead(when time.Time, epoch uint64) error {
 	} else {
 		d.read = when
 	}
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
 	return nil
 }
 
@@ -422,14 +492,6 @@ func (d *Dir) _ownChange(leaf string) {
 		d.own = make(map[string]time.Time)
 	}
 	d.own[leaf] = time.Now()
-}
-
-func (d *Dir) _listSorted(dirPath string) (fs.DirEntries, error) {
-	if d.vfs.namespace != nil {
-		d.mu.Unlock()
-		defer d.mu.Lock()
-	}
-	return list.DirSorted(d.vfs.ctx, d.f, false, dirPath)
 }
 
 // _localStatLocked resolves a locally held pending node when the origin cannot

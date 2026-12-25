@@ -48,6 +48,8 @@ type File struct {
 
 	muRW sync.Mutex // synchronize RWFileHandle.openPending(), RWFileHandle.close() and File.Remove
 
+	applyMu sync.Mutex // held during a request to set the time - take it before Dir.mu and mu
+
 	mu               sync.RWMutex                    // protects the following
 	d                *Dir                            // parent directory
 	dPath            string                          // path of parent directory. NB dir rename means all Files are flushed
@@ -698,42 +700,70 @@ func (f *File) SetModTime(modTime time.Time) error {
 }
 
 // Apply a pending mod time
-// Call with the mutex held
+//
+// Call with the mutex held. It is released during the request, as a listing of
+// the directory needs it. The time stays pending until the request has ended.
 func (f *File) _applyPendingModTime() error {
 	if f.pendingModTime.IsZero() || f.gone {
 		return nil
 	}
-	defer func() { f.pendingModTime = time.Time{} }()
+	f.mu.Unlock()
+	f.applyMu.Lock()
+	defer f.applyMu.Unlock()
+	f.mu.Lock()
+	for {
+		if f.pendingModTime.IsZero() || f.gone {
+			return nil
+		}
+		o, modTime, d, leaf := f.o, f.pendingModTime, f.d, f.leaf
+		if o == nil {
+			f.pendingModTime = time.Time{}
+			return errors.New("cannot apply ModTime, file object is not available")
+		}
 
-	if f.o == nil {
-		return errors.New("cannot apply ModTime, file object is not available")
-	}
+		dt := modTime.Sub(o.ModTime(f.ctx))
+		modifyWindow := o.Fs().Precision()
+		if dt < modifyWindow && dt > -modifyWindow {
+			fs.Debugf(o, "Not setting pending mod time %v as it is already set", modTime)
+			f.pendingModTime = time.Time{}
+			return nil
+		}
 
-	dt := f.pendingModTime.Sub(f.o.ModTime(f.ctx))
-	modifyWindow := f.o.Fs().Precision()
-	if dt < modifyWindow && dt > -modifyWindow {
-		fs.Debugf(f.o, "Not setting pending mod time %v as it is already set", f.pendingModTime)
+		// set the time of the object
+		f.mu.Unlock()
+		err := o.SetModTime(f.ctx, modTime)
+		// A listing from before the request must not come between this and f.mu.
+		d.mu.Lock()
+		if err == nil {
+			d._ownChange(leaf)
+		}
+		f.mu.Lock()
+		d.mu.Unlock()
+		if f.gone {
+			return nil
+		}
+		if err == nil && (f.o != o || !f.pendingModTime.Equal(modTime)) {
+			continue // replaced or set again meanwhile
+		}
+		if f.pendingModTime.Equal(modTime) {
+			f.pendingModTime = time.Time{}
+		}
+		switch err {
+		case nil:
+			fs.Debugf(o, "Applied pending mod time %v OK", modTime)
+			// The cache fingerprint predates the new modtime, so refresh
+			// it or the next open discards the cached data as stale.
+			if f.d.vfs.cache != nil && f.d.vfs.cache.Exists(f._cachePath()) {
+				f.d.vfs.cache.SetModTime(f._cachePath(), modTime)
+			}
+		case fs.ErrorCantSetModTime, fs.ErrorCantSetModTimeWithoutDelete:
+			// do nothing, in order to not break "touch somefile" if it exists already
+		default:
+			fs.Errorf(o, "Failed to apply pending mod time %v: %v", modTime, err)
+			return err
+		}
 		return nil
 	}
-
-	// set the time of the object
-	err := f.o.SetModTime(f.ctx, f.pendingModTime)
-	switch err {
-	case nil:
-		fs.Debugf(f.o, "Applied pending mod time %v OK", f.pendingModTime)
-		// The cache fingerprint predates the new modtime, so refresh
-		// it or the next open discards the cached data as stale.
-		if f.d.vfs.cache != nil && f.d.vfs.cache.Exists(f._cachePath()) {
-			f.d.vfs.cache.SetModTime(f._cachePath(), f.pendingModTime)
-		}
-	case fs.ErrorCantSetModTime, fs.ErrorCantSetModTimeWithoutDelete:
-		// do nothing, in order to not break "touch somefile" if it exists already
-	default:
-		fs.Errorf(f.o, "Failed to apply pending mod time %v: %v", f.pendingModTime, err)
-		return err
-	}
-
-	return nil
 }
 
 // Apply a pending mod time

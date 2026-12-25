@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -105,7 +106,10 @@ var _ fusefs.HandleReadDirAller = (*Dir)(nil)
 func (d *Dir) ReadDirAll(ctx context.Context) (dirents []fuse.Dirent, err error) {
 	itemsRead := -1
 	defer log.Trace(d, "")("item=%d, err=%v", &itemsRead, &err)
-	items, err := d.Dir.ReadDirAll()
+	items, err := d.Dir.ReadDirAllContext(ctx)
+	if err != nil && errors.Is(err, ctx.Err()) {
+		return nil, ctx.Err() // the library answers EINTR
+	}
 	if err != nil {
 		return nil, translateError(err)
 	}

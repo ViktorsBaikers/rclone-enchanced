@@ -276,6 +276,7 @@ type Fs struct {
 	openPacer *fs.Pacer // Split for each content open: only connections and the rate of repeats are shared
 	partPacer *fs.Pacer // Rate limiter for upload part bodies and their origin probe
 	partSlots *partSlots
+	outage    *outage
 }
 
 // Object represents an teldrive object
@@ -351,6 +352,9 @@ func (e *apiError) Error() string {
 	if e == nil {
 		return "TelDrive API error"
 	}
+	if e.foreignMissing() {
+		return fmt.Sprintf("TelDrive API error %d (%s)", e.StatusCode, foreignCause)
+	}
 	if e.Code != "" && e.Message != "" {
 		return fmt.Sprintf("TelDrive API error %d (%s): %s", e.StatusCode, e.Code, e.Message)
 	}
@@ -360,11 +364,26 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("TelDrive API error %d", e.StatusCode)
 }
 
+// foreignCause is the likely cause of an answer that foreignMissing reports.
+const foreignCause = "not from TelDrive but from a proxy before it, or api_host is wrong"
+
 // foreignMissing reports a 404 or 410 without TelDrive's error.code. A proxy
 // can send one while TelDrive restarts, so it does not prove that a file or
 // folder is missing.
 func (e *apiError) foreignMissing() bool {
 	return e.Code == "" && (e.StatusCode == http.StatusNotFound || e.StatusCode == http.StatusGone)
+}
+
+// ServerIsAway reports whether TelDrive did not answer: it or a proxy before it
+// says that it is not there for now. Some proxies say that with a 404.
+func (e *apiError) ServerIsAway() bool {
+	switch e.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	case http.StatusNotFound:
+		return e.foreignMissing()
+	}
+	return false
 }
 
 func (e *apiError) Unwrap() error {
@@ -487,6 +506,47 @@ func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, err
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
 }
 
+// outageNotice is how long the server must be away before the log tells of it.
+const outageNotice = 3 * time.Second
+
+// outage is a time in which the server answers no listing.
+type outage struct {
+	mu          sync.Mutex
+	since, last time.Time // first and last error, zero while the server answers
+	logged      bool
+}
+
+// noteOutage logs the begin and the end of an outage, given the error of each
+// try to list a folder. Tries and not listings, as with many waiting folders it
+// takes minutes until the first listing fails.
+func (f *Fs) noteOutage(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	away := fserrors.ShouldRetry(err)
+	if status, ok := errors.AsType[*apiError](err); ok {
+		away = status.ServerIsAway()
+	}
+	now, o := time.Now(), f.outage
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !away {
+		if o.logged {
+			fs.Logf(f, "TelDrive answers again, %v after the first error", now.Sub(o.since).Round(time.Second))
+		}
+		o.since, o.logged = time.Time{}, false
+		return
+	}
+	if o.since.IsZero() || !o.logged && now.Sub(o.last) > time.Minute {
+		o.since = now
+	}
+	o.last = now
+	if !o.logged && now.Sub(o.since) >= outageNotice {
+		o.logged = true
+		fs.Logf(f, "TelDrive cannot be reached, listings of a mount wait for it for about 2 minutes, longer if many folders wait: %s", logCause(err))
+	}
+}
+
 // deleteOnce sends a request that removes an entry. After an attempt that may
 // have reached the server, a missing entry means that the attempt worked.
 func (f *Fs) deleteOnce(ctx context.Context, opts *rest.Opts) error {
@@ -603,6 +663,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
 		moves:     new(sync.Map),
 		partSlots: new(partSlots),
+		outage:    new(outage),
 	}
 
 	f.root = strings.Trim(root, "/")
@@ -667,9 +728,12 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		tempF.dirCache = dircache.NewPinned(newRoot, rootID, &tempF)
 		tempF.root = newRoot
 		err = tempF.dirCache.FindRoot(ctx, false)
-		if err != nil {
-			// No root so return old f
+		if errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorIsFile) {
+			// No root, or a path below a file, so return old f
 			return f, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 		_, err := tempF.NewObject(ctx, remote)
 		if err != nil {
@@ -695,6 +759,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 type filePages struct {
 	f          *Fs
 	parameters url.Values
+	pacer      *pacer.Pacer
 	lookup     bool            // the parameters hold a name, which errors must not show
 	asked      map[string]bool // the cursors of the pages read so far
 }
@@ -706,9 +771,12 @@ type filePages struct {
 func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, err error) {
 	opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/files", Parameters: p.parameters}
 	var page api.ReadMetadataResponse
-	err = p.f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+	err = p.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		page = api.ReadMetadataResponse{}
 		resp, err := p.f.srv.CallJSON(ctx, &opts, nil, &page)
+		if !p.lookup {
+			p.f.noteOutage(ctx, err)
+		}
 		retry, err := shouldRetry(ctx, resp, err)
 		if err != nil && p.lookup {
 			err = &lookupError{cause: err}
@@ -749,7 +817,7 @@ func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, 
 func (f *Fs) listPages(directoryID string, limit int64) *filePages {
 	parameters := url.Values{"limit": []string{strconv.FormatInt(limit, 10)}}
 	setParentParameter(parameters, directoryID)
-	return &filePages{f: f, parameters: parameters}
+	return &filePages{f: f, parameters: parameters, pacer: f.pacer.Split(directoryID)}
 }
 
 // countUnknown reports the n entries which a listing of dir leaves out as this
@@ -1283,7 +1351,7 @@ func (e *lookupError) Unwrap() error {
 func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInfo, error) {
 	encodedLeaf := f.opt.Enc.FromStandardName(leaf)
 	pages := f.listPages(pathID, 200)
-	pages.lookup = true
+	pages.lookup, pages.pacer = true, f.pacer.Pacer
 	// K1: name needs parentId or path (else 422) and 1..255 bytes; servers without the filter ignore it, so keep the exact compare and cursor loop.
 	if encodedLeaf != "" && len(encodedLeaf) <= 255 {
 		pages.parameters.Set("name", encodedLeaf)
@@ -2574,7 +2642,9 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	if err != nil {
 		return fmt.Errorf("couldn't update mod time: %w", err)
 	}
+	o.mu.Lock()
 	o.modTime = modTime
+	o.mu.Unlock()
 	return nil
 }
 

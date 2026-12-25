@@ -3,14 +3,17 @@ package teldrive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -50,6 +53,8 @@ func TestProxy404IsTemporary(t *testing.T) {
 		"hash":   func(ctx context.Context, _ *Fs, o *Object) error { _, err := o.Hash(ctx, telDriveHash); return err },
 		"remove": func(ctx context.Context, _ *Fs, o *Object) error { return o.Remove(ctx) },
 		"rmdir":  func(ctx context.Context, f *Fs, _ *Object) error { return f.Rmdir(ctx, "dir/empty") },
+		"purge":  func(ctx context.Context, f *Fs, _ *Object) error { return f.Purge(ctx, "dir") },
+		"mkdir":  func(ctx context.Context, f *Fs, _ *Object) error { return f.Mkdir(ctx, "dir/empty") },
 		"move": func(ctx context.Context, f *Fs, _ *Object) error {
 			return f.moveTo(ctx, "file-id", "file", "file", "dir-id", "other-id")
 		},
@@ -109,6 +114,10 @@ func TestProxy404IsTemporary(t *testing.T) {
 				require.Error(t, err)
 				assert.NotErrorIs(t, err, fs.ErrorObjectNotFound)
 				assert.NotErrorIs(t, err, fs.ErrorDirNotFound)
+				assert.ErrorContains(t, err, "a proxy before it")
+				apiErr, ok := errors.AsType[*apiError](err)
+				require.True(t, ok)
+				assert.Equal(t, kind != "gone", apiErr.ServerIsAway(), "a listing waits")
 				assert.EqualValues(t, fs.GetConfig(t.Context()).LowLevelRetries, requests.Load())
 			})
 		}
@@ -127,7 +136,44 @@ func TestTelDrive404IsMissing(t *testing.T) {
 	_, err := o.fs.getFileShares(t.Context(), "file-id")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 	assert.NoError(t, (&objectChunkWriter{o: o, uploadInfo: &uploadInfo{uploadID: "upload"}}).Abort(t.Context()))
-	assert.EqualValues(t, 3, requests.Load())
+	_, err = o.fs.findObject(t.Context(), "dir-id", "file")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	apiErr, ok := errors.AsType[*apiError](err)
+	require.True(t, ok)
+	assert.False(t, apiErr.ServerIsAway())
+	assert.NotContains(t, err.Error(), "proxy")
+	assert.EqualValues(t, 4, requests.Load())
+}
+
+// Without an answer about the folders above it, a path is not known to be a
+// folder: commands would report the file there as missing.
+func TestNewFsReportsFailedLookup(t *testing.T) {
+	for name, reply := range map[string]http.HandlerFunc{
+		"proxy":   http.NotFound,
+		"away":    func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
+		"missing": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"items":[]}`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/me" {
+					_, _ = io.WriteString(w, `{"userId":1}`)
+					return
+				}
+				reply(w, r)
+			}))
+			defer server.Close()
+			ctx, ci := fs.AddConfig(t.Context())
+			ci.LowLevelRetries = 1
+			f, err := NewFs(ctx, "lookup", "a/b/film", configmap.Simple{"api_host": server.URL, "api_key": "test"})
+			if name == "missing" {
+				require.NoError(t, err)
+				require.NotNil(t, f)
+				return
+			}
+			_, ok := errors.AsType[*apiError](err)
+			require.True(t, ok, err)
+		})
+	}
 }
 
 // An older server has no guarded upload route and answers a plain 404 or 405.

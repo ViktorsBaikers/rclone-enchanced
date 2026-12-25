@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,6 +64,9 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 			return true
 		}
 		switch {
+		case r.URL.Path == "/api/v1/files" && r.URL.Query().Get("parentId") == findParent:
+			x.bads.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
 		case r.URL.Path == "/api/v1/files":
 			if !throttled("list", x.lists.Add(1)) {
 				_, _ = io.WriteString(w, `{"items":[]}`)
@@ -103,6 +108,7 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 	ctx := context.Background()
 	f := &Fs{
 		partSlots: new(partSlots),
+		outage:    new(outage),
 		opt:       Options{HashEnabled: true, ChunkSize: defaultChunkSize, PageSize: 100},
 		pacer:     fs.NewPacer(ctx, newNamespaceCalculator()),
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
@@ -419,4 +425,84 @@ func TestNamespacePacerOnlyWaitsAfterFailures(t *testing.T) {
 	assert.Equal(t, 2*time.Second, now.gaps[len(now.gaps)-1])
 	assert.Greater(t, now.after, 5*time.Second)
 	assert.GreaterOrEqual(t, now.burst, 100*time.Millisecond)
+}
+
+// The server fails for one folder: the readers of all others do not wait for
+// the retries.
+func TestFailingFolderDoesNotSlowOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := newPacerFixture(t, throttle{})
+		list := func(id string) error {
+			_, _, err := x.o.fs.listPages(id, 100).next(x.ctx)
+			return err
+		}
+		var broken sync.WaitGroup
+		for range 5 {
+			broken.Go(func() { assert.Error(t, list(findParent)) })
+		}
+		start := time.Now()
+		for time.Since(start) < 3*time.Second {
+			before := time.Now()
+			require.NoError(t, list(rootID))
+			require.Less(t, time.Since(before), 50*time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
+		}
+		broken.Wait()
+		took := time.Since(start)
+		require.Less(t, took, time.Minute)
+		require.LessOrEqual(t, x.bads.Load(), int32(5+took/(100*time.Millisecond)+1), "retries are limited together")
+	})
+}
+
+// The log tells of an outage once, however many folders wait for the server.
+func TestOutageLoggedOnce(t *testing.T) {
+	const folders = 300
+	for name, tc := range map[string]struct {
+		status, folders int
+		body            string
+		away            time.Duration
+		lines           int
+	}{
+		"away":            {http.StatusServiceUnavailable, folders, "", time.Minute, 2},
+		"proxy":           {http.StatusNotFound, folders, "404 page not found", time.Minute, 2},
+		"one folder":      {http.StatusBadGateway, 1, "", time.Minute, 2},
+		"blip":            {http.StatusServiceUnavailable, folders, "", time.Second, 0},
+		"TelDrive itself": {http.StatusInternalServerError, folders, "", time.Minute, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := b3CaptureLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				x := newPacerFixture(t, throttle{})
+				f, start := x.o.fs, time.Now()
+				f.srv = rest.NewClient(&http.Client{Transport: uploadTestTransport(func(r *http.Request) (*http.Response, error) {
+					status, body := tc.status, tc.body
+					if time.Since(start) >= tc.away {
+						status, body = http.StatusOK, `{"items":[]}`
+					}
+					return &http.Response{StatusCode: status, Request: r, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}).SetRoot("http://teldrive.invalid").SetErrorHandler(errorHandler)
+				var waiting sync.WaitGroup
+				for i := range tc.folders {
+					waiting.Go(func() {
+						for {
+							if _, _, err := f.listPages(strconv.Itoa(i), 100).next(x.ctx); err == nil {
+								return
+							}
+							time.Sleep(time.Second)
+						}
+					})
+				}
+				waiting.Wait()
+			})
+			lines := slices.DeleteFunc(strings.Split(logs.String(), "\n"), func(line string) bool {
+				return !strings.Contains(line, "TelDrive cannot be reached") && !strings.Contains(line, "TelDrive answers again")
+			})
+			require.Len(t, lines, tc.lines)
+			if tc.lines == 2 {
+				assert.Contains(t, lines[0], "cannot be reached")
+				assert.Contains(t, lines[0], strconv.Itoa(tc.status))
+				assert.Contains(t, lines[1], "answers again, 1m")
+			}
+		})
+	}
 }

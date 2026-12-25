@@ -47,6 +47,7 @@ func newGuardedTestObject(t *testing.T, handler http.HandlerFunc) *Object {
 	ctx := context.Background()
 	f := &Fs{
 		partSlots: new(partSlots),
+		outage:    new(outage),
 		opt:       Options{HashEnabled: true, ChunkSize: defaultChunkSize, GuardedUpload: true},
 		pacer:     fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),
