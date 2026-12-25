@@ -2528,7 +2528,9 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	if err != nil {
 		return fmt.Errorf("couldn't update mod time: %w", err)
 	}
+	o.mu.Lock()
 	o.modTime = modTime
+	o.mu.Unlock()
 	return nil
 }
 
