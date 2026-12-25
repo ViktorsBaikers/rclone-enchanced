@@ -192,3 +192,33 @@ func TestDirRenameLeavesMovedDir(t *testing.T) {
 	assert.NotContains(t, b.(*Dir).items, "c")
 	b.(*Dir).mu.Unlock()
 }
+
+// A file whose time is set while its directory is forgotten and read again stays
+// visible.
+func TestSetModTimeWhileForgotten(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	node, err := v.Stat("a/f")
+	require.NoError(t, err)
+	listing, release := make(chan struct{}), make(chan struct{})
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "list" && remote == "a" {
+			close(listing)
+			<-release
+		}
+		return nil
+	}
+	v.root.ForgetAll()
+	listed := make(chan error)
+	go func() {
+		_, err := v.ReadDir("a")
+		listed <- err
+	}()
+	<-listing
+	require.NoError(t, node.SetModTime(t1))
+	f.hook = nil
+	close(release)
+	require.NoError(t, <-listed)
+	_, err = v.Stat("a/f")
+	assert.NoError(t, err)
+}

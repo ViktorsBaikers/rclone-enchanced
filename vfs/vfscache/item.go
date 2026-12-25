@@ -3028,9 +3028,9 @@ func (item *Item) ReadAt(b []byte, off int64) (n int, err error) {
 		if err == nil || err == io.EOF || errors.Is(err, fs.ErrorContentLost) { // the downloaders log that
 			break
 		}
-		fs.Errorf(item.name, "vfs cache: failed to _ensure cache %v", err)
+		fs.Errorf(item.GetName(), "vfs cache: failed to _ensure cache %v", err)
 		if !fserrors.IsErrNoSpace(err) && err.Error() != "no space left on device" {
-			fs.Debugf(item.name, "vfs cache: failed to _ensure cache %v is not out of space", err)
+			fs.Debugf(item.GetName(), "vfs cache: failed to _ensure cache %v is not out of space", err)
 			break
 		}
 		item.c.KickCleaner()
@@ -3039,7 +3039,7 @@ func (item *Item) ReadAt(b []byte, off int64) (n int, err error) {
 	}
 
 	if fserrors.IsErrNoSpace(err) {
-		fs.Errorf(item.name, "vfs cache: failed to _ensure cache after retries %v", err)
+		fs.Errorf(item.GetName(), "vfs cache: failed to _ensure cache after retries %v", err)
 	}
 
 	return n, err

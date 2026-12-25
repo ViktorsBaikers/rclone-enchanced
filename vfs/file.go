@@ -786,8 +786,10 @@ func (f *File) _applyPendingModTime() error {
 		err := o.SetModTime(f.ctx, modTime)
 		// A listing from before the request must not come between this and f.mu.
 		d.mu.Lock()
-		if err == nil {
+		if _, ok := d.items[leaf]; err == nil && ok {
 			d._ownChange(leaf)
+		} else if err == nil {
+			d.forgot = time.Now() // or the listing leaves out the name
 		}
 		f.mu.Lock()
 		d.mu.Unlock()
