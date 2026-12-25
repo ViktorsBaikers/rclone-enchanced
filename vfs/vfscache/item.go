@@ -535,7 +535,7 @@ func (item *Item) _logCutOff() {
 			missing += fmt.Sprintf(", bytes %d to %d are missing", part.R.Pos, part.R.End()-1)
 		}
 	}
-	deleted := ""
+	deleted := "; if the remote has a file with this name, deleting this one here also deletes that one"
 	if item.info.Fingerprint != "" {
 		missing += ", the remote keeps the version before it"
 		deleted = "; deleting it here also deletes the version on the remote"

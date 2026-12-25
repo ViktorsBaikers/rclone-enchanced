@@ -1041,7 +1041,13 @@ func TestCutOffEditIsNotSent(t *testing.T) {
 				_, err := item.WriteAt([]byte(test.text), test.pos)
 				require.NoError(t, err)
 			}
+			item.Flush()
+			killed := killImage(t)
 			require.NoError(t, item.Close(nil))
+			withImage(t, c, killed, func(c *Cache) {
+				item, _ := c.get("file")
+				assert.Equal(t, test.want == old, item.cutOffReason() != "")
+			})
 			if test.want == old {
 				time.Sleep(50 * time.Millisecond)
 				assert.NotEmpty(t, item.cutOffReason())
