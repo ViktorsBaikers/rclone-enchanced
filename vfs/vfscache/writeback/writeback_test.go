@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1309,11 +1310,18 @@ func TestWritebackLooksAgainAfterConflict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wb, cancel := newTestWriteBack(t)
 		defer cancel()
-		calls, err := 0, error(uploadConflictError{})
-		id := wb.Add(0, "conflict", 4, true, func(context.Context) error { calls++; return err })
+		var calls atomic.Int32
+		var gone atomic.Bool
+		id := wb.Add(0, "conflict", 4, true, func(context.Context) error {
+			calls.Add(1)
+			if gone.Load() {
+				return nil
+			}
+			return uploadConflictError{}
+		})
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		assert.Equal(t, 3, calls)
+		assert.EqualValues(t, 3, calls.Load())
 		for i := range 12 {
 			require.NotEmpty(t, wb.Held(id))
 			if i == 6 {
@@ -1321,13 +1329,13 @@ func TestWritebackLooksAgainAfterConflict(t *testing.T) {
 			}
 			time.Sleep(maxUploadDelay)
 			synctest.Wait()
-			assert.Equal(t, 4+i, calls)
+			assert.EqualValues(t, 4+i, calls.Load())
 		}
 		assert.Equal(t, 1, strings.Count(log.String(), "upload held"))
-		err = nil
+		gone.Store(true)
 		time.Sleep(maxUploadDelay)
 		synctest.Wait()
-		assert.Equal(t, 16, calls)
+		assert.EqualValues(t, 16, calls.Load())
 		assert.Empty(t, wb.Queue())
 	})
 }
