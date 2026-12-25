@@ -48,6 +48,7 @@ func moveRecordsTo(t *testing.T, image string) {
 		return
 	}
 	dir := filepath.Join(config.GetCacheDir(), "vfs")
+	inImage := map[string]bool{noData: true}
 	require.NoError(t, filepath.WalkDir(dir, func(osPath string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -56,6 +57,7 @@ func moveRecordsTo(t *testing.T, image string) {
 		require.NoError(t, err)
 		copied, err := dataID(filepath.Join(image, "vfs", strings.TrimPrefix(osPath, dir)))
 		require.NoError(t, err)
+		inImage[copied] = true
 		for _, record := range records {
 			body, err := os.ReadFile(record)
 			require.NoError(t, err)
@@ -71,6 +73,19 @@ func moveRecordsTo(t *testing.T, image string) {
 		}
 		return nil
 	}))
+	// The number of a file that is gone is free, so one of the image can have it.
+	for _, record := range records {
+		body, err := os.ReadFile(record)
+		require.NoError(t, err)
+		var info Info
+		require.NoError(t, json.Unmarshal(body, &info))
+		for field, id := range map[string]string{"MoveData": info.MoveData, "MoveOver": info.MoveOver} {
+			if _, stat, _ := strings.Cut(id, " "); !inImage[id] {
+				body = bytes.ReplaceAll(body, []byte(`"`+field+`": "`+id+`"`), []byte(`"`+field+`": "gone `+stat+`"`))
+			}
+		}
+		require.NoError(t, os.WriteFile(record, body, 0o600))
+	}
 }
 
 // copyDir copies the files of a directory with their times.
