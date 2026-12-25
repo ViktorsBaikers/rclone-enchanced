@@ -130,7 +130,7 @@ func TestItemDirty(t *testing.T) {
 	// Sync writeback so expect clean here
 	assert.Equal(t, false, item.IsDirty())
 
-	item.Dirty()
+	require.NoError(t, item.Dirty())
 
 	assert.Equal(t, true, item.IsDirty())
 	checkObject(t, r, "potato", "hello")

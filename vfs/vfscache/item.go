@@ -107,7 +107,8 @@ type Item struct {
 	changes           int64        // number of changes of the data
 	synced            int64        // of these, the number which is on the disk
 	syncErr           error        // the last failure to sync the data, for the next fsync of a program
-	savedInfo         *Info        // what the metadata on the disk is, if it was synced
+	savedInfo         *Info        // what the metadata of a changed file on the disk is
+	savedSynced       bool         // whether a power cut leaves savedInfo there
 	loadedInfo        *Info        // what it was at the start, until the first save
 	rangeSaves        int          // immediate saves of written ranges since the file was opened
 	saveTimer         *time.Timer  // pending save of written ranges
@@ -496,10 +497,10 @@ func (item *Item) _saveSynced(sync bool) (err error) {
 			return err
 		}
 	}
-	if !sync && item.info.Dirty && item.opens == 0 && (item._unsynced() || !item._isSaved()) {
+	if !sync && item.info.Dirty && item.opens == 0 && (item._unsynced() || !item._isSaved(true)) {
 		item.c.syncSoon(item)
 	}
-	if item._isSaved() {
+	if item._isSaved(sync) {
 		return nil
 	}
 	item._waitDisk()
@@ -551,7 +552,9 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 		if err = fsync(out); err != nil {
 			return "", fmt.Errorf("vfs cache item: failed to sync metadata: %w", err)
 		}
-	} else {
+	} else if item.fd == nil || info.Size > 0 || item._replacesRemote() {
+		// An open file without contents has none to lose, and each start can
+		// hold up all who create files until the file system has committed.
 		startWrite(out)
 	}
 	if err = out.Close(); err != nil {
@@ -566,20 +569,29 @@ func (item *Item) _writeInfoOnce(info Info, sync bool) (tmp string, err error) {
 func (item *Item) _noteSaved(synced bool) {
 	item.savedInfo, item.loadedInfo = nil, nil
 	item.savedRead = item.info.Rs.Size()
-	if synced && item.info.Dirty {
+	if item.info.Dirty {
 		info := item.info
 		info.Rs = slices.Clone(info.Rs)
-		item.savedInfo = &info
+		item.savedInfo, item.savedSynced = &info, synced
 	}
 }
 
 // _isSaved reports whether the metadata of a changed file is on the disk
-// already, so that opening and reading it costs no syncs. The access time does
-// not count, since the file does not expire.
+// already, and synced if that is asked for, so that opening and reading it
+// costs neither saves nor syncs. The access time does not count, since the file
+// does not expire.
 //
 // call with the lock held
-func (item *Item) _isSaved() bool {
-	return item.savedInfo != nil && item._equalsInfo(item.savedInfo)
+func (item *Item) _isSaved(synced bool) bool {
+	return item.savedInfo != nil && (item.savedSynced || !synced) && item._equalsInfo(item.savedInfo)
+}
+
+// _isNew reports whether there is nothing of the file yet, neither here nor on
+// the remote. Its first save can wait for its first change.
+//
+// call with the lock held
+func (item *Item) _isNew() bool {
+	return !item.info.Dirty && item.info.Size == 0 && len(item.info.Rs) == 0 && !item._replacesRemote() && !item._mustSync()
 }
 
 // _isUnchanged reports whether a file with changes from an earlier run is still
@@ -944,10 +956,12 @@ func (item *Item) Exists() bool {
 	return item._exists()
 }
 
-// _dirty marks the item as changed and needing writeback
+// _dirty marks the item as changed and needing writeback. It returns an error
+// only for a new file, which is not there then.
 //
 // call with lock held
-func (item *Item) _dirty() {
+func (item *Item) _dirty() error {
+	isNew := item._isNew()
 	item.info.ModTime = time.Now()
 	item.info.ATime = item.info.ModTime
 	save := !item.info.Dirty
@@ -955,7 +969,10 @@ func (item *Item) _dirty() {
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to persist dirty marker: %v", err)
 	} else if begin {
-		if err := item._finishWrite(begin, true); err != nil {
+		if err := item._finishWrite(begin, true); err != nil && isNew {
+			item.modified, item.info.Dirty = false, false
+			return err
+		} else if err != nil {
 			fs.Errorf(item.name, "vfs cache: failed to save upload generation: %v", err)
 		}
 		save = false // the generation save was already attempted
@@ -966,15 +983,17 @@ func (item *Item) _dirty() {
 			fs.Errorf(item.name, "vfs cache: failed to save item info: %v", err)
 		}
 	}
+	return nil
 }
 
-// Dirty marks the item as changed and needing writeback
-func (item *Item) Dirty() {
+// Dirty marks the item as changed and needing writeback. It returns an error if
+// a new file could not be created.
+func (item *Item) Dirty() error {
 	item.preAccess()
 	defer item.postAccess()
 	item.mu.Lock()
-	item._dirty()
-	item.mu.Unlock()
+	defer item.mu.Unlock()
+	return item._dirty()
 }
 
 // IsDirty returns true if the item data is dirty
@@ -1007,6 +1026,9 @@ func (item *Item) _createFile(osPath string) (err error) {
 	}
 	item.fd = fd
 
+	if item._isNew() {
+		return nil
+	}
 	err = item._saveUnchanged()
 	if err != nil {
 		closeErr := item.fd.Close()
