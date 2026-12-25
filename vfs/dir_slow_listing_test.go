@@ -204,3 +204,48 @@ func TestListingDuringTreeRefresh(t *testing.T) {
 		require.EqualValues(t, 1, f.lists.Load(), "requests")
 	})
 }
+
+// What the mount changes in a folder during its listing is not undone by the
+// older answer.
+func TestOwnChangeDuringListing(t *testing.T) {
+	eachSlowVFS(t, func(t *testing.T, r *fstest.Run, f *slowListFs, v *VFS) {
+		for _, name := range []string{"p/slow/deleted", "p/slow/moved"} {
+			r.WriteObject(context.Background(), name, "x", t1)
+		}
+		require.Equal(t, []string{"deleted", "moved", "old"}, slowNames(t, v))
+		slow := v.root.cachedDir("p/slow")
+		slow.invalidateDir("p/slow")
+		taken := make(chan chan struct{}, 20)
+		f.taken.Store(&taken)
+		readers := make(chan []string, 2)
+		for range cap(readers) {
+			go func() { readers <- slowNames(t, v) }()
+		}
+		release := <-taken
+		f.taken.Store(nil)
+
+		slow.mu.Lock()
+		deleted := slow.items["deleted"]
+		slow.mu.Unlock()
+		inTime(t, "delete", deleted.Remove)
+		node, err := v.Stat("p/next")
+		require.NoError(t, err)
+		next := node.(*Dir)
+		inTime(t, "rename in", func() error { return next.Rename("file", "in", slow) })
+		// These look up a name in the folder, so they wait for its listing.
+		later := make(chan error, 2)
+		go func() { later <- slow.Rename("moved", "away", next) }()
+		go func() { _, err := slow.Mkdir("dir"); later <- err }()
+		close(release)
+		for range cap(readers) {
+			names := <-readers
+			require.NotContains(t, names, "deleted")
+			require.Contains(t, names, "in")
+		}
+		for range cap(later) {
+			require.NoError(t, <-later)
+		}
+		want := []string{"dir", "in", "old"}
+		require.Equal(t, want, slowNames(t, v))
+	})
+}
