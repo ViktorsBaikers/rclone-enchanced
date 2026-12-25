@@ -1,9 +1,11 @@
 package vfscache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/ranges"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
 )
 
 type reloadRetryKey struct{}
@@ -54,12 +57,13 @@ func (item *Item) lookupFailed(ctx context.Context, lookupErr error) (proceed bo
 		}
 	}
 	// A separate handle: the real upload is queued under item.writeBackID once the lookup succeeds.
-	item.c.writeback.Add(0, name, size, true, func(ctx context.Context) error {
+	id := item.c.writeback.Add(0, name, size, true, func(ctx context.Context) error {
 		if !item.IsDirty() {
 			return nil
 		}
 		return item.reload(context.WithValue(ctx, reloadRetryKey{}, true))
 	})
+	item.queueFromChange(id)
 	return false, nil
 }
 
@@ -155,6 +159,14 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 //
 // Call with the lock held. It may unlock.
 func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
+	if item.info.Legacy && !item.guardActive {
+		if err := item._checkCopyOfOld(ctx); err != nil {
+			return fmt.Errorf("vfs cache: failed to compare with the remote version: %w", err)
+		}
+	}
+	if item.info.CutOff {
+		return &writeback.HeldError{Reason: errCutOff.Error()}
+	}
 	if item.guardActive || item.info.Fingerprint == "" || item._presentFrom(item.o) {
 		return nil
 	}
@@ -199,6 +211,64 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 	}
 	item._logIncomplete(err)
 	return err
+}
+
+// _checkCopyOfOld finds what rclone 1.76.1 makes, when it starts again, of a file
+// that was being copied over a longer one when it stopped: it fetches the start of
+// the version on the remote over the new data. An upload would only cut that
+// version, so the file is not sent.
+//
+// Call with the lock held. It may unlock.
+func (item *Item) _checkCopyOfOld(ctx context.Context) error {
+	const tail = 64 << 10
+	size, name, fingerprint, renames := item.info.Size, item.name, item.info.Fingerprint, item.renames
+	oldSize, _, _ := splitFingerprint(fingerprint)
+	if old, err := strconv.ParseInt(oldSize, 10, 64); err != nil || size == 0 || size >= old || !item._present() {
+		item.info.Legacy = false
+		return nil
+	}
+	pos, found := max(size-tail, 0), false
+	var err error
+	unlockMutexForCall(&item.mu, func() {
+		var o fs.Object
+		o, err = item.c.fremote.NewObject(ctx, name)
+		if errors.Is(err, fs.ErrorObjectNotFound) || err == nil && !sameVersion(fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint)) {
+			err = nil
+			return
+		} else if err != nil {
+			return
+		}
+		var in io.ReadCloser
+		if in, err = o.Open(ctx, &fs.RangeOption{Start: pos, End: size - 1}); err != nil {
+			return
+		}
+		remote := make([]byte, size-pos)
+		_, err = io.ReadFull(in, remote)
+		if err = errors.Join(err, in.Close()); err != nil {
+			return
+		}
+		var fd *os.File
+		if fd, err = os.Open(item.c.toOSPath(name)); err != nil {
+			return
+		}
+		defer fs.CheckClose(fd, &err)
+		local := make([]byte, size-pos)
+		_, err = fd.ReadAt(local, pos)
+		found = err == nil && bytes.Equal(remote, local)
+	})
+	if err == nil && item.renames != renames {
+		err = errors.New("file was renamed meanwhile")
+	}
+	if err != nil || !item.info.Legacy {
+		return err // or a program has changed the file meanwhile
+	}
+	item.info.Legacy = false
+	if found {
+		item.info.CutOff = true
+		item._logCutOff()
+		return item._save()
+	}
+	return nil
 }
 
 // _logIncomplete reports once in each run that the item can not be sent.

@@ -836,6 +836,7 @@ type UploadAdmissionState struct {
 	RequestKey        string
 	IntentFingerprint string
 	Request           json.RawMessage `json:",omitempty"`
+	PartSize          int64           `json:",omitempty"` // to ask for instead of the one in Request, if a restart cut its parts off
 	UploadID          string
 	Ended             string `json:"-"` // UploadID that this state replaces, or its RequestKey if there was none
 }

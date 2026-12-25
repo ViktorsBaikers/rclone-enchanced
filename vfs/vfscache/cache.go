@@ -30,6 +30,7 @@ import (
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/file"
+	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/lib/systemd"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -230,9 +231,18 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	}
 
 	// load in the cache and metadata off disk
+	c.writeback.Suspend() // until all are known, as the oldest goes first
 	err = c.reload(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cache: %w", err)
+	}
+	unsent := c.unsent()
+	if due, next := c.writeback.Resume(); unsent != "" {
+		then := ""
+		if next > 0 {
+			then = fmt.Sprintf(", the next one in %v", next.Round(time.Second))
+		}
+		fs.Logf(fremote, "vfs cache: %s, %d of them are due now%s", unsent, due, then)
 	}
 
 	// Remove any empty directories
@@ -867,6 +877,35 @@ func (c *Cache) Wait() {
 		item.endGrace()
 		item.saveRead()
 	}
+	if unsent := c.unsent(); unsent != "" {
+		fs.Logf(c.fremote, "vfs cache: %s, they stay in the cache and are uploaded after the next start", unsent)
+	}
+}
+
+// unsent says how many files have changes that are not uploaded yet, if any.
+func (c *Cache) unsent() (text string) {
+	files, cutOff, size := 0, 0, fs.SizeSuffix(0)
+	c.mu.Lock()
+	items := slices.Collect(maps.Values(c.item))
+	c.mu.Unlock()
+	for _, item := range items {
+		item.mu.Lock()
+		if item.info.Dirty && !item.unlinked {
+			files++
+			size += fs.SizeSuffix(item.info.Size)
+			if item.info.CutOff {
+				cutOff++
+			}
+		}
+		item.mu.Unlock()
+	}
+	if files > 0 {
+		text = fmt.Sprintf("%d files (%v) are not uploaded yet", files, size)
+	}
+	if cutOff > 0 {
+		text += fmt.Sprintf(" (%d of them are not complete and wait for a new copy)", cutOff)
+	}
+	return text
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.
@@ -1511,7 +1550,7 @@ func (c *Cache) reload(ctx context.Context) error {
 			}
 			if dir == c.root && fi.Size() > 0 && !c.guarded() {
 				if _, err := os.Stat(c.toOSPathMeta(name)); os.IsNotExist(err) {
-					c.keepOrphan(ctx, osPath, name)
+					c.keepOrphan(ctx, osPath, name, fi)
 				}
 			}
 			item, found := c.get(name)
@@ -1833,12 +1872,15 @@ func (c *Cache) logPreserved() {
 	}
 }
 
-// keepOrphan keeps a data file without metadata aside if the remote does not
-// have the file: a power cut can take the metadata of a new file which was not
-// uploaded yet.
-func (c *Cache) keepOrphan(ctx context.Context, osPath, name string) {
-	if _, err := c.fremote.NewObject(ctx, name); err == nil {
-		return
+// keepOrphan keeps a data file without metadata aside, as a power cut can take the
+// metadata of a file which was not uploaded yet. Only a copy of the version on the
+// remote has its size and, since it was closed, its time, or no data yet, if a kill
+// came before its first metadata.
+func (c *Cache) keepOrphan(ctx context.Context, osPath, name string, fi os.FileInfo) {
+	if o, err := c.fremote.NewObject(ctx, name); err == nil && o.Size() == fi.Size() {
+		if o.ModTime(ctx).Sub(fi.ModTime()).Abs() <= fs.GetModifyWindow(ctx, c.fremote) || hasNoData(osPath, fi.Size()) {
+			return
+		}
 	}
 	kept, err := keepAside(osPath)
 	if err != nil {
@@ -1846,6 +1888,18 @@ func (c *Cache) keepOrphan(ctx context.Context, osPath, name string) {
 		return
 	}
 	c.addPreserved(kept)
+}
+
+// hasNoData reports whether nothing was ever written to a file, if the system
+// tells.
+func hasNoData(osPath string, size int64) bool {
+	fd, err := os.Open(osPath)
+	if err != nil {
+		return false
+	}
+	defer fs.CheckClose(fd, &err)
+	found, err := withoutHoles(fd, ranges.Ranges{{Pos: 0, Size: size}})
+	return err == nil && len(found) == 0
 }
 
 // clean empties the cache of stuff if it can

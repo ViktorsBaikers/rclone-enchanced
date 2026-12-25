@@ -240,7 +240,11 @@ func (fh *RWFileHandle) Flush() error {
 	fh.mu.Lock()
 	fs.Debugf(fh.logPrefix(), "RWFileHandle.Flush")
 	fh.updateSize()
+	item := fh.item
 	fh.mu.Unlock()
+	if fh.flags&accessModeMask != os.O_RDONLY {
+		item.Flush()
+	}
 	return nil
 }
 
