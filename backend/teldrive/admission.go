@@ -1157,8 +1157,9 @@ func (f *Fs) EndUploadAdmission(ctx context.Context) error {
 		return err
 	}
 	session, err := o.getUploadSession(ctx, state.UploadID)
+	leaf, directoryID := f.opt.Enc.ToStandardName(request.Name), parentIDOrRoot(request.ParentId)
 	if errors.Is(err, errSessionMissing) {
-		_, err = o.presentUpload(ctx, state.UploadID, *request, f.opt.Enc.ToStandardName(request.Name), parentIDOrRoot(request.ParentId))
+		_, err = o.presentUpload(ctx, state.UploadID, *request, leaf, directoryID)
 		if errors.Is(err, fs.ErrorObjectNotFound) {
 			return nil // the folder is gone too, or it is another server
 		}
@@ -1171,7 +1172,15 @@ func (f *Fs) EndUploadAdmission(ctx context.Context) error {
 		return err
 	}
 	switch session.State {
-	case "completed", "aborted", "expired":
+	case "completed":
+		files, err := f.findObject(ctx, directoryID, leaf)
+		if err == nil && len(files) != 0 && files[0].Id != session.FileId {
+			return errCommittedConflict // what it stored was moved away
+		} else if errors.Is(err, fs.ErrorObjectNotFound) {
+			return nil
+		}
+		return err
+	case "aborted", "expired":
 		return nil
 	}
 	return errAdmissionUnresolved // it is storing the file now
