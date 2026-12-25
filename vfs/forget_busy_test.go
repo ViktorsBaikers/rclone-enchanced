@@ -1,0 +1,124 @@
+package vfs
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// A file that is forgotten and just then looked at by somebody else stays one
+// file: with a second one its handles would write to the name from before the
+// directory moved.
+func TestForgetWhileFileIsBusy(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	node, err := v.Stat("a/f")
+	require.NoError(t, err)
+	h, err := node.Open(os.O_RDWR)
+	require.NoError(t, err)
+	v.root.ForgetAll()
+	file := node.(*File)
+	file.mu.RLock() // as Size does
+	listed := make(chan error)
+	go func() {
+		_, err := v.ReadDir("a")
+		listed <- err
+	}()
+	select {
+	case err = <-listed:
+		file.mu.RUnlock()
+	case <-time.After(100 * time.Millisecond):
+		file.mu.RUnlock()
+		err = <-listed
+	}
+	require.NoError(t, err)
+	again, err := v.Stat("a/f")
+	require.NoError(t, err)
+	assert.True(t, node == again, "a second file for one name")
+
+	require.NoError(t, v.Rename("a", "b"))
+	_, err = h.WriteAt([]byte("B"), 1)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	uploadNow(t, v)
+	assert.Equal(t, "0B23456789", getRemote(t, r, "b/f"))
+	_, err = r.Fremote.NewObject(t.Context(), "a/f")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+// A listing during the move of a directory finds it empty. The files in it still
+// go with it.
+func TestListingDuringDirRename(t *testing.T) {
+	for _, forget := range []bool{false, true} {
+		t.Run(fmt.Sprintf("forget=%v", forget), func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			putRemote(t, r, "a/f", "0123456789")
+			node, err := v.Stat("a/f")
+			require.NoError(t, err)
+			dir, err := v.Stat("a")
+			require.NoError(t, err)
+			f.hook = func(ctx context.Context, op, remote string) error {
+				if op == "dirmoved" {
+					if forget {
+						v.root.ForgetAll()
+					}
+					require.NoError(t, dir.(*Dir).readDir())
+				}
+				return nil
+			}
+			require.NoError(t, v.Rename("a", "b"))
+			assert.Equal(t, "b/f", node.Path())
+			h, err := node.Open(os.O_RDWR)
+			require.NoError(t, err)
+			_, err = h.WriteAt([]byte("B"), 1)
+			require.NoError(t, err)
+			require.NoError(t, h.Close())
+			uploadNow(t, v)
+			assert.Equal(t, "0B23456789", getRemote(t, r, "b/f"))
+			runtime.KeepAlive(node)
+		})
+	}
+}
+
+// A listing from before the move of a directory does not give it its old entry
+// back.
+func TestOldListingAfterDirRename(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	node, err := v.Stat("a")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	entries := fs.DirEntries{dir.DirEntry()}
+	require.NoError(t, v.Rename("a", "b"))
+	v.root.mu.Lock()
+	v.root.items["a"], v.root.own = dir, nil // as before Rename shows the move
+	err = v.root._readDirFromEntries(entries, nil, time.Now(), 0)
+	v.root.mu.Unlock()
+	require.NoError(t, err)
+	assert.Equal(t, "b", dir.DirEntry().Remote())
+}
+
+// A file that was replaced on the remote shows its new size when it is open for
+// writing.
+func TestSizeOfReplacedFileOpenToWrite(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "f", "old")
+	node, err := v.Stat("f")
+	require.NoError(t, err)
+	putRemote(t, r, "f", "new content")
+	v.root.ForgetAll()
+	h, err := v.OpenFile("f", os.O_RDWR, 0)
+	require.NoError(t, err)
+	fi, err := h.Stat()
+	require.NoError(t, err)
+	assert.Equal(t, int64(11), fi.Size())
+	require.NoError(t, h.Close())
+	runtime.KeepAlive(node)
+}

@@ -61,6 +61,7 @@ type File struct {
 	pendingRenameFun func(ctx context.Context) error // will be run/renamed after all writers close
 	nwriters         atomic.Int32                    // len(writers) and those which are being opened
 	nreaders         atomic.Int32                    // open ReadFileHandles
+	removing         atomic.Bool                     // Remove has mu or waits for it
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
 	gone             bool                            // removed or replaced, the path belongs to another file
@@ -536,6 +537,9 @@ func (f *File) _leave() (stay func()) {
 // addWriter adds a write handle to the file
 func (f *File) addWriter(h Handle) {
 	f.mu.Lock()
+	if !f._writingInProgress() {
+		f.size.Store(f._size()) // f shows it until h is used, and it may be from another version
+	}
 	f.writers = append(f.writers, h)
 	f.nwriters.Add(1)
 	f.mu.Unlock()
@@ -872,10 +876,11 @@ func (f *File) setObjectNoUpdate(o fs.Object) bool {
 // inDir reports whether f, which was forgotten, still is the file with its name
 // in d.
 func (f *File) inDir(d *Dir) bool {
-	if !f.mu.TryLock() { // Remove holds it during its request, and the listing must not wait for that
+	if f.removing.Load() { // it has mu during its request, and the listing must not wait for that
 		return false
 	}
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	return !f.gone && f.d == d
 }
 
@@ -1042,6 +1047,8 @@ func (f *File) Remove() (err error) {
 	}
 
 	// Remove the object from the remote and the cache
+	f.removing.Store(true)
+	defer f.removing.Store(false)
 	f.muRW.Lock() // muRW must be locked before mu to avoid
 	f.mu.Lock()   // deadlock in RWFileHandle.openPending and .close
 	if f.gone {   // and another file may have its name

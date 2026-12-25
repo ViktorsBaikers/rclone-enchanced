@@ -52,7 +52,7 @@ type Dir struct {
 	forgot  time.Time            // a listing which started before is not used, as what tells its age was forgotten
 	expired time.Time            // when somebody last asked to read again; an older listing is not fresh
 
-	dropped map[string]weak.Pointer[File] // files which left items when they were forgotten - may be nil, protected by mu
+	dropped map[string]weak.Pointer[File] // files which left items but may be in use - may be nil, protected by mu
 
 	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime       time.Time
@@ -284,10 +284,7 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 		maps.DeleteFunc(d.items, func(leaf string, node Node) bool {
 			f, ok := node.(*File)
 			if ok {
-				if d.dropped == nil {
-					d.dropped = make(map[string]weak.Pointer[File])
-				}
-				d.dropped[leaf] = weak.Make(f)
+				d._drop(leaf, f)
 			}
 			return ok
 		})
@@ -300,6 +297,15 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	}
 
 	return hasVirtual
+}
+
+// _drop notes f, which leaves items but may still be in use. Call with d.mu
+// held.
+func (d *Dir) _drop(leaf string, f *File) {
+	if d.dropped == nil {
+		d.dropped = make(map[string]weak.Pointer[File])
+	}
+	d.dropped[leaf] = weak.Make(f)
 }
 
 // forgetDirPath clears the cache for itself and all subdirectories if
@@ -941,6 +947,9 @@ func (mv manageVirtuals) end(d *Dir) {
 					continue
 				}
 				// otherwise delete it
+				if f, ok := d.items[name].(*File); ok {
+					d._drop(name, f)
+				}
 				delete(d.items, name)
 			}
 		}
@@ -1016,7 +1025,9 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 			dir.modTimeMu.Lock()
 			dir.modTime, dir.remoteModTime = modTime, modTime
 			dir.modTimeMu.Unlock()
-			dir.entry = item
+			if dir.path == item.Remote() { // or it was moved after the listing
+				dir.entry = item
+			}
 			if dirTree != nil {
 				err = dir._readDirFromDirTree(dirTree, when, epoch)
 			}
@@ -1031,8 +1042,13 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		}
 		d.items[name] = node
 	}
-	d.dropped = nil
 	mv.end(d)
+	// The others stay as long as somebody has them: while the directory moves
+	// a listing may find it empty.
+	maps.DeleteFunc(d.dropped, func(leaf string, f weak.Pointer[File]) bool {
+		_, ok := d.items[leaf]
+		return ok || f.Value() == nil
+	})
 	return nil
 }
 
