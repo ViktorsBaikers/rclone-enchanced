@@ -164,7 +164,7 @@ func TestUploadPartSizes(t *testing.T) {
 			s.failPart = func(_, part int) bool { return part == len(tc.want) }
 			_, err := operations.Copy(ctx, remote(ctx, s, tc.first.chunkSize, tc.first.concurrency), nil, "film", src)
 			require.Error(t, err)
-			s.failPart = nil
+			s.acceptParts()
 
 			ctx = wrapContext(t) // another process
 			ci = fs.GetConfig(ctx)

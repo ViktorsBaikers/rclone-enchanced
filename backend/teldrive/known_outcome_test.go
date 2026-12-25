@@ -1108,7 +1108,7 @@ func TestRefusalAndLostCompletion(t *testing.T) {
 	s.failPart = func(int, int) bool { return true }
 	_, err = dst.Put(ctx, strings.NewReader("own"), o)
 	require.Error(t, err)
-	s.failPart = nil
+	s.acceptParts()
 	require.ErrorContains(t, put("changed", false), known)
 	require.ErrorContains(t, dst.Mkdir(ctx, "b"), known)
 	require.NotContains(t, put("open", true).Error(), known)

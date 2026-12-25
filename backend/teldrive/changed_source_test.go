@@ -73,7 +73,8 @@ func (c *changedSource) interrupted(ctx context.Context, s *wrapServer, f *Fs) {
 	ci.MultiThreadStreams = 0
 	s.failPart = func(_, part int) bool { return part == 4 }
 	require.Error(c.t, c.upload(ctx, f))
-	s.failPart, ci.MultiThreadStreams = nil, streams
+	s.acceptParts()
+	ci.MultiThreadStreams = streams
 	require.Equal(c.t, []string{"open"}, s.states())
 	require.Len(c.t, s.sessions[s.order[0]].parts, 3)
 }
@@ -216,7 +217,7 @@ func TestSourceThatKeepsChanging(t *testing.T) {
 			assert.Equal(t, ended, s.requested("DELETE "))
 			assert.Zero(t, s.dones)
 
-			s.failPart = nil
+			s.acceptParts()
 			data := c.change(1, "LAST")
 			require.NoError(t, c.upload(ctx, f))
 			requireWrapped(ctx, t, f, map[string][]byte{"film": data})
@@ -455,7 +456,7 @@ func TestRetryPassAfterRefusedCompletion(t *testing.T) {
 			end(1)
 			s.failPart = func(_, part int) bool { return part == 4 }
 			require.Error(t, retryPass(ctx, f, src))
-			s.failPart = nil
+			s.acceptParts()
 			err := retryPass(ctx, f, src)
 			if !tc.want {
 				require.Error(t, err)
@@ -519,7 +520,7 @@ func TestRetryPassAfterEndedSession(t *testing.T) {
 			f, src := s.plain(ctx, "", false), c.object(ctx).Fs().(fs.Fs)
 			s.failPart = func(_, part int) bool { return part == 4 }
 			require.Error(t, retryPass(ctx, f, src))
-			s.failPart = nil
+			s.acceptParts()
 			s.sessions[s.order[0]].State = state
 			require.NoError(t, retryPass(ctx, f, src))
 			assert.Equal(t, 1, s.dones)

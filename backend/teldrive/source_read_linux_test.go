@@ -320,7 +320,7 @@ func TestResumedUploadReadsWholeSource(t *testing.T) {
 			s.failPart = func(_, part int) bool { return part == 3 }
 			_, err := operations.Copy(ctx, s.plain(ctx, "", false), nil, "film", src)
 			require.Error(t, err)
-			s.failPart = nil
+			s.acceptParts()
 			if changed {
 				name := filepath.Join(dir, "source")
 				data = append([]byte("CHANGED"), data[7:]...)
