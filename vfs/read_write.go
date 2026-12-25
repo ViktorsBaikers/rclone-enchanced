@@ -219,6 +219,9 @@ func (fh *RWFileHandle) close() (err error) {
 	if fh.opened {
 		err = fh.item.Close(fh.file.setObject)
 		fh.opened = false
+		if fh.file.getObject() != nil && fh.d.vfs.cache.DirtyItem(fh.file.CachePath()) == nil {
+			_ = fh.file.applyPendingModTime() // no upload takes it along
+		}
 	} else {
 		// apply any pending mod times if any
 		_ = fh.file.applyPendingModTime()
