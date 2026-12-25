@@ -49,7 +49,11 @@ func everyFile(t *testing.T, v *VFS) (view, remote map[string]string) {
 	require.NoError(t, walk.ListR(context.Background(), v.f, "", true, -1, walk.ListObjects, func(entries fs.DirEntries) error {
 		for _, entry := range entries {
 			b, err := os.ReadFile(path.Join(v.f.Root(), entry.Remote()))
-			require.NoError(t, err)
+			if errors.Is(err, os.ErrNotExist) {
+				continue // the end of an upload
+			} else if err != nil {
+				return err // walk waits for ever if this ends the goroutine
+			}
 			remote[entry.Remote()] = string(b)
 		}
 		return nil
