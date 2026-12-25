@@ -42,8 +42,8 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool)
 }
 
 // ReplacesUnknown reports whether the changes under name are to replace a file on
-// the remote which the VFS may not know: they were moved over it, or are from an
-// earlier run.
+// the remote. The VFS may not know it if they were moved over it, with their
+// directory, or are from an earlier run.
 func (c *Cache) ReplacesUnknown(name string) bool {
 	item := c.DirtyItem(name)
 	if item == nil {
@@ -51,7 +51,7 @@ func (c *Cache) ReplacesUnknown(name string) bool {
 	}
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	return !item.guardActive && item.o == nil && item._replacesRemote()
+	return !item.guardActive && item._replacesRemote()
 }
 
 // RecordDirMove is RecordMove for a directory. The record stays until Resume,

@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
@@ -306,6 +308,58 @@ func TestMkdirDuringDirRename(t *testing.T) {
 			assert.Equal(t, remote, view)
 			_, err = v.Stat("t")
 			assert.ErrorIs(t, err, ENOENT)
+		})
+	}
+}
+
+// The upload of a file whose directory was renamed has begun, which tells the cache
+// what is on the remote, but not the directory tree. A rename of the file still
+// takes the version on the remote along, and its removal removes that.
+func TestFileRenameDuringUploadAfterDirRename(t *testing.T) {
+	for name, change := range map[string]func(v *VFS) error{
+		"rename": func(v *VFS) error { return v.Rename("b/f", "c/f") },
+		"remove": func(v *VFS) error { return v.Remove("b/f") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			putRemote(t, r, "a/f", "0123456789")
+			putRemote(t, r, "c/other", "other")
+			h, err := v.OpenFile("a/f", os.O_RDWR, 0o600)
+			require.NoError(t, err)
+			_, err = h.WriteAt([]byte("B"), 1)
+			require.NoError(t, err)
+			reading := make(chan struct{})
+			var once sync.Once
+			f.hook = func(ctx context.Context, op, remote string) error {
+				switch op + " " + remote {
+				case "open a/f":
+					return fserrors.FatalError(errors.New("the rest can't be read now"))
+				case "open b/f":
+					once.Do(func() { close(reading) })
+					time.Sleep(50 * time.Millisecond) // the change stops the upload meanwhile
+				}
+				return nil
+			}
+			require.NoError(t, h.Close())
+			require.NoError(t, v.Rename("a", "b"))
+			for _, queued := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
+				require.NoError(t, v.cache.QueueSetExpiry(queued.ID, time.Now(), 0))
+			}
+			node, err := v.Stat("b/f")
+			require.NoError(t, err)
+			file := node.(*File)
+			file.mu.Lock()
+			file.o = nil // so it is if the directory was listed before the file had its new path
+			file.mu.Unlock()
+			<-reading
+			require.NoError(t, change(v))
+			uploadNow(t, v)
+			_, remote := everyFile(t, v)
+			want := map[string]string{"c/other": "other"}
+			if name == "rename" {
+				want["c/f"] = "0B23456789"
+			}
+			assert.Equal(t, want, remote)
 		})
 	}
 }
