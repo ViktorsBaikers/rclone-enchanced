@@ -696,6 +696,7 @@ type filePages struct {
 	f          *Fs
 	parameters url.Values
 	lookup     bool            // the parameters hold a name, which errors must not show
+	started    bool            // the first page was read
 }
 
 // next returns the files of the next page and if there are more pages.
@@ -714,12 +715,17 @@ func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, 
 		}
 		return retry, err
 	})
+	if errors.Is(err, fs.ErrorObjectNotFound) && p.started {
+		// The folder was there for the first page
+		return nil, false, fmt.Errorf("the folder went away while it was listed: %w", dircache.ErrNamespaceChanged)
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	if page.Files == nil {
 		return nil, false, errors.New("the answer to a listing has no items")
 	}
+	p.started = true
 	for _, item := range page.Files {
 		if item.Id == "" || item.Name == "" {
 			return nil, false, errors.New("the answer to a listing has an item without a name or an ID")
@@ -975,6 +981,18 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 	return all, nil
 }
 
+// listedMissing returns the error for a folder which the server does not know
+// by the ID that dir led to. It is only missing if dir leads nowhere now.
+func (f *Fs) listedMissing(ctx context.Context, dir string) error {
+	var err error
+	if dir == "" {
+		err = f.refreshRoot(ctx, fs.ErrorDirNotFound)
+	} else {
+		err = f.refreshPath(ctx, dir)
+	}
+	return cmp.Or(err, dircache.ErrNamespaceChanged)
+}
+
 // ListR lists all objects and directories recursively using the
 // server-side recursive listing. Remotes are rebuilt from parent links.
 // Every listed directory is fenced by its own content epoch from the start.
@@ -996,10 +1014,13 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 		}
 		var files []api.FileInfo
 		if files, more, err = pages.next(ctx); err != nil {
-			if errors.Is(err, fs.ErrorObjectNotFound) {
-				return cmp.Or(f.checkListed(dir, directoryID, epoch, mark), fs.ErrorDirNotFound)
+			if !errors.Is(err, fs.ErrorObjectNotFound) {
+				return err
 			}
-			return err
+			if err := f.checkListed(dir, directoryID, epoch, mark); err != nil {
+				return err
+			}
+			return f.listedMissing(ctx, dir)
 		}
 		if err := f.checkListed(dir, directoryID, epoch, mark); err != nil {
 			return err

@@ -12,6 +12,7 @@ import (
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/dircache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -122,5 +123,22 @@ func TestListingAnswers(t *testing.T) {
 	}
 	for _, answer := range []string{`{}`, `null`, `{"items":null}`} {
 		assert.ErrorContains(t, newListingFs(t, map[string]string{"": answer}).Rmdir(t.Context(), "dir"), "no items", answer)
+	}
+}
+
+// A 404 in the middle of a listing, or for a folder that its path still leads
+// to, does not say that the folder is missing: a copy would take all its files
+// for new ones and replace those that are there.
+func TestListing404IsNotMissing(t *testing.T) {
+	for name, list := range listings {
+		t.Run(name, func(t *testing.T) {
+			err := list(t.Context(), newListingFs(t, map[string]string{"": firstPage}))
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, fs.ErrorDirNotFound)
+			assert.NotErrorIs(t, err, fs.ErrorObjectNotFound)
+		})
+	}
+	for _, name := range []string{"ListP", "ListR"} {
+		assert.ErrorIs(t, listings[name](t.Context(), newListingFs(t, nil)), dircache.ErrNamespaceChanged, name)
 	}
 }
