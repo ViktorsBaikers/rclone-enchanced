@@ -63,6 +63,7 @@ type File struct {
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
 	gone             bool                            // removed or replaced, the path belongs to another file
+	forgotten        atomic.Bool                     // dropped from the directory cache, a listing makes another File for the path
 }
 
 // newFile creates a new File
@@ -665,10 +666,41 @@ func (f *File) _size() int64 {
 	return nonNegative(f.o.Size())
 }
 
+// refresh gives f its path and object after a rename of a directory above it.
+// The object has the old name until the directory is read again, and after
+// ForgetAll the rename doesn't reach f. A mount that still knows f doesn't ask
+// for its name again.
+func (f *File) refresh() {
+	f.mu.RLock()
+	d, dPath, leaf := f.d, f.dPath, f.leaf
+	old := f.o != nil && f.o.Remote() != f._cachePath()
+	f.mu.RUnlock()
+	if !old && !(f.forgotten.Load() && d.Path() != dPath) {
+		return
+	}
+	node, err := d.stat(leaf)
+	if err != nil {
+		return
+	}
+	now, ok := node.(*File)
+	if !ok || now == f {
+		return
+	}
+	now.mu.RLock()
+	o, dPath := now.o, now.dPath
+	now.mu.RUnlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.d == d && f.leaf == leaf && !f.gone {
+		f.o, f.dPath = o, dPath
+	}
+}
+
 // SetModTime sets the modtime for the file
 //
 // if NoModTime is set then it does nothing
 func (f *File) SetModTime(modTime time.Time) error {
+	f.refresh()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.d.vfs.Opt.NoModTime {
@@ -1125,6 +1157,7 @@ const o_SYMLINK = 0x4000_0000 //nolint:revive
 // We ignore O_SYNC and O_EXCL
 func (f *File) Open(flags int) (fd Handle, err error) {
 	defer log.Trace(f.Path(), "flags=%s", decodeOpenFlags(flags))("fd=%v, err=%v", &fd, &err)
+	f.refresh()
 	var (
 		write    bool // if set need write support
 		read     bool // if set need read support

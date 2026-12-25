@@ -269,7 +269,13 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 			d.forgot = d.merged.started // an older listing is still overtaken
 		}
 		d.merged = nil
-		maps.DeleteFunc(d.items, func(_ string, node Node) bool { return !node.IsDir() })
+		maps.DeleteFunc(d.items, func(_ string, node Node) bool {
+			f, ok := node.(*File)
+			if ok {
+				f.forgotten.Store(true)
+			}
+			return ok
+		})
 		if len(d.own) != 0 {
 			d.own, d.forgot = nil, time.Now()
 		}
@@ -429,17 +435,6 @@ func (d *Dir) renameTree(dirPath string) {
 // directory entries itself, holding each parent's lock as it does so. pause may
 // hold the uploads of the files and ends for them.
 func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) {
-	files := make(map[*File]struct{})
-	addFiles := func(d *Dir) {
-		for _, node := range d.items {
-			if f, ok := node.(*File); ok {
-				files[f] = struct{}{}
-			}
-		}
-	}
-	d.walk(addFiles) // before some are forgotten, which may be open
-	d.ForgetAll()
-
 	modTime := fsDir.ModTime(d.vfs.ctx)
 	d.modTimeMu.Lock()
 	d.modTime, d.remoteModTime = modTime, modTime
@@ -454,10 +449,18 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	d._expire()
 	d.mu.Unlock()
 
-	// Rename any remaining items in the tree that we couldn't forget
+	// Rename the tree and keep its nodes: a mount goes on using the ones it
+	// knows, and files may be open.
 	d.renameTree(newPath)
-	d.walk(addFiles)
-	for f := range files {
+	var files []*File
+	d.walk(func(d *Dir) {
+		for _, node := range d.items {
+			if f, ok := node.(*File); ok {
+				files = append(files, f)
+			}
+		}
+	})
+	for _, f := range files {
 		f.renameDir(oldPath, newPath, pause)
 	}
 

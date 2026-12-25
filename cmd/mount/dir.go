@@ -195,15 +195,6 @@ func (d *Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) (err error) {
 	return nil
 }
 
-// Invalidate a leaf in a directory
-func (d *Dir) invalidateEntry(dirNode fusefs.Node, leaf string) {
-	fs.Debugf(dirNode, "Invalidating %q", leaf)
-	err := d.fsys.server.InvalidateEntry(dirNode, leaf)
-	if err != nil {
-		fs.Debugf(dirNode, "Failed to invalidate %q: %v", leaf, err)
-	}
-}
-
 // Check interface satisfied
 var _ fusefs.NodeRenamer = (*Dir)(nil)
 
@@ -214,26 +205,14 @@ func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs
 	if !ok {
 		return fmt.Errorf("unknown Dir type %T", newDir)
 	}
-	node, statErr := d.Dir.Stat(req.OldName)
+	// Don't invalidate the entry: the kernel has moved it and the VFS keeps the
+	// nodes. An invalidation waits in the kernel for the lock of the directory:
+	// if rclone is killed then, a request without an answer holds the lock and
+	// the process never ends.
 	err = d.Dir.Rename(req.OldName, req.NewName, destDir.Dir)
 	if err != nil {
 		return translateError(err)
 	}
-	if statErr == nil && !node.IsDir() {
-		// The kernel moved the entry and the node of a file or link stays the same. An
-		// invalidation waits in the kernel for the lock of the directory: if
-		// rclone is killed then, a request without an answer holds the lock
-		// and the process never ends.
-		return nil
-	}
-
-	// Invalidate the new directory entry so it gets re-read (in
-	// the background otherwise we cause a deadlock)
-	//
-	// See https://github.com/rclone/rclone/issues/4977 for why
-	go d.invalidateEntry(newDir, req.NewName)
-	//go d.invalidateEntry(d, req.OldName)
-
 	return nil
 }
 
