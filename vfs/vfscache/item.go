@@ -1,6 +1,7 @@
 package vfscache
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -123,6 +124,7 @@ type Item struct {
 	cuts              int64        // number of times the size of the file was set
 	heldSize          string       // of the file when it was found cut off, until that is over
 	saidHeld          bool         // said that a write did not end that
+	filled            int64        // zeros of such a file that a program has replaced since
 }
 
 // Info is persisted to backing store
@@ -454,13 +456,25 @@ func (item *Item) cutOffReason() string {
 	return errCutOff.Error()
 }
 
+// minFilled is more than the zeros that files have as room for tags.
+const minFilled = 1 << 20
+
 // _rewritten reports whether a program has written a file with CutOff again: the
 // parts that were missing are there, or it is longer than it was. A cut to nothing
-// takes CutAt back. Other writes, as of a tag, do not make it complete.
+// takes CutAt back. Some programs write zeros first where the data will be, so what
+// is missing can be zeros too. Other writes, as of a tag, do not make it complete.
 //
 // Call with the lock held.
 func (item *Item) _rewritten() bool {
-	return item._present() && item.info.Size > item.info.CutAt
+	return item._present() && (item.info.Size > item.info.CutAt || item.filled >= minFilled)
+}
+
+// fillsZeros reports whether b replaces nothing but zeros in the file.
+func (item *Item) fillsZeros(b []byte, off int64) bool {
+	old := make([]byte, len(b))
+	n, _ := item.fd.ReadAt(old, off)
+	zeros := make([]byte, len(b))
+	return n == len(b) && bytes.Equal(old, zeros) && !bytes.Equal(b, zeros)
 }
 
 const cutOffAdvice = "copy it again, or if you know that it is complete, copy it to another name and move that over it"
@@ -473,7 +487,7 @@ func (item *Item) _logWritten() {
 	if item.heldSize == "" {
 		return
 	} else if !item.info.CutOff {
-		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has written it again, so it is uploaded (%v)", item.heldSize, size)
+		fs.Logf(item.name, "vfs cache: this file was held as not complete (%v), but a program has gone on with it or written it again, so it is uploaded (%v)", item.heldSize, size)
 		item.heldSize = ""
 	} else if !item.saidHeld {
 		fs.Logf(item.name, "vfs cache: this file is held as not complete (%v), and what a program has written now does not complete it, so it is still not uploaded (%v): %s", item.heldSize, size, cutOffAdvice)
@@ -486,7 +500,7 @@ func (item *Item) _logWritten() {
 // Call with the lock held.
 func (item *Item) _logCutOff() {
 	size, missing := item.info.Size, ""
-	item.heldSize, item.saidHeld = fs.SizeSuffix(size).String(), false
+	item.heldSize, item.saidHeld, item.filled = fs.SizeSuffix(size).String(), false, 0
 	for _, part := range item.info.Rs.FindAll(ranges.Range{Pos: 0, Size: size}) {
 		if len(missing) > 200 {
 			missing += " and more"
@@ -2997,8 +3011,10 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 	}
 	item._waitDisk()
 	item.writing = ranges.Range{Pos: off, Size: int64(len(b))}
+	cutOff := item.info.CutOff
 	item.mu.Unlock()
 	// Do the writing with Item.mu unlocked
+	fills := cutOff && item.fillsZeros(b, off)
 	n, err = item.fd.WriteAt(b, off)
 	if err == nil && n != len(b) {
 		err = fmt.Errorf("short write: tried to write %d but only %d written", len(b), n)
@@ -3006,6 +3022,9 @@ func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, 
 	item.mu.Lock()
 	item.changes++
 	if n > 0 {
+		if fills {
+			item.filled += int64(n)
+		}
 		start, end := min(off, item.info.Size), off+int64(n)
 		item.changed = ranges.Range{Pos: start, Size: end - start}
 		item._written(off, int64(n))

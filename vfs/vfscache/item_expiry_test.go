@@ -594,6 +594,7 @@ func TestCutOffFileIsReleased(t *testing.T) {
 	}
 	part := write("N", 0, size/2)
 	hole := both(cut(size), part)
+	reserved := both(write("\x00", 0, 2*size), write("N", 0, size/2)) // as by aria2
 	for _, test := range []struct {
 		name  string
 		first func(item *Item) error // until the stop
@@ -616,6 +617,10 @@ func TestCutOffFileIsReleased(t *testing.T) {
 		{name: "longer with the hole", first: hole, steps: []func(item *Item) error{write("N", size, 1)}},
 		{name: "hole", first: hole, steps: []func(item *Item) error{write("N", size/2, size/4), write("N", size*3/4, size/4)}, sent: "resumed"},
 		{name: "hole, killed", first: hole, steps: []func(item *Item) error{write("N", size/2, size/4), write("N", size*3/4, size/4)}, kill: true, sent: "resumed"},
+		{name: "zeros", first: reserved, steps: []func(item *Item) error{both(write("N", size/2, size/2), write("N", size, size))}, sent: "zeros"},
+		{name: "zeros, killed", first: reserved, steps: []func(item *Item) error{both(write("N", size/2, size/2), write("N", size, size))}, kill: true, sent: "zeros"},
+		{name: "tag in zeros", first: reserved, steps: []func(item *Item) error{write("T", size, 4096)}},
+		{name: "zeros again", first: reserved, steps: []func(item *Item) error{write("\x00", 0, 2*size)}},
 		{name: "cut, had a hole", first: hole, steps: []func(item *Item) error{cut(0)}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -662,7 +667,7 @@ func TestCutOffFileIsReleased(t *testing.T) {
 				require.Len(t, queue, 1)
 				assert.Equal(t, test.sent == "", queue[0].Held != "", queue[0].Held)
 			})
-			released := log.count("but a program has written it again, so it is uploaded")
+			released := log.count("but a program has gone on with it or written it again, so it is uploaded")
 			if test.sent == "" {
 				assert.Zero(t, released)
 				assert.Equal(t, len(test.steps), log.count("what a program has written now does not complete it, so it is still not uploaded"))
@@ -677,7 +682,7 @@ func TestCutOffFileIsReleased(t *testing.T) {
 					return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Held != "")
 				}, 10*time.Second, time.Millisecond)
 			})
-			want := map[string]string{"": old, "resumed": strings.Repeat("N", size), "short": "NNNNN"}[test.sent]
+			want := map[string]string{"": old, "resumed": strings.Repeat("N", size), "zeros": strings.Repeat("N", 2*size), "short": "NNNNN"}[test.sent]
 			assert.True(t, want == remote(), "%d bytes, %.5q", len(remote()), remote())
 		})
 	}
