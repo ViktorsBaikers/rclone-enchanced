@@ -1439,7 +1439,11 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 	if err := d.checkName(name); err != nil {
 		return nil, err
 	}
-	path := path.Join(d.Path(), name)
+	var dirPath string
+	defer d.vfs.beginRename(func() []string {
+		dirPath = path.Join(d.Path(), name)
+		return []string{dirPath}
+	})()
 	node, err := d.stat(name)
 	switch err {
 	case ENOENT:
@@ -1455,20 +1459,20 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 		fs.Errorf(d, "Dir.Mkdir failed to read directory: %v", err)
 		return nil, err
 	}
-	// fs.Debugf(path, "Dir.Mkdir")
-	err = d.f.Mkdir(d.vfs.ctx, path)
+	// fs.Debugf(dirPath, "Dir.Mkdir")
+	err = d.f.Mkdir(d.vfs.ctx, dirPath)
 	if err != nil {
 		fs.Errorf(d, "Dir.Mkdir failed to create directory: %v", err)
 		return nil, err
 	}
-	fsDir := fs.NewDir(path, time.Now())
+	fsDir := fs.NewDir(dirPath, time.Now())
 	dir := newDir(d.vfs, d.f, d, fsDir)
 	d.addNode(dir, true)
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Mkdir failed to set modtime on parent dir: %v", err)
 		return nil, err
 	}
-	// fs.Debugf(path, "Dir.Mkdir OK")
+	// fs.Debugf(dirPath, "Dir.Mkdir OK")
 	return dir, nil
 }
 

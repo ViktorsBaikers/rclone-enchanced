@@ -273,3 +273,39 @@ func TestDelayedRenameAfterDirRename(t *testing.T) {
 	assert.Equal(t, map[string]string{"d/f": "0123456789", "d/other": "t/other"}, remote)
 	assert.Equal(t, remote, view)
 }
+
+// A directory that is made while one above moves is made in the moved one, and so
+// are the files in it.
+func TestMkdirDuringDirRename(t *testing.T) {
+	for _, step := range []string{"dirmove", "dirmoved"} {
+		t.Run(step, func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			putRemote(t, r, "t/s/other", "t/s/other")
+			node, err := v.Stat("t/s")
+			require.NoError(t, err)
+			made := make(chan error, 1)
+			f.hook = func(ctx context.Context, op, remote string) error {
+				if op == step {
+					go func() {
+						dir, err := node.(*Dir).Mkdir("new")
+						if err == nil {
+							assert.Equal(t, "d/s/new", dir.Path())
+						}
+						made <- err
+					}()
+					time.Sleep(20 * time.Millisecond)
+				}
+				return nil
+			}
+			require.NoError(t, v.Rename("t", "d"))
+			require.NoError(t, <-made)
+			writeString(t, v, "d/s/new/f", "new")
+			uploadNow(t, v)
+			view, remote := everyFile(t, v)
+			assert.Equal(t, map[string]string{"d/s/other": "t/s/other", "d/s/new/f": "new"}, remote)
+			assert.Equal(t, remote, view)
+			_, err = v.Stat("t")
+			assert.ErrorIs(t, err, ENOENT)
+		})
+	}
+}

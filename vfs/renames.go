@@ -32,7 +32,8 @@ type activeRename struct {
 }
 
 // beginRename waits until no other rename can change the paths that paths returns, or
-// uses them. They stay true until the caller calls end.
+// uses them. They stay true until the caller calls end. Mkdir is a rename to a path
+// in this sense.
 func (vfs *VFS) beginRename(paths func() []string) (end func()) {
 	ci, r := fs.GetConfig(vfs.ctx), &vfs.renames
 	normal := func() []string {
