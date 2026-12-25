@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path"
 	"strings"
@@ -308,6 +309,83 @@ func TestMkdirDuringDirRename(t *testing.T) {
 			assert.Equal(t, remote, view)
 			_, err = v.Stat("t")
 			assert.ErrorIs(t, err, ENOENT)
+		})
+	}
+}
+
+// Directories change their names while files move between them, get changes and
+// are uploaded. Like a kernel this keeps the nodes of the directories.
+func TestRenameStress(t *testing.T) {
+	for seed := range int64(4) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			r, _, v := newHookVFS(t)
+			if seed%2 == 1 {
+				v.Opt.WriteBack = fs.Duration(20 * time.Millisecond) // the cache has these options too
+			}
+			var dirs []*Dir
+			for i := range 6 {
+				name := fmt.Sprintf("d%d/s", i/2)
+				if i%2 == 0 {
+					name = path.Dir(name)
+				}
+				putRemote(t, r, fmt.Sprint(name, "/f", i), "f")
+			}
+			for i := range 3 {
+				for _, name := range []string{fmt.Sprint("d", i), fmt.Sprintf("d%d/s", i)} {
+					node, err := v.Stat(name)
+					require.NoError(t, err)
+					dirs = append(dirs, node.(*Dir))
+				}
+			}
+			where := make([]int, len(dirs))
+			contents := make([]string, len(dirs))
+			end := time.Now().Add(time.Second)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				rnd := rand.New(rand.NewSource(seed))
+				for time.Now().Before(end) {
+					name := fmt.Sprint("d", rnd.Intn(3))
+					assert.NoError(t, v.Rename(name, "moving"))
+					assert.NoError(t, v.Rename("moving", name))
+				}
+			})
+			for i := range dirs {
+				where[i], contents[i] = i, "f"
+				wg.Go(func() {
+					rnd, leaf := rand.New(rand.NewSource(seed*100+int64(i))), fmt.Sprint("f", i)
+					for n := 0; time.Now().Before(end); n++ {
+						if to := rnd.Intn(len(dirs)); n%2 == 0 {
+							if assert.NoError(t, dirs[where[i]].Rename(leaf, leaf, dirs[to])) {
+								where[i] = to
+							}
+							continue
+						}
+						node, err := dirs[where[i]].Stat(leaf)
+						if !assert.NoError(t, err) {
+							return
+						}
+						h, err := node.Open(os.O_WRONLY | os.O_TRUNC)
+						if !assert.NoError(t, err) {
+							return
+						}
+						contents[i] = strings.Repeat(fmt.Sprint(n, " "), rnd.Intn(500)+1)
+						_, err = h.Write([]byte(contents[i]))
+						assert.NoError(t, err)
+						assert.NoError(t, h.Close())
+					}
+				})
+			}
+			wg.Wait()
+			want := map[string]string{}
+			for i, at := range where {
+				want[fmt.Sprintf("%s/f%d", dirs[at].Path(), i)] = contents[i]
+			}
+			view, _ := everyFile(t, v)
+			assert.Equal(t, want, view)
+			uploadNow(t, v)
+			view, remote := everyFile(t, v)
+			assert.Equal(t, want, view)
+			assert.Equal(t, want, remote)
 		})
 	}
 }
