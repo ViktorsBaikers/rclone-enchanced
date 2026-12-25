@@ -183,3 +183,24 @@ func TestForgetDuringListing(t *testing.T) {
 		})
 	}
 }
+
+// A listing of the top folder during the refresh of the tree does not make the
+// refresh worthless for the folders below.
+func TestListingDuringTreeRefresh(t *testing.T) {
+	eachSlowVFS(t, func(t *testing.T, r *fstest.Run, f *slowListFs, v *VFS) {
+		taken := make(chan chan struct{}, 20)
+		f.taken.Store(&taken)
+		done := make(chan error, 1)
+		go func() { done <- v.root.readDirTree() }()
+		release := <-taken
+		f.taken.Store(nil)
+		r.WriteObject(context.Background(), "later", "x", t1)
+		require.NoError(t, v.root.readDir())
+		close(release)
+		require.NoError(t, <-done)
+		_, err := v.Stat("later")
+		require.NoError(t, err, "undone by the older tree")
+		require.Equal(t, []string{"old"}, slowNames(t, v))
+		require.EqualValues(t, 1, f.lists.Load(), "requests")
+	})
+}

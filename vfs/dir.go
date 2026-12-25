@@ -726,8 +726,28 @@ func (d *Dir) _mergeRead(read *dirRead, entries fs.DirEntries, err error) error 
 // set the last read time - must be called with the lock held
 func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time, epoch uint64) error {
 	d._sawRoot()
-	if overtaken, err := d._beginReadPublication(when, epoch); overtaken || err != nil {
+	overtaken, err := d._beginReadPublication(when, epoch)
+	if err != nil {
 		return err
+	}
+	if overtaken {
+		// Only for the folders below, if they are still the same.
+		for _, entry := range dirTree[d.path] {
+			item, _ := entry.(fs.Directory)
+			dir, _ := d.items[path.Base(entry.Remote())].(*Dir)
+			if item == nil || dir == nil {
+				continue
+			}
+			dir.mu.Lock()
+			if dir.entry.ID() == item.ID() {
+				err = dir._readDirFromDirTree(dirTree, when, epoch)
+			}
+			dir.mu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if err := d._readDirFromEntries(dirTree[d.path], dirTree, when, epoch); err != nil {
 		return err
