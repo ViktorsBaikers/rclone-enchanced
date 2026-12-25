@@ -107,7 +107,7 @@ func TestWriteBackDelayAcrossStarts(t *testing.T) {
 					require.NoError(t, item.Open(nil))
 					require.NoError(t, item.Close(nil))
 					assert.Equal(t, test.want, untilUpload(t, c))
-					item.setModTime(now.Add(-test.modTime))
+					item.setModTime(now.Add(-test.modTime), nil)
 					require.NoError(t, c.Rename("file", "other", nil))
 					require.NoError(t, c.Rename("other", "file", nil))
 				})
@@ -1029,7 +1029,7 @@ func TestCutOffEditIsNotSent(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "the NEW version of the file", string(buf), "the rest comes from the remote")
 			// A program that changes nothing does not finish the edit.
-			item.setModTime(time.Now())
+			item.setModTime(time.Now(), nil)
 			require.NoError(t, item.Sync())
 			item.Flush()
 			require.NoError(t, item.Close(nil))
