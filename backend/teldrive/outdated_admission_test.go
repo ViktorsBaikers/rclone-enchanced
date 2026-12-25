@@ -42,12 +42,16 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 		read      bool                            // a program reads the film before it is due
 		replaced  bool                            // someone else has replaced what the first session stored, by a file with an older time
 		moved     bool                            // and has moved it to another name before
+		held      bool                            // the film is held as cut off
 		aborts    int                             // which fail
 		noDelay   bool                            // the next start has no write-back delay, so that nothing tries again
 	}{
 		{name: "longer", change: grow},
 		{name: "longer, no delay", change: grow, noDelay: true},
 		{name: "longer, stored", change: grow, completed: true},
+		{name: "held, longer", change: grow, held: true},
+		{name: "held, longer, stored", change: grow, held: true, completed: true},
+		{name: "held, same", change: func(*testing.T, string) {}, held: true},
 		{name: "longer, abort fails", change: grow, aborts: 3},
 		{name: "edited, longer", change: grow, edit: true},
 		{name: "longer, newer file", change: grow, newer: true},
@@ -153,6 +157,16 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 				writeBack = 3 * time.Second
 			}
 			before := len(lines.String())
+			if tc.held {
+				require.NoError(t, filepath.WalkDir(filepath.Join(config.GetCacheDir(), "vfsMeta"), func(path string, _ fs.DirEntry, err error) error {
+					if filepath.Base(path) == "film" {
+						b, err := os.ReadFile(path)
+						require.NoError(t, err)
+						require.NoError(t, os.WriteFile(path, bytes.Replace(b, []byte("{"), []byte(`{"CutOff":true,`), 1), 0o600))
+					}
+					return err
+				}))
+			}
 			v = mount(tc.option, writeBack)
 			node, err := v.Stat("film")
 			require.NoError(t, err, "the mount does not show the file")
@@ -161,6 +175,18 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 				body, err := v.ReadFile("film")
 				require.NoError(t, err)
 				require.True(t, bytes.Equal(data, body))
+			}
+			if tc.held {
+				require.Eventually(t, func() bool { return strings.Contains(lines.String(), "upload held") }, 20*time.Second, 20*time.Millisecond)
+				time.Sleep(time.Second)
+				s.mu.Lock()
+				assert.Len(t, s.stored, stored)
+				s.mu.Unlock()
+				assert.NotContains(t, lines.String(), "all of it is sent")
+				require.NoError(t, v.WriteFile("film.new", []byte("copied again"), 0o600))
+				require.NoError(t, v.Rename("film.new", "film"))
+				s.eventually("film", []byte("copied again"))
+				return
 			}
 			if tc.newer {
 				require.Eventually(t, func() bool { return strings.Contains(lines.String(), "the remote has another file with this name") },
