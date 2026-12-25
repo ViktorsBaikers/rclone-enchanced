@@ -1017,6 +1017,21 @@ func (body *uploadPartBody) Close() error {
 	return nil
 }
 
+// completeGrace is how long a canceled upload waits for the answer to its
+// completion. The server can store the file all the same, and a rename, which
+// cancels the upload, has to find it to move it.
+const completeGrace = 5 * time.Second
+
+// withGrace returns a context which ends grace after ctx.
+func withGrace(ctx context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	later, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(grace, cancel) })
+	return later, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (completed *api.FileInfo, err error) {
 	if info == nil || info.uploadID == "" {
 		return nil, fmt.Errorf("invalid TelDrive upload session")
@@ -1055,12 +1070,17 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	var resp *http.Response
 	attempts := 0
 	info.admission.addCompletes(info.uploadID, 1)
+	sent, stop := withGrace(ctx, completeGrace)
+	defer stop()
 	err = o.fs.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		attempts++
 		var callErr error
 		var response uploadFileResponse
-		response, resp, callErr = callUploadResponse[uploadFileResponse](ctx, o.fs.srv, &opts, manifest)
+		response, resp, callErr = callUploadResponse[uploadFileResponse](sent, o.fs.srv, &opts, manifest)
 		file = response.FileInfo
+		if callErr == nil {
+			return false, nil
+		}
 		return shouldRetry(ctx, resp, callErr)
 	})
 	if err != nil {
