@@ -582,7 +582,7 @@ func TestEmptyFileOfOlderRclone(t *testing.T) {
 			item, _ := c.get("file")
 			require.NoError(t, item.Open(o))
 			require.NoError(t, item.Truncate(0))
-			item.Dirty()
+			require.NoError(t, item.Dirty())
 			c.writeback.Suspend()
 			require.NoError(t, item.Close(nil))
 			image := killImage(t)
