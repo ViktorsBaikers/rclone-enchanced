@@ -624,10 +624,14 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		dstListErr = nil
 	}
 	if err := joinDestinationErrors(dstListErr, lookupErrs); err != nil {
+		skipped := ""
+		if dstListErr != nil {
+			skipped = ", skipping it"
+		}
 		if job.dstRemote != "" {
-			fs.ErrorfCtx(m.Ctx, job.dstRemote, "error reading destination directory: %v", err)
+			fs.ErrorfCtx(m.Ctx, job.dstRemote, "error reading destination directory%s: %v", skipped, err)
 		} else {
-			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory: %v", err)
+			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory%s: %v", skipped, err)
 		}
 		err = fs.CountError(m.Ctx, err)
 		if dstListErr != nil {
