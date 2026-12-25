@@ -1539,12 +1539,15 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		ci.NameTransform = nil
 	}
 	name := item.name
-	if state, _ := item._admissionStateLocked(); item.info.Conflict && state.RequestKey == "" {
-		// A rename has dropped the request which the remote refused.
-		unlockMutexForCall(&item.mu, func() { _, err = item.c.fremote.NewObject(ctx, name) })
-		if err == nil {
+	if state, _ := item._admissionStateLocked(); item.info.Conflict {
+		// A rename has dropped the request which the remote refused, or the other
+		// file is still there, unless it is what an upload of this one has stored.
+		var there fs.Object
+		unlockMutexForCall(&item.mu, func() { there, err = item.c.fremote.NewObject(ctx, name) })
+		if err == nil && (state.RequestKey == "" || there.Size() != cacheObj.Size() ||
+			there.ModTime(ctx).Sub(cacheObj.ModTime(ctx)).Abs() > item.c.fremote.Precision()) {
 			return nameTakenError{}
-		} else if !errors.Is(err, fs.ErrorObjectNotFound) {
+		} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
 			return fmt.Errorf("vfs cache: failed to look for another file with this name: %w", err)
 		} else if err = current(); err != nil {
 			return err

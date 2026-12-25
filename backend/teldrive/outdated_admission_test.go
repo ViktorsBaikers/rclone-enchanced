@@ -63,6 +63,7 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 		{name: "upload host, stored, replaced", option: func(f *Fs) { f.opt.UploadHost = f.opt.ApiHost }, completed: true, replaced: true},
 		{name: "smaller chunks, stored, replaced", option: func(f *Fs) { f.opt.ChunkSize /= 2 }, completed: true, replaced: true},
 		{name: "longer, stored, moved and replaced", change: grow, completed: true, moved: true, replaced: true},
+		{name: "stored, replaced", completed: true, replaced: true},
 		{name: "edited, longer, session missing", change: grow, edit: true, missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,7 +169,12 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 			} else {
 				s.eventually("film", data)
 			}
-			assert.NotContains(t, lines.String()[before:], errAdmissionConflict.Error(), "an error that is solved at once")
+			if tc.change != nil || tc.option != nil {
+				assert.NotContains(t, lines.String()[before:], errAdmissionConflict.Error(), "an error that is solved at once")
+			} else {
+				require.Eventually(t, func() bool { return strings.Contains(lines.String(), "upload held") }, 20*time.Second, 20*time.Millisecond)
+				assert.Equal(t, 1, strings.Count(lines.String()[before:], "Failed to copy"))
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if tc.newer {
