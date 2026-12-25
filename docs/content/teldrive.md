@@ -669,8 +669,8 @@ It is uploaded once a program has completed it, and the log says so:
 
 Other writes, such as a new tag, or a cut to nothing alone, stay in the cache,
 and the file stays held. The log says that too.
-Only a file that a program was changing in place, where the rest comes from the
-remote, is uploaded after any write.
+The same is true for a file that a program was changing in place, where the rest
+comes from the remote: nothing shows which of its changes are missing.
 
 A held file can be complete, for example if its program had not closed it yet.
 Compare its size with the source, or play its end. If it is complete, run in its

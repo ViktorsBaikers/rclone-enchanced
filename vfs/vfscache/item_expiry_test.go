@@ -1014,14 +1014,41 @@ func TestCutOffEditIsNotSent(t *testing.T) {
 			assert.Equal(t, old, remote())
 		})
 	}
-	withImage(t, c, image, func(c *Cache) {
-		item, _ := c.get("file")
-		require.NoError(t, item.Open(o))
-		_, err := item.WriteAt([]byte("NEW VERSION"), 4)
-		require.NoError(t, err)
-		require.NoError(t, item.Close(nil))
-		require.Eventually(t, func() bool { return remote() == "the NEW VERSION of the file" }, 10*time.Second, time.Millisecond)
-	})
+	// Nor does one that changes some of it, as nobody knows what is still missing.
+	for _, test := range []struct {
+		text string
+		pos  int64
+		cut  bool
+		grow int64
+		want string
+	}{
+		{text: "TAG", pos: 0, want: old},
+		{text: "TAG", pos: 0, want: old},
+		{grow: 40, want: old},
+		{cut: true, want: old},
+		{text: "copied again", cut: true, want: "copied again"},
+	} {
+		withImage(t, c, image, func(c *Cache) {
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(o))
+			if test.cut {
+				require.NoError(t, item.Truncate(0))
+			}
+			if test.grow > 0 {
+				require.NoError(t, item.Truncate(test.grow))
+			}
+			if test.text != "" {
+				_, err := item.WriteAt([]byte(test.text), test.pos)
+				require.NoError(t, err)
+			}
+			require.NoError(t, item.Close(nil))
+			if test.want == old {
+				time.Sleep(50 * time.Millisecond)
+				assert.NotEmpty(t, item.cutOffReason())
+			}
+			require.Eventually(t, func() bool { return remote() == test.want }, 10*time.Second, time.Millisecond)
+		})
+	}
 }
 
 // Other versions of rclone do not know what marks a file as cut off, but it is still
