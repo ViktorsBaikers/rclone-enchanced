@@ -696,13 +696,13 @@ type filePages struct {
 	f          *Fs
 	parameters url.Values
 	lookup     bool            // the parameters hold a name, which errors must not show
-	started    bool            // the first page was read
+	asked      map[string]bool // the cursors of the pages read so far
 }
 
 // next returns the files of the next page and if there are more pages.
 //
-// An answer that does not say what is in the folder is an error: taken
-// for an empty folder, it would make a sync delete the copy.
+// An answer that does not say what is in the folder, or never ends, is an
+// error: taken for the whole folder, it would make a sync delete the copy.
 func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, err error) {
 	opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/files", Parameters: p.parameters}
 	var page api.ReadMetadataResponse
@@ -715,7 +715,7 @@ func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, 
 		}
 		return retry, err
 	})
-	if errors.Is(err, fs.ErrorObjectNotFound) && p.started {
+	if errors.Is(err, fs.ErrorObjectNotFound) && len(p.asked) > 0 {
 		// The folder was there for the first page
 		return nil, false, fmt.Errorf("the folder went away while it was listed: %w", dircache.ErrNamespaceChanged)
 	}
@@ -725,7 +725,6 @@ func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, 
 	if page.Files == nil {
 		return nil, false, errors.New("the answer to a listing has no items")
 	}
-	p.started = true
 	for _, item := range page.Files {
 		if item.Id == "" || item.Name == "" {
 			return nil, false, errors.New("the answer to a listing has an item without a name or an ID")
@@ -734,6 +733,13 @@ func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, 
 	if page.NextCursor == "" {
 		return page.Files, false, nil
 	}
+	if p.asked[page.NextCursor] {
+		return nil, false, errors.New("the pages of a listing go round in a circle")
+	}
+	if p.asked == nil {
+		p.asked = map[string]bool{}
+	}
+	p.asked[page.NextCursor] = true
 	p.parameters.Set("cursor", page.NextCursor)
 	return page.Files, true, nil
 }
@@ -744,6 +750,16 @@ func (f *Fs) listPages(directoryID string, limit int64) *filePages {
 	parameters := url.Values{"limit": []string{strconv.FormatInt(limit, 10)}}
 	setParentParameter(parameters, directoryID)
 	return &filePages{f: f, parameters: parameters}
+}
+
+// countUnknown reports the n entries which a listing of dir leaves out as this
+// version does not know their kind. The error makes a sync delete nothing.
+func (f *Fs) countUnknown(ctx context.Context, dir string, n int) {
+	if n > 0 {
+		err := fmt.Errorf("the listing is not complete: %d entries are neither a file nor a folder", n)
+		fs.Errorf(fs.LogDirName(f, dir), "%v", err)
+		_ = fs.CountError(ctx, err)
+	}
 }
 
 // checkListed fails with ErrNamespaceChanged once dir no longer resolves to
@@ -926,6 +942,7 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 	listing := f.dirCache.StartListing(dir)
 	var pages *filePages
 	var all fs.DirEntries
+	unknown := 0
 	for more := true; more; {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 			return nil, err
@@ -967,6 +984,8 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 				if err == nil {
 					all = append(all, o)
 				}
+			default:
+				unknown++
 			}
 		}
 	}
@@ -978,6 +997,7 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 	if err := f.dirCache.CheckListing(listing); err != nil {
 		return nil, err
 	}
+	f.countUnknown(ctx, dir, unknown)
 	return all, nil
 }
 
@@ -1065,7 +1085,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 		}
 		return check(ids)
 	}
-	orphans := 0
+	orphans, unknown := 0, 0
 	for i := range items {
 		remote, ok, err := f.recursiveRemote(dir, directoryID, byID, &items[i])
 		if err != nil {
@@ -1092,6 +1112,8 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 			if err == nil {
 				entries = append(entries, o)
 			}
+		default:
+			unknown++
 		}
 		if len(entries) >= 1000 {
 			if err := flush(false); err != nil {
@@ -1099,6 +1121,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 			}
 		}
 	}
+	f.countUnknown(ctx, dir, unknown)
 	if err := flush(true); err != nil {
 		return err
 	}
@@ -1273,6 +1296,9 @@ func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInf
 		}
 		for _, file := range files {
 			if file.Name == encodedLeaf {
+				if file.Kind != "file" && file.Kind != "folder" {
+					return nil, errors.New("the entry with this name is neither a file nor a folder")
+				}
 				return []api.FileInfo{file}, nil
 			}
 		}

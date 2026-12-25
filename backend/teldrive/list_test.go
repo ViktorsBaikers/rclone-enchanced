@@ -1,17 +1,21 @@
 package teldrive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,13 +102,15 @@ func newListingFs(t *testing.T, page map[string]string) *Fs {
 const firstPage = `{"items":[{"id":"a-id","parentId":"dir-id","name":"a","kind":"file"}],"nextCursor":"c2"}`
 
 // An answer that does not say what is in the folder is an error, not an empty
-// page.
+// page, and so are pages without an end.
 func TestListingAnswers(t *testing.T) {
 	for name, list := range listings {
 		for _, answer := range []string{
 			`{}`, `null`, `{"items":null}`, `{"items":{}}`, `{"items":"x"}`, `[]`,
 			`{"items":[null]}`, `{"items":[{"id":"b-id","kind":"file"}]}`, `{"items":[{"name":"b","kind":"file"}]}`,
 			`{"error":{"code":"internal","message":"x"}}`,
+			firstPage,
+			`{"items":[],"nextCursor":"c1"}`,
 		} {
 			t.Run(name+"/"+answer, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -141,4 +147,34 @@ func TestListing404IsNotMissing(t *testing.T) {
 	for _, name := range []string{"ListP", "ListR"} {
 		assert.ErrorIs(t, listings[name](t.Context(), newListingFs(t, nil)), dircache.ErrNamespaceChanged, name)
 	}
+}
+
+// An entry of a kind this version does not know is left out, and counts as an
+// error so that a sync does not delete its copy.
+func TestListingUnknownKind(t *testing.T) {
+	page := map[string]string{"": `{"items":[{"id":"a-id","parentId":"dir-id","name":"a","kind":"file"},` +
+		`{"id":"b-id","parentId":"dir-id","name":"b","kind":"link"},{"id":"c-id","parentId":"dir-id","name":"c","kind":"link"}]}`}
+	countError := fs.CountError
+	fs.CountError = func(ctx context.Context, err error) error { return accounting.Stats(ctx).Error(err) }
+	defer func() { fs.CountError = countError }()
+	for _, recursive := range []bool{false, true} {
+		var logs bytes.Buffer
+		previous := slog.Default().Handler()
+		fs.SetLogger(slog.NewTextHandler(&logs, nil))
+		defer fs.SetLogger(previous)
+		ctx := accounting.WithStatsGroup(t.Context(), t.Name()+strconv.FormatBool(recursive))
+		f := newListingFs(t, page)
+		list := f.ListP
+		if recursive {
+			list = f.ListR
+		}
+		var got []string
+		require.NoError(t, list(ctx, "dir", collectRemotes(&got)))
+		assert.Equal(t, []string{"dir/a"}, got)
+		assert.True(t, accounting.Stats(ctx).Errored())
+		assert.Equal(t, 1, strings.Count(logs.String(), "2 entries are neither"), logs.String())
+	}
+	_, err := newListingFs(t, page).NewObject(t.Context(), "dir/b")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, fs.ErrorObjectNotFound)
 }
