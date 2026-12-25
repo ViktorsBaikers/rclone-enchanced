@@ -123,11 +123,11 @@ func (item *Item) _renewAdmission(ctx context.Context) error {
 	var o fs.Object
 	var endErr, err error
 	unlockMutexForCall(&item.mu, func() {
-		if endErr = ender.EndUploadAdmission(ctx); endErr == nil {
+		if endErr = ender.EndUploadAdmission(ctx); endErr == nil || writeback.IsConflict(endErr) {
 			o, err = item.c.fremote.NewObject(ctx, name)
 		}
 	})
-	if endErr != nil {
+	if endErr != nil && !writeback.IsConflict(endErr) {
 		return fmt.Errorf("vfs cache: failed to end the upload of an older version of this file: %w", endErr)
 	} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
 		return fmt.Errorf("vfs cache: failed to compare with the remote version: %w", err)
@@ -136,6 +136,10 @@ func (item *Item) _renewAdmission(ctx context.Context) error {
 	}
 	item._newUploadGeneration()
 	if err == nil {
+		// That upload was stored, so o came later whatever its time is, unless it is
+		// the version that the file was made from.
+		item.info.Conflict = item.info.Conflict || endErr != nil &&
+			(item.info.Fingerprint == "" || !sameVersion(item.info.Fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint)))
 		item._checkNewer(o, true)
 	}
 	if !item.info.Conflict {

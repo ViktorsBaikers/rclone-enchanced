@@ -386,6 +386,9 @@ func (c *copy) copy(ctx context.Context) (newDst fs.Object, err error) {
 			continue
 		}
 	}
+	if errors.Is(err, fs.ErrUploadAdmissionOutdated) {
+		return newDst, err // the mount begins a new upload at once
+	}
 	if err != nil {
 		err = fs.CountError(ctx, err)
 		fs.ErrorfCtx(ctx, c.src, "Failed to copy: %v", err)

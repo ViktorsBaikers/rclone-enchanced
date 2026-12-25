@@ -135,7 +135,7 @@ func TestConflictHoldSurvivesRenames(t *testing.T) {
 		return strings.Contains(c.HeldItem("a.txt"), reason)
 	}, 15*time.Second, 5*time.Millisecond)
 	assert.True(t, c.HeldInTree("a.txt"))
-	assert.Equal(t, 1, logs.lines("ERROR", reason+"; the remote has another file with this name; this one is not sent before rclone restarts"))
+	assert.Equal(t, 1, logs.lines("ERROR", reason+"; the remote has another file with this name; this one is not sent before you rename it or delete the other one on the remote"))
 
 	require.NoError(t, c.Rename("a.txt", "b.txt", nil))
 	write("c.txt", "other")

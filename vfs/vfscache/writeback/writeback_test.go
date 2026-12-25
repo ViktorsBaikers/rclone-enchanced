@@ -1,6 +1,7 @@
 package writeback
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"crypto/sha256"
@@ -15,7 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"slices"
@@ -1298,4 +1301,43 @@ func TestWritebackHoldsAfterRepeatedConflict(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a new write must run a conflict-held item again")
 	}
+}
+
+// An item that conflicts hold is tried again every 5 minutes, with one line in the
+// log for all of them, so it is sent when the other file has gone from the remote.
+func TestWritebackLooksAgainAfterConflict(t *testing.T) {
+	var log bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	synctest.Test(t, func(t *testing.T) {
+		wb, cancel := newTestWriteBack(t)
+		defer cancel()
+		var calls atomic.Int32
+		var gone atomic.Bool
+		id := wb.Add(0, "conflict", 4, true, func(context.Context) error {
+			calls.Add(1)
+			if gone.Load() {
+				return nil
+			}
+			return uploadConflictError{}
+		})
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.EqualValues(t, 3, calls.Load())
+		for i := range 12 {
+			require.NotEmpty(t, wb.Held(id))
+			if i == 6 {
+				wb.Rename(id, "renamed")
+			}
+			time.Sleep(maxUploadDelay)
+			synctest.Wait()
+			assert.EqualValues(t, 4+i, calls.Load())
+		}
+		assert.Equal(t, 1, strings.Count(log.String(), "upload held"))
+		gone.Store(true)
+		time.Sleep(maxUploadDelay)
+		synctest.Wait()
+		assert.EqualValues(t, 16, calls.Load())
+		assert.Empty(t, wb.Queue())
+	})
 }

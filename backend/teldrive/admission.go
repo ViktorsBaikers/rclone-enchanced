@@ -1138,13 +1138,14 @@ func (f *Fs) outdatedAdmission() error {
 }
 
 // EndUploadAdmission aborts the session of the stored admission. If that is not
-// possible any more, the session has stored its file already.
+// possible any more, the session has stored its file already. It returns a
+// conflict if the server has another file there since.
 func (f *Fs) EndUploadAdmission(ctx context.Context) error {
 	store, ok := admissionStore(ctx)
 	if !ok || f.opt.GuardedUpload {
 		return errAdmissionConflict
 	}
-	state, err := store.LoadUploadAdmission(ctx)
+	state, request, err := loadDurableAdmission(ctx, store)
 	if err != nil {
 		return err
 	}
@@ -1156,14 +1157,30 @@ func (f *Fs) EndUploadAdmission(ctx context.Context) error {
 		return err
 	}
 	session, err := o.getUploadSession(ctx, state.UploadID)
-	if errors.Is(err, errSessionMissing) || sessionHasEnded(err) {
+	leaf, directoryID := f.opt.Enc.ToStandardName(request.Name), parentIDOrRoot(request.ParentId)
+	if errors.Is(err, errSessionMissing) {
+		_, err = o.presentUpload(ctx, state.UploadID, *request, leaf, directoryID)
+		if errors.Is(err, fs.ErrorObjectNotFound) {
+			return nil // the folder is gone too, or it is another server
+		}
+		return err
+	}
+	if sessionHasEnded(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	switch session.State {
-	case "completed", "aborted", "expired":
+	case "completed":
+		files, err := f.findObject(ctx, directoryID, leaf)
+		if err == nil && len(files) != 0 && files[0].Id != session.FileId {
+			return errCommittedConflict // what it stored was moved away
+		} else if errors.Is(err, fs.ErrorObjectNotFound) {
+			return nil
+		}
+		return err
+	case "aborted", "expired":
 		return nil
 	}
 	return errAdmissionUnresolved // it is storing the file now

@@ -39,6 +39,9 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 		missing   bool                            // the server does not know the first session
 		edit      bool                            // the film was there before and is changed in part
 		newer     bool                            // the server has a file from someone else
+		read      bool                            // a program reads the film before it is due
+		replaced  bool                            // someone else has replaced what the first session stored, by a file with an older time
+		moved     bool                            // and has moved it to another name before
 		aborts    int                             // which fail
 		noDelay   bool                            // the next start has no write-back delay, so that nothing tries again
 	}{
@@ -54,6 +57,14 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 		{name: "larger chunks", option: func(f *Fs) { f.opt.ChunkSize *= 2 }, same: true},
 		{name: "smaller chunks", option: func(f *Fs) { f.opt.ChunkSize /= 2 }},
 		{name: "another server", option: func(f *Fs) { f.opt.UploadHost = f.opt.ApiHost }, missing: true},
+		{name: "smaller chunks, newer file", option: func(f *Fs) { f.opt.ChunkSize /= 2 }, newer: true},
+		{name: "smaller chunks, newer file, read", option: func(f *Fs) { f.opt.ChunkSize /= 2 }, newer: true, read: true},
+		{name: "longer, stored, replaced", change: grow, completed: true, replaced: true},
+		{name: "upload host, stored, replaced", option: func(f *Fs) { f.opt.UploadHost = f.opt.ApiHost }, completed: true, replaced: true},
+		{name: "smaller chunks, stored, replaced", option: func(f *Fs) { f.opt.ChunkSize /= 2 }, completed: true, replaced: true},
+		{name: "longer, stored, moved and replaced", change: grow, completed: true, moved: true, replaced: true},
+		{name: "stored, replaced", completed: true, replaced: true},
+		{name: "edited, longer, session missing", change: grow, edit: true, missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := b3CaptureLogs(t)
@@ -112,6 +123,13 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 			if tc.newer {
 				s.store("", "film", time.Now().Add(time.Hour), []byte("newer"))
 			}
+			if tc.moved {
+				s.at("film").Name = "moved"
+			}
+			if tc.replaced {
+				s.store("", "film", time.Unix(1000, 0), []byte("newer"))
+				tc.newer = true
+			}
 			stored := len(s.stored)
 			s.mu.Unlock()
 			if tc.change != nil {
@@ -131,17 +149,31 @@ func TestWriteBackAfterOutdatedAdmission(t *testing.T) {
 			writeBack := 20 * time.Millisecond
 			if tc.noDelay {
 				writeBack = 0
+			} else if tc.read {
+				writeBack = 3 * time.Second
 			}
+			before := len(lines.String())
 			v = mount(tc.option, writeBack)
 			node, err := v.Stat("film")
 			require.NoError(t, err, "the mount does not show the file")
 			assert.EqualValues(t, len(data), node.Size())
+			if tc.read {
+				body, err := v.ReadFile("film")
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(data, body))
+			}
 			if tc.newer {
 				require.Eventually(t, func() bool { return strings.Contains(lines.String(), "the remote has another file with this name") },
 					20*time.Second, 20*time.Millisecond)
 				time.Sleep(200 * time.Millisecond)
 			} else {
 				s.eventually("film", data)
+			}
+			if tc.change != nil || tc.option != nil {
+				assert.NotContains(t, lines.String()[before:], errAdmissionConflict.Error(), "an error that is solved at once")
+			} else {
+				require.Eventually(t, func() bool { return strings.Contains(lines.String(), "upload held") }, 20*time.Second, 20*time.Millisecond)
+				assert.Equal(t, 1, strings.Count(lines.String()[before:], "Failed to copy: "+errAdmissionConflict.Error()))
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()

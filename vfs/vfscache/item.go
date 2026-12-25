@@ -1642,12 +1642,15 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		ci.NameTransform = nil
 	}
 	name := item.name
-	if state, _ := item._admissionStateLocked(); item.info.Conflict && state.RequestKey == "" {
-		// A rename has dropped the request which the remote refused.
-		unlockMutexForCall(&item.mu, func() { _, err = item.c.fremote.NewObject(ctx, name) })
-		if err == nil {
+	if state, _ := item._admissionStateLocked(); item.info.Conflict {
+		// A rename has dropped the request which the remote refused, or the other
+		// file is still there, unless it is what an upload of this one has stored.
+		var there fs.Object
+		unlockMutexForCall(&item.mu, func() { there, err = item.c.fremote.NewObject(ctx, name) })
+		if err == nil && (state.RequestKey == "" || there.Size() != cacheObj.Size() ||
+			there.ModTime(ctx).Sub(cacheObj.ModTime(ctx)).Abs() > item.c.fremote.Precision()) {
 			return nameTakenError{}
-		} else if !errors.Is(err, fs.ErrorObjectNotFound) {
+		} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
 			return fmt.Errorf("vfs cache: failed to look for another file with this name: %w", err)
 		} else if err = current(); err != nil {
 			return err
@@ -2216,7 +2219,7 @@ func (item *Item) _checkNewer(o fs.Object, sent bool) {
 		item.info.Conflict = true
 	}
 	if item.info.Conflict {
-		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and then restart rclone",
+		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and it is uploaded within 5 minutes",
 			fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
 	}
 }
@@ -2321,7 +2324,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 			if item.info.Dirty && !item.guardActive {
 				item.info.SourceEnd = new(int64) // a file made here
 			}
-			item.info.Fingerprint = remoteFingerprint
+			if state, _ := item._admissionStateLocked(); !item.info.Dirty || item.guardActive || state.RequestKey == "" {
+				item.info.Fingerprint = remoteFingerprint
+			} // else o can be newer than the upload that has begun, which _renewAdmission has to find out
 		}
 		if item.guardActive && item.info.Dirty {
 			// A dirty guarded generation owns its backing bytes and identity.
