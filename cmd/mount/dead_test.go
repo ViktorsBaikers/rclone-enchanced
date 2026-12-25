@@ -11,8 +11,10 @@ import (
 	"bazil.org/fuse"
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func skipWithoutFUSE(t *testing.T) {
@@ -85,4 +87,44 @@ func TestMountOnDeadMount(t *testing.T) {
 		_, err := newMount(t, dir).Mount()
 		require.ErrorContains(t, err, "holds 2 files or folders")
 	})
+}
+
+// At its end rclone takes away its mount also if it is in use, but no other one
+// at the same place.
+func TestMountInUseAtEnd(t *testing.T) {
+	skipWithoutFUSE(t)
+	dir := t.TempDir()
+	var conn *fuse.Conn
+	ended := make(chan error, 1)
+	mnt := newMount(t, dir)
+	mnt.MountFn = func(*vfs.VFS, string, *mountlib.Options) (_ <-chan error, _ func() error, _ string, err error) {
+		conn, err = fuse.Mount(dir, fuse.Subtype("rclone"))
+		return ended, func() error { return fuse.Unmount(dir) }, dir, err
+	}
+	_, err := mnt.Mount()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fuse.Unmount(dir) })
+	user, err := unix.Open(dir, unix.O_PATH, 0)
+	require.NoError(t, err)
+	defer func() { _ = unix.Close(user) }()
+	require.ErrorContains(t, mnt.Unmount(), "busy")
+	require.NoError(t, conn.Close())
+	ended <- nil
+	require.NoError(t, mnt.Wait())
+	require.NoError(t, mountlib.CheckMountEmpty(dir), "left behind")
+
+	next := newMount(t, dir)
+	_, err = next.Mount()
+	require.NoError(t, err)
+	mnt = newMount(t, t.TempDir())
+	mnt.MountFn = func(*vfs.VFS, string, *mountlib.Options) (<-chan error, func() error, string, error) {
+		return ended, func() error { return fuse.Unmount(dir) }, dir, nil
+	}
+	_, err = mnt.Mount()
+	require.NoError(t, err)
+	ended <- nil
+	require.NoError(t, mnt.Wait())
+	requireFilm(t, dir)
+	require.NoError(t, next.Unmount())
+	require.NoError(t, next.Wait())
 }

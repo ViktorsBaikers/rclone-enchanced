@@ -57,6 +57,10 @@ umount /path/to/local/mount
 The umount operation can fail, for example when the mountpoint is busy.
 When that happens, it is the user's responsibility to stop the mount manually.
 
+On Linux, rclone unmounts lazily when it ends and the mount is busy. Files that
+are open in the mount then give errors. What was written to the VFS cache stays
+there and is uploaded after the next start.
+
 On Linux, a mount that an rclone left behind when it crashed or was killed, with
 the error "transport endpoint is not connected", does not stop the next one:
 rclone unmounts it when it mounts at the same place again. It does not touch a

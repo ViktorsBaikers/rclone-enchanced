@@ -166,3 +166,37 @@ func removeDeadMount(mountpoint string) (removed bool, err error) {
 	fs.Logf(mountpoint, "Unmounted the dead mount of an earlier rclone (%s)", dead.Source)
 	return true, nil
 }
+
+// mountID identifies the mount at mountpoint as long as it is there.
+func mountID(mountpoint string) int {
+	m := openTopMount(mountpoint)
+	if m == nil {
+		return -1
+	}
+	defer m.close()
+	return m.ID
+}
+
+// isMounted reports whether the mount with the ID is still at mountpoint. If its
+// server has ended, another mount may have the ID by now, but that is not dead.
+func isMounted(mountpoint string, id int, ended bool) bool {
+	m := openTopMount(mountpoint)
+	if m == nil {
+		return false
+	}
+	defer m.close()
+	return m.ID == id && strings.Contains(m.FSType, "rclone") && (!ended || m.isDead())
+}
+
+// detachMount unmounts the mount with the ID also if it is in use.
+func detachMount(mountpoint string, id int) error {
+	m := openTopMount(mountpoint)
+	if m == nil {
+		return errors.New("not mounted any more")
+	}
+	defer m.close()
+	if m.ID != id {
+		return errors.New("another mount is there")
+	}
+	return m.detach()
+}
