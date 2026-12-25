@@ -132,11 +132,15 @@ func TestNewerRemoteIsNotReplacedByWaitingFile(t *testing.T) {
 					r.WriteObject(ctx, "full.txt", "of another client", time.Now().Add(time.Hour))
 				}
 				f.restore()
-				c.writeback.Resume()
 				item, _ := c.get("full.txt")
+				item.mu.Lock()
+				item.compared = item.compared.Add(-compareAge) // the upload comes later
+				item.mu.Unlock()
+				c.writeback.Resume()
 				require.Eventually(t, func() bool {
+					uploading, queued := c.writeback.Stats()
 					queue := c.writeback.Queue()
-					return !item.IsDirty() || len(queue) == 1 && queue[0].Tries > 0
+					return uploading == 0 && (queued == 0 || len(queue) == 1 && queue[0].Tries > 0)
 				}, 10*time.Second, time.Millisecond)
 				got, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "full.txt"))
 				require.NoError(t, err)
@@ -146,7 +150,6 @@ func TestNewerRemoteIsNotReplacedByWaitingFile(t *testing.T) {
 				} else {
 					assert.Equal(t, "my changes", string(got))
 				}
-				require.Eventually(t, func() bool { uploading, _ := c.writeback.Stats(); return uploading == 0 }, 10*time.Second, time.Millisecond)
 			})
 		}
 	}

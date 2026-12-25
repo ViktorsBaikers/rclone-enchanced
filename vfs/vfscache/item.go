@@ -104,6 +104,7 @@ type Item struct {
 	handles           int          // file handles that hold the item, opened or not
 	owner             any          // the file of the first of these handles
 	waited            bool         // changed in an earlier run and not since, see _compareWithRemote
+	compared          time.Time    // when it was compared with the remote last
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	savedRead         int64        // how much of the file was present at the last of them
@@ -1989,6 +1990,9 @@ func (item *Item) reload(ctx context.Context) error {
 	if !renamed && !begun && obj != nil {
 		item._checkNewer(obj)
 	}
+	if obj != nil || errors.Is(lookupErr, fs.ErrorObjectNotFound) {
+		item.compared = time.Now()
+	}
 	item.mu.Unlock()
 	if renamed {
 		return errors.New("reload: file was renamed meanwhile") // so that is not its object
@@ -2047,13 +2051,18 @@ func (item *Item) _checkNewer(o fs.Object) {
 	}
 }
 
+// compareAge is how long a comparison with the remote is good enough for an upload.
+// The start needs it for files which are due at once.
+const compareAge = 10 * time.Second
+
 // _compareWithRemote is _checkNewer right before the upload, as the start can be a
 // day ago, or could not reach the remote. An upload waits until this can be told. It
-// returns the version on the remote, if there is one.
+// returns the version on the remote, if there is one and it had to look.
 //
 // Call with the lock held. It may unlock.
 func (item *Item) _compareWithRemote(ctx context.Context) (o fs.Object, err error) {
-	if state, _ := item._admissionStateLocked(); !item.waited || item.info.Conflict || item._isCutOff() || state.RequestKey != "" {
+	if state, _ := item._admissionStateLocked(); !item.waited || item.info.Conflict || item._isCutOff() || state.RequestKey != "" ||
+		time.Since(item.compared) < compareAge {
 		return nil, nil
 	}
 	name := item.name
