@@ -672,6 +672,18 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 	return usage, nil
 }
 
+// countUnlisted counts the errors of the upstreams which couldn't list dir. The
+// entries of the others are still used, but a sync must not take those missing
+// for deleted.
+func (f *Fs) countUnlisted(ctx context.Context, dir string, errs Errors) {
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, fs.ErrorDirNotFound) {
+			fs.ErrorfCtx(ctx, fs.LogDirName(f, dir), "the listing is not complete: %v", err)
+			_ = fs.CountError(ctx, err)
+		}
+	}
+}
+
 // List the objects and directories in dir into entries.  The
 // entries can be returned in any order but should be for a
 // complete directory.
@@ -709,6 +721,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		}
 		return nil, errs.Err()
 	}
+	f.countUnlisted(ctx, dir, errs)
 	return f.mergeDirEntries(entriesList)
 }
 
@@ -768,6 +781,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 		}
 		return errs.Err()
 	}
+	f.countUnlisted(ctx, dir, errs)
 	entries, err := f.mergeDirEntries(entriesList)
 	if err != nil {
 		return err
