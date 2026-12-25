@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/lib/pacer"
@@ -62,6 +63,9 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 			return true
 		}
 		switch {
+		case r.URL.Path == "/api/v1/files" && r.URL.Query().Get("parentId") == findParent:
+			x.bads.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
 		case r.URL.Path == "/api/v1/files":
 			if !throttled("list", x.lists.Add(1)) {
 				_, _ = io.WriteString(w, `{"files":[]}`)
@@ -419,4 +423,31 @@ func TestNamespacePacerOnlyWaitsAfterFailures(t *testing.T) {
 	assert.Equal(t, 2*time.Second, now.gaps[len(now.gaps)-1])
 	assert.Greater(t, now.after, 5*time.Second)
 	assert.GreaterOrEqual(t, now.burst, 100*time.Millisecond)
+}
+
+// The server fails for one folder: the readers of all others do not wait for
+// the retries.
+func TestFailingFolderDoesNotSlowOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := newPacerFixture(t, throttle{})
+		list := func(id string) error {
+			_, err := x.o.fs.readMetaDataForID(x.ctx, id, &api.MetadataRequestOptions{Limit: 100})
+			return err
+		}
+		var broken sync.WaitGroup
+		for range 5 {
+			broken.Go(func() { assert.Error(t, list(findParent)) })
+		}
+		start := time.Now()
+		for time.Since(start) < 3*time.Second {
+			before := time.Now()
+			require.NoError(t, list(rootID))
+			require.Less(t, time.Since(before), 50*time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
+		}
+		broken.Wait()
+		took := time.Since(start)
+		require.Less(t, took, time.Minute)
+		require.LessOrEqual(t, x.bads.Load(), int32(5+took/(100*time.Millisecond)+1), "retries are limited together")
+	})
 }

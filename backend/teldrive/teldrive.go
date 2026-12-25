@@ -721,7 +721,7 @@ func (f *Fs) readMetaDataForID(ctx context.Context, directoryID string, options 
 		opts.Parameters.Set("status", options.Status)
 	}
 	var info api.ReadMetadataResponse
-	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+	err := f.pacer.Split(directoryID).CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, nil, &info)
 		return shouldRetry(ctx, resp, err)
 	})
