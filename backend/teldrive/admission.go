@@ -426,8 +426,12 @@ func (f *Fs) selectUploadAdmission(ctx context.Context, kind string, source fs.O
 			request.Size != sourceFingerprint.Size || !request.ModTime.Equal(sourceFingerprint.ModTime) ||
 			request.MimeType != sourceFingerprint.MIME || request.Encryption != f.opt.EncryptFiles ||
 			request.ConflictPolicy != "replace" || request.PreferredPartSize <= 0 || request.PreferredPartSize > int64(f.opt.ChunkSize) ||
-			request.PreferredPartSize%tdhash.BlockSize != 0) {
+			request.PreferredPartSize%tdhash.BlockSize != 0 || state.PartSize < 0 || state.PartSize > request.PreferredPartSize ||
+			state.PartSize%tdhash.BlockSize != 0) {
 			return nil, errAdmissionConflict
+		}
+		if request != nil && state.PartSize != 0 {
+			request.PreferredPartSize = state.PartSize
 		}
 		digest := admissionDigest([]any{identity.remote, identity.source, identity.sourcePath, identity.requestedTarget, fingerprint})
 		binding := hex.EncodeToString(digest[:])
@@ -816,8 +820,7 @@ func (a *uploadAdmission) setPartSize(size int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.request = cloneAdmissionRequest(a.request)
-	a.request.PreferredPartSize = size
-	a.durable.Request, _ = json.Marshal(a.request)
+	a.request.PreferredPartSize, a.durable.PartSize = size, size
 }
 
 // restart makes the next attempt send the same request as a new one, because the

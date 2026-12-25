@@ -79,7 +79,8 @@ func (store *itemAdmissionStore) StoreUploadAdmission(ctx context.Context, state
 		state.RequestKey != "" && state.UploadID == ""
 	if state.Generation != previous.Generation ||
 		(previous.RequestKey != "" && (previous.RequestKey != state.RequestKey && !restart ||
-			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request) && !restart)) ||
+			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request) ||
+			previous.PartSize != state.PartSize && !restart)) ||
 		(previous.UploadID != "" && previous.UploadID != state.UploadID && !restart) {
 		return errors.New("vfs cache: conflicting upload admission")
 	}
