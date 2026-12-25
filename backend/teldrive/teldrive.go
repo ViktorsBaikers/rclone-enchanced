@@ -124,7 +124,8 @@ Minimum: 64 MiB, Maximum: 1984 MiB.
 			Name:    "chunk_size",
 			Default: defaultChunkSize,
 		}, {
-			Name: "link_password",
+			Name:      "link_password",
+			Sensitive: true,
 			Help: `Password to set on created public links.
 
 When set, all public links created via the link command will require
