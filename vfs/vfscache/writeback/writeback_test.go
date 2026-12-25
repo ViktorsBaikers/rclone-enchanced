@@ -787,6 +787,42 @@ func TestWriteBackRenameSameName(t *testing.T) {
 	assert.Equal(t, "two", wbItem1.name)
 }
 
+// Whoever waits for the end of an upload must not queue it again if it left the
+// queue meanwhile, as it was removed or had succeeded.
+func TestWriteBackCancelRemovedUpload(t *testing.T) {
+	for name, result := range map[string]error{"removed": context.Canceled, "succeeded": nil} {
+		t.Run(name, func(t *testing.T) {
+			wb, cancel := newTestWriteBack(t)
+			defer cancel()
+			for range 50 {
+				started := make(chan struct{}, 1)
+				var id Handle
+				wb.SetID(&id)
+				wb.Add(id, "one", 10, true, func(ctx context.Context) error {
+					started <- struct{}{}
+					<-ctx.Done()
+					return result
+				})
+				require.NoError(t, wb.SetExpiry(id, time.Now(), 0))
+				<-started
+				var wg sync.WaitGroup
+				wg.Go(func() { wb.Rename(id, "two") })
+				if result != nil {
+					wg.Go(func() { wb.Remove(id) })
+				}
+				wg.Wait()
+				wb.mu.Lock()
+				assert.Empty(t, wb.lookup)
+				assert.Empty(t, wb.items)
+				wb.mu.Unlock()
+				if t.Failed() {
+					return
+				}
+			}
+		})
+	}
+}
+
 func TestWriteBackCancelUpload(t *testing.T) {
 	wb, cancel := newTestWriteBack(t)
 	defer cancel()

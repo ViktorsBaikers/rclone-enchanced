@@ -350,9 +350,8 @@ func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putF
 		return wbItem.id
 	} else if modified {
 		wbItem.held, wbItem.conflicts = "", 0
-		if wbItem.uploading {
-			// We are uploading already so cancel the upload
-			wb._cancelUpload(wbItem)
+		if !wb._cancelUpload(wbItem) {
+			wbItem = wb._newItem(id, name, size)
 		}
 		wb._requeue(wbItem)
 		// Kick the timer on
@@ -376,9 +375,8 @@ func (wb *WriteBack) _remove(id Handle) (found bool) {
 	wbItem, found := wb.lookup[id]
 	if found {
 		fs.Debugf(wbItem.name, "vfs cache: cancelling writeback (uploading %v) %p item %d", wbItem.uploading, wbItem, wbItem.id)
-		if wbItem.uploading {
-			// We are uploading already so cancel the upload
-			wb._cancelUpload(wbItem)
+		if !wb._cancelUpload(wbItem) {
+			return found
 		}
 		// Remove the item from the heap
 		wb._removeItem(wbItem)
@@ -410,9 +408,8 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	if !ok {
 		return
 	}
-	if wbItem.uploading {
-		// We are uploading already so cancel the upload
-		wb._cancelUpload(wbItem)
+	if !wb._cancelUpload(wbItem) {
+		return
 	}
 
 	// Check to see if there are any uploads with the existing
@@ -568,28 +565,38 @@ func (wb *WriteBack) Held(id Handle) string {
 	return ""
 }
 
-// cancel the upload - the item should be on the heap after this returns
+// cancel the upload if there is one - the item should be on the heap then after
+// this returns
+//
+// It returns false if the item has left the queue meanwhile, as its upload ended
+// or somebody else removed it. On the heap it would be uploaded once more, and
+// nobody could stop that.
 //
 // call with lock held
-func (wb *WriteBack) _cancelUpload(wbItem *writeBackItem) {
+func (wb *WriteBack) _cancelUpload(wbItem *writeBackItem) bool {
 	if !wbItem.uploading {
-		return
+		return true
 	}
 	fs.Debugf(wbItem.name, "vfs cache: cancelling upload")
-	if wbItem.cancel != nil {
+	for wbItem.uploading { // whoever waits here too can have started it again
 		// Cancel the upload - this may or may not be effective
 		wbItem.cancel()
+		done := wbItem.done
 		// wait for the uploader to finish
 		//
 		// we need to wait without the lock otherwise the
 		// background part will never run.
 		wb.mu.Unlock()
-		<-wbItem.done
+		<-done
 		wb.mu.Lock()
+	}
+	if wb.lookup[wbItem.id] != wbItem {
+		return false
 	}
 	// uploading items are not on the heap so add them back
 	wb._pushItem(wbItem)
 	fs.Debugf(wbItem.name, "vfs cache: cancelled upload")
+	return true
 }
 
 // Cancel cancels the upload of the item, if there is one in progress, and does
