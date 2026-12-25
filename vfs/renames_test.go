@@ -13,6 +13,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -212,6 +213,44 @@ func TestLookupOfNewNameDuringRename(t *testing.T) {
 	require.Error(t, v.Rename("c", "d"))
 	_, err = v.Stat("d/s/f")
 	require.NoError(t, err)
+}
+
+// A file that gets changes while its directory moves is not uploaded to the old
+// name.
+func TestUploadDuringDirRename(t *testing.T) {
+	for _, writeBack := range []time.Duration{0, time.Hour} {
+		t.Run(writeBack.String(), func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			v.Opt.WriteBack = fs.Duration(writeBack) // the cache has these options too
+			putRemote(t, r, "a/f", "0123456789")
+			node, err := v.Stat("a/f")
+			require.NoError(t, err)
+			closed := make(chan error, 1)
+			f.hook = func(ctx context.Context, op, remote string) error {
+				switch op {
+				case "dirmoved":
+					h, err := node.Open(os.O_WRONLY | os.O_TRUNC)
+					require.NoError(t, err)
+					_, err = h.Write([]byte("new"))
+					require.NoError(t, err)
+					go func() { closed <- h.Close() }()
+					time.Sleep(50 * time.Millisecond)
+					for _, queued := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
+						require.NoError(t, v.cache.QueueSetExpiry(queued.ID, time.Now(), 0))
+					}
+					time.Sleep(50 * time.Millisecond)
+				case "put":
+					assert.Equal(t, "b", path.Dir(remote))
+				}
+				return nil
+			}
+			require.NoError(t, v.Rename("a", "b"))
+			require.NoError(t, <-closed)
+			uploadNow(t, v)
+			_, remote := everyFile(t, v)
+			assert.Equal(t, map[string]string{"b/f": "new"}, remote)
+		})
+	}
 }
 
 // A file that is still written gets its new name on the remote when that ends. By

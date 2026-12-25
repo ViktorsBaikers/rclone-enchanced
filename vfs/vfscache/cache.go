@@ -96,6 +96,9 @@ type Cache struct {
 	unsettled map[string][]string // names of moves with errMoveUnknown by record, protected by mu
 	forgetFn  func(name string)   // if set, makes the directory tree list a file again, protected by mu
 
+	pausedMu sync.Mutex // protects paused; never held while taking another lock
+	paused   []*Pause   // those of directories
+
 	preservedMu sync.Mutex          // protects preserved; never held while taking another lock
 	preserved   map[string]struct{} // OS paths of kept-aside unreadable-metadata data files
 
@@ -1594,13 +1597,19 @@ type Pause struct {
 	record string // see RecordMove
 	// see RecordDirMove
 	dirRecord string
+
+	dir   string        // see PauseDirUploads, "" for files
+	ended chan struct{} // closed by Resume, only for a directory
 }
 
 // PauseUploads stops the uploads of the changes under names, if there are any.
 // The caller has to call Resume. A rename in the cache does so too for the
 // items it renames or replaces.
 func (c *Cache) PauseUploads(names ...string) *Pause {
-	pause := &Pause{c: c}
+	return c.pauseUploads(&Pause{c: c}, names...)
+}
+
+func (c *Cache) pauseUploads(pause *Pause, names ...string) *Pause {
 	slices.Sort(names) // or two of them could wait for each other
 	names = slices.Compact(names)
 	var stopped []string
@@ -1651,9 +1660,27 @@ func (pause *Pause) Covers(name string) bool {
 	return item.pause == pause
 }
 
-// PauseDirUploads is PauseUploads for all files below the directory dir.
+// PauseDirUploads is PauseUploads for all files below the directory dir. Those
+// that get changes later wait for the end of the pause as well.
 func (c *Cache) PauseDirUploads(dir string) *Pause {
-	return c.PauseUploads(c.below(clean(dir) + "/")...)
+	dir = clean(dir) + "/"
+	own := &Pause{c: c, dir: dir, ended: make(chan struct{})}
+	c.pausedMu.Lock()
+	c.paused = append(c.paused, own)
+	c.pausedMu.Unlock()
+	return c.pauseUploads(own, c.below(dir)...)
+}
+
+// pausedDir returns the pause of a directory above name, or nil.
+func (c *Cache) pausedDir(name string) *Pause {
+	c.pausedMu.Lock()
+	defer c.pausedMu.Unlock()
+	for _, pause := range c.paused {
+		if strings.HasPrefix(name, pause.dir) {
+			return pause
+		}
+	}
+	return nil
 }
 
 // Resume ends the pause.
@@ -1662,6 +1689,15 @@ func (pause *Pause) Resume() {
 	pause.c.removeRecord(pause.dirRecord)
 	pause.dirRecord = ""
 	pause.resumeItems()
+	if pause.dir == "" {
+		return
+	}
+	pause.c.pausedMu.Lock()
+	defer pause.c.pausedMu.Unlock()
+	if i := slices.Index(pause.c.paused, pause); i >= 0 {
+		pause.c.paused = slices.Delete(pause.c.paused, i, i+1)
+		close(pause.ended)
+	}
 }
 
 func (pause *Pause) resumeItems() {

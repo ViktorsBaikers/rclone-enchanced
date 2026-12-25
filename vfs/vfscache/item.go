@@ -1554,6 +1554,22 @@ func (nameTakenError) UploadConflict() bool { return true }
 // Call with lock held
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) error {
 	err := item._storeOnce(ctx, storeFn)
+	for { // or it goes to the old name of the directory
+		pause := item.c.pausedDir(item.name)
+		if pause == nil || item.admissionChanging && item.pause != pause {
+			break // the pause may wait for whoever has the item, and that one for the caller
+		}
+		unlockMutexForCall(&item.mu, func() {
+			select {
+			case <-pause.ended:
+			case <-ctx.Done(): // the item has its new name, or the file changes
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if errors.Is(err, errAdmissionRenewed) {
 		err = item._storeOnce(ctx, storeFn)
 	}
