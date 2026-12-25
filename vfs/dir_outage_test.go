@@ -126,6 +126,26 @@ func TestListingWaitEnds(t *testing.T) {
 			})
 		}
 	})
+	t.Run("events after the outage", func(t *testing.T) {
+		inOutage(t, awayError(true), func(t *testing.T, f *awayFs, v *VFS, dir *Dir) {
+			crossed := error(dircache.ErrNamespaceChanged)
+			time.AfterFunc(20*time.Second, func() { f.err.Store(&crossed) })
+			time.AfterFunc(60*time.Second, func() { f.err.Store(nil) })
+			nodes, err := dir.ReadDirAll()
+			require.NoError(t, err)
+			require.Len(t, nodes, 1)
+		})
+	})
+	t.Run("events without end", func(t *testing.T) {
+		inOutage(t, awayError(true), func(t *testing.T, f *awayFs, v *VFS, dir *Dir) {
+			crossed := error(dircache.ErrNamespaceChanged)
+			time.AfterFunc(20*time.Second, func() { f.err.Store(&crossed) })
+			start := time.Now()
+			_, err := dir.ReadDirAll()
+			require.ErrorIs(t, err, crossed)
+			require.InDelta(t, listOutage.Seconds(), time.Since(start).Seconds(), 15)
+		})
+	})
 	t.Run("reader gives up", func(t *testing.T) {
 		inOutage(t, awayError(true), func(t *testing.T, f *awayFs, v *VFS, dir *Dir) {
 			other := make(chan error, 1)

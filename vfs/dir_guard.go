@@ -196,8 +196,9 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 }
 
 // listOutage is how long the listing of a folder waits for a server that is
-// away. Plex takes a folder with an error for an empty one and deletes its films
-// from the library.
+// away. It is checked after each try, which takes longer if many folders wait.
+// Plex takes a folder with an error for an empty one and deletes its films from
+// the library.
 const listOutage = 2 * time.Minute
 
 // _readDirWait is _readDirRetry, which outlasts an outage of the server. The end
@@ -207,8 +208,10 @@ const listOutage = 2 * time.Minute
 func (d *Dir) _readDirWait(ctx context.Context) error {
 	start := time.Now()
 	err := d._readDirRetry(d.vfs.ctx)
-	for err != nil && serverIsAway(err) && time.Since(start) < listOutage {
-		fs.Debugf(d.path, "Server is away, waiting to list the folder: %v", err)
+	away := err != nil && serverIsAway(err)
+	// After an outage the events of that time can cross several listings.
+	for away && err != nil && (serverIsAway(err) || dirReadInvalidated(err)) && time.Since(start) < listOutage {
+		fs.Debugf(d.path, "Server is or was away, waiting to list the folder: %v", err)
 		d.mu.Unlock()
 		select {
 		case <-ctx.Done():
