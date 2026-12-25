@@ -158,7 +158,7 @@ func (fh *RWFileHandle) openPending() (err error) {
 		fh.offset = 0
 	}
 	fh.opened = true
-	if !fh.item.Unlinked() {
+	if !fh.readOnly() && !fh.item.Unlinked() { // the first read can be late, when another file has the name
 		fh.file.Dir().addObject(fh.file) // make sure the directory has this object in it now
 	}
 	return nil

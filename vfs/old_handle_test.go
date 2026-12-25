@@ -450,6 +450,30 @@ func TestReplacedOnRemoteWhileOpen(t *testing.T) {
 	}
 }
 
+// A handle which reads for the first time after the file was replaced and the
+// folder was forgotten does not bring the old version back into the folder.
+func TestLateReaderLeavesNewVersion(t *testing.T) {
+	const older, newer = "old content of the remote file", "NEW user data"
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "f", older)
+	h, err := v.OpenFile("f", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	r.WriteObject(context.Background(), "f", newer, time.Now())
+	v.FlushDirCache()
+	node, err := v.Stat("f")
+	require.NoError(t, err)
+	_, _ = h.ReadAt(make([]byte, 100), 0)
+	for _, when := range []string{"open", "closed"} {
+		after, err := v.Stat("f")
+		require.NoError(t, err)
+		assert.Same(t, node, after, when)
+		got, err := v.ReadFile("f")
+		require.NoError(t, err)
+		assert.Equal(t, newer, string(got), when)
+		_ = h.Close()
+	}
+}
+
 // Two nodes have the new version of a replaced file, as after vfs/forget, and a
 // program changes it through one of them. An open of the other one does not take
 // the file from it.
