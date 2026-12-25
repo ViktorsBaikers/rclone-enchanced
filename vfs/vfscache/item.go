@@ -138,6 +138,7 @@ type Info struct {
 	Unclosed         bool            `json:",omitempty"` // changed by a program that had not closed it yet
 	CutOff           bool            `json:",omitempty"` // a stop cut it off, see _checkCutOff
 	CutAt            int64           `json:",omitempty"` // size of the file then, or -1 if parts were missing, see _rewritten
+	Lost             bool            `json:",omitempty"` // the missing parts can have been written, and the machine has lost them
 	Legacy           bool            `json:",omitempty"` // changed by rclone 1.76.1 only
 	Boot             string          `json:",omitempty"` // run of the machine in which the data was written, or of the oldest part
 	Checked          string          `json:",omitempty"` // run of the machine in which _dropHoles looked at the data
@@ -304,7 +305,7 @@ func newItem(c *Cache, name string) (item *Item) {
 			}
 			unsynced := rebooted && (synced.IsZero() || changeTime(fi).After(synced))
 			if end == 0 || item.info.Legacy || item.info.CutOff {
-				leftOut = item._checkCutOff(osPath, fi, recorded, later, unsynced)
+				leftOut = item._checkCutOff(osPath, fi, recorded, later, rebooted, unsynced)
 			}
 			if item.info.CutOff {
 				// What is missing stays so.
@@ -316,7 +317,7 @@ func newItem(c *Cache, name string) (item *Item) {
 				size := item.info.Size
 				item.info.SourceEnd = &size
 				if size == 0 { // a program was writing it anew
-					item._checkCutOff(osPath, fi, recorded, later, unsynced)
+					item._checkCutOff(osPath, fi, recorded, later, rebooted, unsynced)
 				}
 			}
 		}
@@ -371,13 +372,13 @@ func newItem(c *Cache, name string) (item *Item) {
 // _checkCutOff looks for a file that rclone or the machine stopped in the middle
 // of writing, as far as the disk tells. An upload would only do harm, so it is not
 // sent until a program has written it again. later says that its data is younger
-// than its metadata, and unsynced that the machine has started since and nothing
-// says that the data was on the disk. recorded are the parts in the metadata, also
-// those behind the end of the file. It reports whether parts are missing that a
-// program left out.
+// than its metadata, rebooted that the machine has started since, and unsynced that
+// nothing says that the data was on the disk then. recorded are the parts in the
+// metadata, also those behind the end of the file. It reports whether parts are
+// missing that a program left out.
 //
 // Call with the lock held.
-func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, unsynced bool) (leftOut bool) {
+func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, rebooted, unsynced bool) (leftOut bool) {
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
@@ -424,6 +425,7 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ra
 				}
 			}
 			info.CutOff, info.Rs = true, found
+			info.Lost = info.Lost || info.Legacy || rebooted
 			item._logCutOff()
 		}
 	}
@@ -873,10 +875,10 @@ func (item *Item) Flush() {
 	if !item.info.Unclosed || !item.info.Dirty || !item.modified || item.guardActive {
 		return
 	}
-	if cutAt := item.info.CutAt; item.info.CutOff && item._rewritten() {
-		item.info.Unclosed, item.info.CutOff, item.info.CutAt = false, false, 0
+	if cutAt, lost := item.info.CutAt, item.info.Lost; item.info.CutOff && item._rewritten() {
+		item.info.Unclosed, item.info.CutOff, item.info.CutAt, item.info.Lost = false, false, 0, false
 		if item._save() != nil {
-			item.info.Unclosed, item.info.CutOff, item.info.CutAt = true, true, cutAt
+			item.info.Unclosed, item.info.CutOff, item.info.CutAt, item.info.Lost = true, true, cutAt, lost
 		}
 	} else if item._append(appended{Closed: true}) == nil {
 		item.info.Unclosed = false
@@ -1101,7 +1103,7 @@ func (item *Item) Truncate(size int64) (err error) {
 
 	changed := true
 	if size == 0 {
-		item.info.CutAt = 0
+		item.info.CutAt, item.info.Lost = 0, false
 	}
 	if end, ok := item._sourceEnd(); !item.guardActive && (!ok || size < end) {
 		item.info.SourceEnd = &size
@@ -1930,7 +1932,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	if item.modified {
 		item.info.Unclosed = false
 		if item.info.CutOff && item._rewritten() {
-			item.info.CutOff, item.info.CutAt = false, 0
+			item.info.CutOff, item.info.CutAt, item.info.Lost = false, 0, false
 		}
 		item._logWritten()
 	}
@@ -2709,10 +2711,10 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		size = item.info.Size - offset
 	}
 	if r := (ranges.Range{Pos: offset, Size: size}); item.info.CutOff {
-		if size > 0 && !item.info.Rs.Present(r) {
+		if size > 0 && item.info.Lost && !item.info.Rs.Present(r) {
 			return errCutOff
 		}
-		return nil // the remote never had any of it
+		return nil // the remote never had any of it, and what no program wrote are zeros
 	}
 	// Check to see if we are about to request data beyond of the size of
 	// the remote object. This can happen if the the cached range metadata

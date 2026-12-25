@@ -530,7 +530,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 					if test.holes {
 						assert.Equal(t, i+1, log.count("bytes 524288 to 1048575 are missing"))
 					}
-					// What is there can be read, and what is not is no zeros.
+					// What is there can be read, and what the machine can have lost is no zeros.
 					item, _ := c.get("file")
 					require.NoError(t, item.Open(nil))
 					buf := make([]byte, size)
@@ -539,7 +539,12 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 					assert.Equal(t, start, string(buf[:n]))
 					if test.holes {
 						_, err = item.ReadAt(buf[:4096], size/2+4096)
-						assert.ErrorIs(t, err, errCutOff)
+						if test.older || test.reboot {
+							assert.ErrorIs(t, err, errCutOff)
+						} else {
+							assert.NoError(t, err)
+							assert.Equal(t, make([]byte, 4096), buf[:4096])
+						}
 					}
 					require.NoError(t, item.Close(nil))
 				})
@@ -669,6 +674,61 @@ func TestCutOffFileIsReleased(t *testing.T) {
 			assert.True(t, want == remote(), "%d bytes, %.5q", len(remote()), remote())
 		})
 	}
+}
+
+// A program like a torrent client reads parts that it has not written yet. They are
+// zeros, also if only rclone was started again, so that it can go on. After a start
+// of the machine they can be parts that it had written, so reading them fails.
+func TestMissingPartsOfCutOffFile(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("nothing is known of the holes")
+	}
+	const size = 1 << 20
+	r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, time.Hour)
+	item, _ := c.get("file")
+	require.NoError(t, item.Open(nil))
+	require.NoError(t, item.Truncate(size))
+	_, err := item.WriteAt(bytes.Repeat([]byte("N"), size/2), 0)
+	require.NoError(t, err)
+	data, err := filepath.Rel(config.GetCacheDir(), c.toOSPath("file"))
+	require.NoError(t, err)
+	meta, err := filepath.Rel(config.GetCacheDir(), c.toOSPathMeta("file"))
+	require.NoError(t, err)
+	buf := make([]byte, 4096)
+	_, err = item.ReadAt(buf, size/2)
+	require.NoError(t, err)
+	image := killImage(t)
+	require.NoError(t, os.Truncate(filepath.Join(image, data), size/2)) // the image is a copy without holes
+	require.NoError(t, os.Truncate(filepath.Join(image, data), size))
+	for i, reboot := range []bool{false, false, true, false} {
+		if reboot {
+			changeMeta(t, filepath.Join(image, meta), map[string]any{"Boot": "earlier"})
+		}
+		withImage(t, c, image, func(c *Cache) {
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(nil))
+			_, err := item.ReadAt(buf, size/2)
+			if i < 2 {
+				assert.NoError(t, err, "start %d", i)
+				assert.Equal(t, make([]byte, len(buf)), buf)
+			} else {
+				assert.ErrorIs(t, err, errCutOff, "start %d", i)
+			}
+			require.NoError(t, item.Close(nil))
+		})
+	}
+	c.opt.WriteBack = 0
+	withImage(t, c, image, func(c *Cache) {
+		item, _ := c.get("file")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt(bytes.Repeat([]byte("N"), size/2), size/2)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		require.Eventually(t, func() bool {
+			body, _ := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
+			return string(body) == strings.Repeat("N", size)
+		}, 10*time.Second, time.Millisecond)
+	})
 }
 
 // Of a file whose data was all lost rclone 1.76.1 leaves the same as of an empty
