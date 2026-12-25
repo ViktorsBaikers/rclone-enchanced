@@ -1566,6 +1566,9 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	if err := current(); err != nil {
 		return err
 	}
+	if errors.Is(err, fs.ErrUploadAdmissionOutdated) && !item.guardActive {
+		return cmp.Or(item._renewAdmission(ctx), errAdmissionRenewed)
+	}
 	if err != nil {
 		if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
 			fs.Errorf(name, "Writeback failed: %v", err)
@@ -2021,6 +2024,15 @@ func (item *Item) reload(ctx context.Context) error {
 		sourceRemote := cacheObj.Remote()
 		lookupCtx := fs.WithUploadAdmissionDiscovery(ctx, cacheObj.Fs(), &sourceRemote)
 		obj, lookupErr = item.c.fremote.NewObject(lookupCtx, name)
+		if errors.Is(lookupErr, fs.ErrUploadAdmissionOutdated) {
+			item.mu.Lock()
+			err := item._renewAdmission(ctx)
+			item.mu.Unlock()
+			if err == nil {
+				return item.reload(ctx)
+			}
+			lookupErr = &fs.UploadAdmissionError{Err: err}
+		}
 		if lookupErr != nil && (fs.IsUploadAdmissionError(lookupErr) || !errors.Is(lookupErr, fs.ErrorObjectNotFound)) {
 			if proceed, err := item.lookupFailed(ctx, lookupErr); !proceed {
 				return err
@@ -2031,7 +2043,7 @@ func (item *Item) reload(ctx context.Context) error {
 	item.mu.Lock()
 	renamed := item.name != name
 	if !renamed && !begun && obj != nil {
-		item._checkNewer(obj)
+		item._checkNewer(obj, false)
 	}
 	if obj != nil || errors.Is(lookupErr, fs.ErrorObjectNotFound) {
 		item.compared = time.Now()
@@ -2066,10 +2078,11 @@ func (item *Item) reload(ctx context.Context) error {
 }
 
 // _checkNewer holds the upload of a file which waited while rclone did not run if
-// someone else has stored o since, which is a later version.
+// someone else has stored o since, which is a later version. sent says that an
+// upload of this file has begun, so that o is not one which the file replaced.
 //
 // Call with the lock held.
-func (item *Item) _checkNewer(o fs.Object) {
+func (item *Item) _checkNewer(o fs.Object, sent bool) {
 	f, ctx := item.c.fremote, item.c.ctx
 	if item.info.Legacy && item.info.Size == 0 && o.Size() > 0 {
 		// After a hard stop rclone 1.76.1 leaves the same as of a file which was emptied.
@@ -2083,7 +2096,7 @@ func (item *Item) _checkNewer(o fs.Object) {
 	}
 	// Without a fingerprint a rename can have put the file over this version, and
 	// only what is known of the time of the last start tells more.
-	replaced := item.info.Fingerprint == "" && item.info.Legacy ||
+	replaced := item.info.Fingerprint == "" && (item.info.Legacy || sent) ||
 		item.info.Fingerprint != "" && !sameVersion(item.info.Fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
 	if replaced && o.ModTime(ctx).After(last.Add(f.Precision())) {
 		item.info.Conflict = true
@@ -2117,7 +2130,7 @@ func (item *Item) _compareWithRemote(ctx context.Context) (o fs.Object, err erro
 	} else if !item.waited || item.name != name {
 		return nil, errors.New("vfs cache: file was changed or renamed meanwhile")
 	}
-	item._checkNewer(o)
+	item._checkNewer(o, false)
 	if item.info.CutOff {
 		return nil, item._save()
 	} else if item.info.Conflict {

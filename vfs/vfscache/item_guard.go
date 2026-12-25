@@ -106,6 +106,44 @@ func (item *Item) _newUploadGeneration() {
 	item.admissionFrozen = false
 }
 
+// errAdmissionRenewed makes the queue send the file again.
+var errAdmissionRenewed = errors.New("vfs cache: a new upload of the file begins")
+
+// _renewAdmission replaces an admission that no attempt can go on with, so that it
+// does not hold the file for ever. Its upload ends first, so that it does not store
+// the older data later.
+//
+// Call with the lock held. It unlocks.
+func (item *Item) _renewAdmission(ctx context.Context) error {
+	ender, ok := item.c.fremote.(fs.UploadAdmissionEnder)
+	if !ok {
+		return fs.ErrUploadAdmissionOutdated
+	}
+	name, generation := item.name, item.info.UploadGeneration
+	var o fs.Object
+	var endErr, err error
+	unlockMutexForCall(&item.mu, func() {
+		if endErr = ender.EndUploadAdmission(ctx); endErr == nil {
+			o, err = item.c.fremote.NewObject(ctx, name)
+		}
+	})
+	if endErr != nil {
+		return fmt.Errorf("vfs cache: failed to end the upload of an older version of this file: %w", endErr)
+	} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+		return fmt.Errorf("vfs cache: failed to compare with the remote version: %w", err)
+	} else if item.name != name || item.admissionChanging || item.info.UploadGeneration != generation {
+		return errors.New("vfs cache: file was changed or renamed meanwhile")
+	}
+	item._newUploadGeneration()
+	if err == nil {
+		item._checkNewer(o, true)
+	}
+	if !item.info.Conflict {
+		fs.Logf(name, "vfs cache: %v, so all of it is sent in a new one", fs.ErrUploadAdmissionOutdated)
+	}
+	return item._save()
+}
+
 // _loadGuard restores the durable guarded journal and any interrupted local
 // mutation. Old, malformed or path-only proof stays held, never runnable.
 //

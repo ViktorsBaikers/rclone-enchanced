@@ -367,6 +367,8 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			if err := o.restartUpload(ctx, admission, selected.uploadID, why); err != nil {
 				return nil, err
 			}
+		case admission.foreign && errors.Is(err, errSessionMissing):
+			return nil, errAdmissionOutdated
 		case admission.store != nil && errors.Is(err, errSessionMissing):
 			// A command holds the file until it ends; the journal of a mount would
 			// hold it for ever.
@@ -385,6 +387,8 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			if err := o.restartUpload(ctx, admission, selected.uploadID, "has ended"); err != nil {
 				return nil, err
 			}
+		case admission.store != nil && err == errAdmissionConflict: // the session has other data than its request
+			return nil, errAdmissionOutdated
 		default:
 			return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
 		}
