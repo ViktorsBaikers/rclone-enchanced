@@ -412,8 +412,8 @@ func TestWriteBackFolderReplaced(t *testing.T) {
 	}
 }
 
-// The answer to the only creation is lost, and then the folder is deleted: the
-// server knows the request, so no second session begins.
+// The answer to the only creation is lost, and then the folder is deleted. The
+// session of that request never gets a part, so the file is sent in another one.
 func TestWriteBackFolderGoneAfterLostAnswer(t *testing.T) {
 	s := newWrapServer(t)
 	s.put("dir", 0, nil)
@@ -422,15 +422,13 @@ func TestWriteBackFolderGoneAfterLostAnswer(t *testing.T) {
 		s.trash(s.at("dir").Id)
 		return true
 	}
-	v, restart := mountOf(t, s, "")
+	v, _ := mountOf(t, s, "")
 	require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
-	refused := func(q writeback.QueueInfo) bool { return q.Tries > 1 && !q.Uploading }
-	eventuallyQueued(t, v, refused)
-	require.Contains(t, b3LogSink.String(), `the folder \"dir\" of this file was deleted on the server`)
-	eventuallyQueued(t, restart(), refused)
+	s.eventually("dir/film", []byte("own data"))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	assert.Len(t, s.order, 1)
+	assert.Len(t, s.order, 2)
+	assert.Len(t, s.stored, 1)
 }
 
 // The root folder of a mount is deleted on the server. It is not made again
