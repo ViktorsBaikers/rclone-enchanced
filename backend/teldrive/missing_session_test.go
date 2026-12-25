@@ -415,20 +415,29 @@ func TestWriteBackFolderReplaced(t *testing.T) {
 // The answer to the only creation is lost, and then the folder is deleted. The
 // session of that request never gets a part, so the file is sent in another one.
 func TestWriteBackFolderGoneAfterLostAnswer(t *testing.T) {
-	s := newWrapServer(t)
-	s.put("dir", 0, nil)
-	s.loseNew = func(string) bool {
-		s.loseNew = nil
-		s.trash(s.at("dir").Id)
-		return true
+	for _, restored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restored=%v", restored), func(t *testing.T) {
+			s := newWrapServer(t)
+			s.put("dir", 0, nil)
+			s.loseNew = func(string) bool {
+				s.loseNew = nil
+				old := s.at("dir").Id
+				s.trash(old)
+				if restored {
+					s.sessions[s.order[0]].State, s.sessions[s.order[0]].lost = "aborted", true
+					s.files[old].Status = "active"
+				}
+				return true
+			}
+			v, _ := mountOf(t, s, "")
+			require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
+			s.eventually("dir/film", []byte("own data"))
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			assert.Len(t, s.order, 2)
+			assert.Len(t, s.stored, 1)
+		})
 	}
-	v, _ := mountOf(t, s, "")
-	require.NoError(t, v.WriteFile("dir/film", []byte("own data"), 0o600))
-	s.eventually("dir/film", []byte("own data"))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	assert.Len(t, s.order, 2)
-	assert.Len(t, s.stored, 1)
 }
 
 // The root folder of a mount is deleted on the server. It is not made again

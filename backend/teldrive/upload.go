@@ -435,8 +435,8 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 		switch code := apiErrorCode(err); {
 		case admission.store != nil && (refused && code == "not_found" || code == "upload_parent_unavailable"):
 			// If the server knows the request, its session has no part and never gets
-			// one, as nobody knows its name.
-			err = o.folderLost(ctx, remote, directoryID, false, err)
+			// one, as nobody knows its name, also if the folder was restored.
+			err = o.folderLost(ctx, remote, directoryID, code != "not_found", err)
 		}
 		return nil, err
 	}
