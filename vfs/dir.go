@@ -58,6 +58,8 @@ type Dir struct {
 	modTime       time.Time
 	remoteModTime time.Time // modTime without the changes of the VFS
 
+	moving int // renames of this directory on the remote under way, protected by vfs.virtualMu
+
 	_virtuals atomic.Int32 // number of virtual directory entries in this directory and children
 }
 
@@ -235,6 +237,25 @@ func (d *Dir) _addVirtual(n int32) {
 		d._virtuals.Add(n)
 		d = d.parent
 	}
+}
+
+// setMoving notes that a rename of d on the remote begins or ends.
+func (d *Dir) setMoving(n int) {
+	d.vfs.virtualMu.Lock()
+	defer d.vfs.virtualMu.Unlock()
+	d.moving += n
+}
+
+// isMoving reports whether d or a directory above it is being renamed.
+func (d *Dir) isMoving() bool {
+	d.vfs.virtualMu.Lock()
+	defer d.vfs.virtualMu.Unlock()
+	for ; d != nil; d = d.parent {
+		if d.moving != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ForgetAll forgets directory entries for this directory and any children.
@@ -741,7 +762,9 @@ func (d *Dir) list(read *dirRead) {
 
 // _mergeRead merges the answer to read into d.items. Call with d.mu held.
 func (d *Dir) _mergeRead(read *dirRead, entries fs.DirEntries, err error) error {
-	if errors.Is(err, fs.ErrorDirNotFound) && !d.seen {
+	if errors.Is(err, fs.ErrorDirNotFound) && d.isMoving() {
+		return errDirReadInvalidated // it has another name there already
+	} else if errors.Is(err, fs.ErrorDirNotFound) && !d.seen {
 		// We treat directory not found as empty because we
 		// create directories on the fly
 	} else if err != nil {
@@ -1055,8 +1078,8 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		d.items[name] = node
 	}
 	mv.end(d)
-	// The others stay as long as somebody has them: while the directory moves
-	// a listing may find it empty.
+	// The others stay as long as somebody has them: a remote that moves a
+	// directory file by file does not list all of them meanwhile.
 	maps.DeleteFunc(d.dropped, func(leaf string, f weak.Pointer[File]) bool {
 		_, ok := d.items[leaf]
 		return ok || f.Value() == nil
@@ -1626,6 +1649,10 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 				fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 				return err
 			}
+		}
+		if oldDir, ok := oldNode.(*Dir); ok {
+			oldDir.setMoving(1)
+			defer oldDir.setMoving(-1)
 		}
 		err = operations.DirMove(d.vfs.ctx, d.f, srcRemote, dstRemote)
 		if err != nil {

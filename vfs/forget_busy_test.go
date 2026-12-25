@@ -54,36 +54,43 @@ func TestForgetWhileFileIsBusy(t *testing.T) {
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }
 
-// A listing during the move of a directory finds it empty. The files in it still
-// go with it.
+// A listing during the move of a directory doesn't find it. What is in it still
+// goes with it.
 func TestListingDuringDirRename(t *testing.T) {
 	for _, forget := range []bool{false, true} {
 		t.Run(fmt.Sprintf("forget=%v", forget), func(t *testing.T) {
 			r, f, v := newHookVFS(t)
 			putRemote(t, r, "a/f", "0123456789")
-			node, err := v.Stat("a/f")
-			require.NoError(t, err)
-			dir, err := v.Stat("a")
-			require.NoError(t, err)
+			putRemote(t, r, "a/sub/f", "0123456789")
+			var nodes []Node
+			for _, name := range []string{"a", "a/f", "a/sub/f"} {
+				node, err := v.Stat(name)
+				require.NoError(t, err)
+				nodes = append(nodes, node)
+			}
 			f.hook = func(ctx context.Context, op, remote string) error {
 				if op == "dirmoved" {
 					if forget {
 						v.root.ForgetAll()
 					}
-					require.NoError(t, dir.(*Dir).readDir())
+					_ = nodes[0].(*Dir).readDir()
 				}
 				return nil
 			}
 			require.NoError(t, v.Rename("a", "b"))
-			assert.Equal(t, "b/f", node.Path())
-			h, err := node.Open(os.O_RDWR)
-			require.NoError(t, err)
-			_, err = h.WriteAt([]byte("B"), 1)
-			require.NoError(t, err)
-			require.NoError(t, h.Close())
+			for i, name := range []string{"b/f", "b/sub/f"} {
+				node := nodes[i+1]
+				assert.Equal(t, name, node.Path())
+				h, err := node.Open(os.O_RDWR)
+				require.NoError(t, err)
+				_, err = h.WriteAt([]byte("B"), 1)
+				require.NoError(t, err)
+				require.NoError(t, h.Close())
+			}
 			uploadNow(t, v)
 			assert.Equal(t, "0B23456789", getRemote(t, r, "b/f"))
-			runtime.KeepAlive(node)
+			assert.Equal(t, "0B23456789", getRemote(t, r, "b/sub/f"))
+			runtime.KeepAlive(nodes)
 		})
 	}
 }
