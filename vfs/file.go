@@ -64,7 +64,6 @@ type File struct {
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
 	gone             bool                            // removed or replaced, the path belongs to another file
-	forgotten        atomic.Bool                     // dropped from the directory cache, a listing makes another File for the path
 }
 
 // newFile creates a new File
@@ -667,16 +666,15 @@ func (f *File) _size() int64 {
 	return nonNegative(f.o.Size())
 }
 
-// refresh gives f its path and object after a rename of a directory above it.
-// The object has the old name until the directory is read again, and after
-// ForgetAll the rename doesn't reach f. A mount that still knows f doesn't ask
-// for its name again.
+// refresh gives f its object after a rename of a directory above it. That has
+// the old name until the directory is read again, and a mount that still knows f
+// doesn't ask for its name again.
 func (f *File) refresh() {
 	f.mu.RLock()
-	d, dPath, leaf := f.d, f.dPath, f.leaf
+	d, leaf := f.d, f.leaf
 	old := f.o != nil && f.o.Remote() != f._cachePath()
 	f.mu.RUnlock()
-	if !old && !(f.forgotten.Load() && d.Path() != dPath) {
+	if !old {
 		return
 	}
 	node, err := d.stat(leaf)
@@ -860,6 +858,16 @@ func (f *File) setObjectNoUpdate(o fs.Object) bool {
 	f.virtualModTime = nil
 	fs.Debugf(f._path(), "Reset virtual modtime")
 	return true
+}
+
+// inDir reports whether f, which was forgotten, still is the file with its name
+// in d.
+func (f *File) inDir(d *Dir) bool {
+	if !f.mu.TryLock() { // Remove holds it during its request, and the listing must not wait for that
+		return false
+	}
+	defer f.mu.Unlock()
+	return !f.gone && f.d == d
 }
 
 // _onlyRead reports whether f is open, but has no changes and no handle which

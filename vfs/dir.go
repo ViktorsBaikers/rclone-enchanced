@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/dirtree"
@@ -50,6 +51,8 @@ type Dir struct {
 	missing bool                 // the missing root was logged
 	forgot  time.Time            // a listing which started before is not used, as what tells its age was forgotten
 	expired time.Time            // when somebody last asked to read again; an older listing is not fresh
+
+	dropped map[string]weak.Pointer[File] // files which left items when they were forgotten - may be nil, protected by mu
 
 	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime       time.Time
@@ -242,7 +245,9 @@ func (d *Dir) _addVirtual(n int32) {
 // entries. Such a directory keeps its entries until it is read again.
 //
 // The folders stay in any case: whoever holds one, as the kernel does, may be
-// putting something into it. The next listing drops those that are gone.
+// putting something into it. The next listing drops those that are gone. It also
+// takes back the files which somebody still holds: with a second File for the
+// same name a rename would reach only one of them.
 func (d *Dir) ForgetAll() (hasVirtual bool) {
 	// We run this part with RLock only to avoid deadlocks in the recursion
 
@@ -276,10 +281,13 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 			d.forgot = d.merged.started // an older listing is still overtaken
 		}
 		d.merged = nil
-		maps.DeleteFunc(d.items, func(_ string, node Node) bool {
+		maps.DeleteFunc(d.items, func(leaf string, node Node) bool {
 			f, ok := node.(*File)
 			if ok {
-				f.forgotten.Store(true)
+				if d.dropped == nil {
+					d.dropped = make(map[string]weak.Pointer[File])
+				}
+				d.dropped[leaf] = weak.Make(f)
 			}
 			return ok
 		})
@@ -468,6 +476,11 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	d.walk(func(d *Dir) {
 		for _, node := range d.items {
 			if f, ok := node.(*File); ok {
+				files = append(files, f)
+			}
+		}
+		for _, dropped := range d.dropped {
+			if f := dropped.Value(); f != nil {
 				files = append(files, f)
 			}
 		}
@@ -984,6 +997,9 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		case fs.Object:
 			obj := item
 			// Reuse old file value if it exists
+			if f := d.dropped[name].Value(); f != nil && node == nil && f.inDir(d) {
+				node = f
+			}
 			if file, ok := node.(*File); !ok || !file.setObjectNoUpdate(obj) {
 				node = newFile(d, d.path, obj, name)
 			}
@@ -1013,6 +1029,7 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		}
 		d.items[name] = node
 	}
+	d.dropped = nil
 	mv.end(d)
 	return nil
 }

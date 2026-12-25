@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -45,4 +46,29 @@ func TestHandleFollowsDirRename(t *testing.T) {
 			assert.Equal(t, want, getRemote(t, r, "b/f"))
 		})
 	}
+}
+
+// A mount goes on using a file it knows after the directory was forgotten and
+// the file was renamed.
+func TestFileRenameAfterForget(t *testing.T) {
+	r, v := newWriteBackVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	node, err := v.Stat("a/f")
+	require.NoError(t, err)
+	v.root.ForgetAll()
+	require.NoError(t, v.Rename("a", "b"))
+	assert.Equal(t, "b/f", node.Path())
+	v.root.ForgetAll()
+	require.NoError(t, v.Rename("b", "a"))
+	require.NoError(t, v.Rename("a/f", "a/g"))
+	assert.Equal(t, "a/g", node.Path())
+	h, err := node.Open(os.O_RDWR)
+	require.NoError(t, err)
+	_, err = h.WriteAt([]byte("B"), 1)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	uploadNow(t, v)
+	assert.Equal(t, "0B23456789", getRemote(t, r, "a/g"))
+	_, err = r.Fremote.NewObject(t.Context(), "a/f")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }
