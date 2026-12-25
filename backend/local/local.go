@@ -727,7 +727,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		isPerm := os.IsPermission(err)
 		err = fmt.Errorf("failed to open directory %q: %w", dir, err)
 		fs.Errorf(dir, "%v", err)
-		if isPerm {
+		if isPerm && !fs.CompleteListing(ctx) {
 			_ = accounting.Stats(ctx).Error(fserrors.NoRetryError(err))
 			err = nil // ignore error but fail sync
 		}
@@ -777,6 +777,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 							}
 						}
 						fierr = fmt.Errorf("failed to get info about directory entry %q: %w", namepath, fierr)
+						if !fs.LeaveOutUnreadable(ctx, f, f.cleanRemote(dir, name), fierr) {
+							return nil, fierr
+						}
 						fs.Errorf(dir, "%v", fierr)
 						_ = accounting.Stats(ctx).Error(fserrors.NoRetryError(fierr)) // fail the sync
 						continue

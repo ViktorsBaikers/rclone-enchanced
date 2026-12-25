@@ -914,6 +914,39 @@ func UploadAdmissionIntentFromContext(ctx context.Context) (UploadAdmissionInten
 	return intent, ok
 }
 
+type completeListingKey struct{}
+type completeListing struct {
+	f          Fs
+	unreadable func(remote string, err error)
+}
+
+// WithCompleteListing makes List return an error for what can't be read
+// instead of leaving it out: a sync overwrites what is missing in the listing
+// of the destination. f itself may leave out an entry it tells unreadable
+// about, so that one entry doesn't stop its whole directory.
+func WithCompleteListing(ctx context.Context, f Fs, unreadable func(remote string, err error)) context.Context {
+	return context.WithValue(ctx, completeListingKey{}, completeListing{f: f, unreadable: unreadable})
+}
+
+// CompleteListing reports whether ctx is from WithCompleteListing.
+func CompleteListing(ctx context.Context) bool {
+	return ctx.Value(completeListingKey{}) != nil
+}
+
+// LeaveOutUnreadable reports whether f may leave the entry remote, which can't
+// be read, out of a listing, and tells the caller of the listing about it.
+func LeaveOutUnreadable(ctx context.Context, f Fs, remote string, err error) bool {
+	c, ok := ctx.Value(completeListingKey{}).(completeListing)
+	if !ok {
+		return true
+	}
+	if c.f != f { // a wrapper may have the entry under another name
+		return false
+	}
+	c.unreadable(remote, err)
+	return true
+}
+
 type uploadAdmissionDiscoveryKey struct{}
 type uploadAdmissionDiscovery struct {
 	source Info

@@ -25,6 +25,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
+	rclonesync "github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/encoder"
@@ -2128,5 +2129,30 @@ func TestListLookupError(t *testing.T) {
 				require.ErrorIs(t, err, fs.ErrorDirNotFound, missing)
 			}
 		})
+	}
+}
+
+// A sync must not take what it can't read in the destination for missing
+func TestSyncUnreadableDestination(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs permissions")
+	}
+	ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+	for _, perm := range []os.FileMode{0300, 0600} { // can't be listed, entries can't be looked up
+		src, dst := t.TempDir(), t.TempDir()
+		for _, dir := range []string{src, dst} {
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "d"), 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "d", "file"), []byte(dir), 0600))
+		}
+		require.NoError(t, os.Chmod(filepath.Join(dst, "d"), perm))
+		fsrc, err := fs.NewFs(ctx, src)
+		require.NoError(t, err)
+		fdst, err := fs.NewFs(ctx, dst)
+		require.NoError(t, err)
+		require.Error(t, rclonesync.CopyDir(ctx, fdst, fsrc, false))
+		require.NoError(t, os.Chmod(filepath.Join(dst, "d"), 0700))
+		got, err := os.ReadFile(filepath.Join(dst, "d", "file"))
+		require.NoError(t, err)
+		assert.Equal(t, dst, string(got))
 	}
 }
