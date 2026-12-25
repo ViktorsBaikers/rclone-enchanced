@@ -48,7 +48,7 @@ type File struct {
 
 	muRW sync.Mutex // synchronize RWFileHandle.openPending(), RWFileHandle.close() and File.Remove
 
-	applyMu sync.Mutex // held during a request to set the time - take it before mu
+	applyMu sync.Mutex // held during a request to set the time - take it before Dir.mu and mu
 
 	mu               sync.RWMutex                    // protects the following
 	d                *Dir                            // parent directory
@@ -715,7 +715,7 @@ func (f *File) _applyPendingModTime() error {
 		if f.pendingModTime.IsZero() || f.gone {
 			return nil
 		}
-		o, modTime := f.o, f.pendingModTime
+		o, modTime, d, leaf := f.o, f.pendingModTime, f.d, f.leaf
 		if o == nil {
 			f.pendingModTime = time.Time{}
 			return errors.New("cannot apply ModTime, file object is not available")
@@ -732,7 +732,13 @@ func (f *File) _applyPendingModTime() error {
 		// set the time of the object
 		f.mu.Unlock()
 		err := o.SetModTime(f.ctx, modTime)
+		// A listing from before the request must not come between this and f.mu.
+		d.mu.Lock()
+		if err == nil {
+			d._ownChange(leaf)
+		}
 		f.mu.Lock()
+		d.mu.Unlock()
 		if f.gone {
 			return nil
 		}

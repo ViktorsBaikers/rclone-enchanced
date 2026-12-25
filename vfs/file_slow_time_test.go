@@ -87,3 +87,53 @@ func TestSlowSetModTimeHoldsUpNobody(t *testing.T) {
 		require.NoError(t, <-done)
 	})
 }
+
+// A listing which the server answered before a file got its time does not bring
+// the old time back.
+func TestSetModTimeDuringListing(t *testing.T) {
+	eachSlowVFS(t, func(t *testing.T, r *fstest.Run, f *slowListFs, v *VFS) {
+		require.Equal(t, []string{"old"}, slowNames(t, v))
+		slow := v.root.cachedDir("p/slow")
+		node, err := slow.Stat("old")
+		require.NoError(t, err)
+		file := node.(*File)
+		older := file.getObject()
+		o := &slowTimeObject{Object: older, asked: make(chan time.Time, 1), answer: make(chan error, 1)}
+		o.answer <- nil
+		file.setObjectNoUpdate(o)
+
+		slow.invalidateDir("p/slow")
+		taken := make(chan chan struct{}, 20)
+		f.taken.Store(&taken)
+		reader := make(chan []string, 1)
+		go func() { reader <- slowNames(t, v) }()
+		release := <-taken
+		f.taken.Store(nil)
+		want := t1.Add(time.Hour)
+		inTime(t, "set the time", func() error { return file.SetModTime(want) })
+		close(release)
+		require.Equal(t, []string{"old"}, <-reader)
+		require.True(t, file.ModTime().Equal(want), "shows the old time")
+	})
+}
+
+// The entry of a folder is read while a listing of its parent replaces it.
+func TestDirEntryDuringListing(t *testing.T) {
+	eachSlowVFS(t, func(t *testing.T, r *fstest.Run, f *slowListFs, v *VFS) {
+		require.Equal(t, []string{"old"}, slowNames(t, v))
+		dir := v.root.cachedDir("p/slow")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 200 {
+				_ = dir.DirEntry().Remote()
+			}
+		}()
+		for range 20 {
+			v.root.cachedDir("p").invalidateDir("p")
+			_, err := v.ReadDir("p")
+			require.NoError(t, err)
+		}
+		<-done
+	})
+}
