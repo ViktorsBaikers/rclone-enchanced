@@ -5,8 +5,10 @@ package mount
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"bazil.org/fuse"
 	"github.com/rclone/rclone/cmd/mountlib"
@@ -42,16 +44,14 @@ func newMount(t *testing.T, dir string) *mountlib.MountPoint {
 	return mountlib.NewMountPoint(mount, dir, f, &opt, &vfscommon.Opt)
 }
 
-// requireFilm does not use os.File: its poller asks the mount, which this process
-// serves, and both then wait for each other for ever.
+// requireFilm reads in a process of its own: this one serves the mount, and if it
+// waited for itself in the kernel, nothing could end it.
 func requireFilm(t *testing.T, dir string) {
-	fd, err := unix.Open(filepath.Join(dir, "film"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	got, err := exec.CommandContext(ctx, "cat", filepath.Join(dir, "film")).Output()
 	require.NoError(t, err)
-	defer func() { _ = unix.Close(fd) }()
-	got := make([]byte, 10)
-	n, err := unix.Read(fd, got)
-	require.NoError(t, err)
-	require.Equal(t, "film", string(got[:n]))
+	require.Equal(t, "film", string(got))
 }
 
 func TestMountOnDeadMount(t *testing.T) {
