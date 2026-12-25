@@ -1078,6 +1078,7 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 		return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
 	}
 
+	version := item.info.Fingerprint
 	err = item._checkObject(o)
 	if err != nil {
 		return fmt.Errorf("vfs cache item: check object failed: %w", err)
@@ -1100,7 +1101,8 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 		// file if the remote fingerprint changed (e.g. modtime
 		// changed during a rename/move). In that case we must
 		// close the stale fd and fall through to _createFile.
-		if item._exists() {
+		// The downloaders of another version would ask for an object that is gone.
+		if item._exists() && (item.info.Dirty || version == "" || version == item.info.Fingerprint) {
 			return nil
 		}
 		fs.Debugf(item.name, "vfs cache: cache file vanished during grace period, recreating")

@@ -884,6 +884,42 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	assert.Equal(t, contents, string(buf[:n]))
 }
 
+// versionObject is a version of a file which the remote finds by its ID.
+type versionObject struct {
+	fs.Object
+	replaced bool
+}
+
+func (o *versionObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	if o.replaced {
+		return nil, fs.ErrorObjectNotFound
+	}
+	return o.Object.Open(ctx, options...)
+}
+
+// The same if the new version has another size, for which the cache file is
+// emptied and not removed, and the old version is gone.
+func TestItemHandleCachingReplacedReopenReadsRemote(t *testing.T) {
+	r, c := newItemTestCacheHandleCaching(t, 10*time.Second)
+	for _, length := range []int{50, 200} {
+		contents, obj, item := newFile(t, r, c, "existing")
+		old := &versionObject{Object: obj}
+		require.NoError(t, item.Open(old))
+		_, err := item.ReadAt(make([]byte, len(contents)), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+
+		old.replaced = true
+		contents, obj, _ = newFileLength(t, r, c, "existing", length)
+		require.NoError(t, item.Open(obj))
+		buf := make([]byte, len(contents))
+		_, err = item.ReadAt(buf, 0)
+		require.NoError(t, err)
+		assert.Equal(t, contents, string(buf))
+		require.NoError(t, item.Close(nil))
+	}
+}
+
 func TestItemReloadNewDirtyFileReadsLocalData(t *testing.T) {
 	_, c := newItemTestCache(t)
 	c.opt.WriteBack = fs.Duration(time.Hour)
