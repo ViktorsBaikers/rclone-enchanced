@@ -49,6 +49,7 @@ func longestStream(size, part, slots int64) int64 {
 type partSlots struct {
 	mu   sync.Mutex
 	held map[*uploadAdmission]*heldSlots
+	used map[string]struct{} // open sessions of files of a mount that this run of rclone sends to
 }
 
 type heldSlots struct {
@@ -94,6 +95,43 @@ func (p *partSlots) reserve(upload *uploadAdmission, size, limit int64, slots in
 		parts = min(parts, max(size-1, 0)/part+1)
 	}
 	p.hold(upload).reserved = int(parts)
+	return part
+}
+
+// firstUse notes that this run of rclone sends to the session uploadID, and
+// reports whether it has not done so before.
+func (p *partSlots) firstUse(uploadID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.used == nil {
+		p.used = make(map[string]struct{})
+	}
+	_, found := p.used[uploadID]
+	p.used[uploadID] = struct{}{}
+	return !found
+}
+
+// forget undoes firstUse when all parts of the session are stored.
+func (p *partSlots) forget(uploadID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.used, uploadID)
+}
+
+// smallerPart returns a new part size for the session of info if an earlier run
+// of rclone ended before one part of it was stored, or 0. A part that was cut off
+// is sent again from its start, so parts that take longer than the time between
+// two restarts would never let the file arrive.
+func (p *partSlots) smallerPart(admission *uploadAdmission, info *uploadInfo) int64 {
+	if admission.store == nil || !p.firstUse(info.uploadID) || info.completed || len(info.storedParts) > 0 {
+		return 0
+	}
+	sent := min(info.chunkSize, info.expectedSize)
+	part := max((sent/2+tdhash.BlockSize-1)/tdhash.BlockSize*tdhash.BlockSize, minSplitSize)
+	if part >= sent {
+		return 0
+	}
+	p.forget(info.uploadID) // it ends
 	return part
 }
 

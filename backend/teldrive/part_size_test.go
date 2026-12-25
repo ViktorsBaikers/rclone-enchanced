@@ -207,3 +207,50 @@ func TestJournalKeepsPartSize(t *testing.T) {
 		assert.Equal(t, tc.size, again.snapshot().request.PreferredPartSize)
 	}
 }
+
+// A mount that is restarted more often than one part takes gets smaller parts,
+// or the file would never arrive.
+func TestRestartBeforeFirstPart(t *testing.T) {
+	data := make([]byte, 320*mib)
+	for _, tc := range []struct {
+		name    string
+		chunk   int64
+		stored  int // parts before the restart
+		restart bool
+		want    []int64
+		orders  int
+	}{
+		{"nothing stored", 512, 0, true, []int64{160, 160}, 2},
+		{"nothing of several parts stored", 256, 0, true, []int64{128, 128, 64}, 2},
+		{"one part stored", 256, 1, true, []int64{256, 64}, 1},
+		{"the smallest already", 128, 0, true, []int64{128, 128, 64}, 1},
+		{"a mere retry", 512, 0, false, []int64{320}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, s := journalContext(t), newWrapServer(t)
+			s.preferred = true
+			ci := fs.GetConfig(ctx)
+			ci.MultiThreadStreams, ci.LowLevelRetries = 0, 1
+			src := wrapSource(ctx, t, data)
+			start := func() *Fs {
+				f := s.plain(ctx, "", false)
+				f.opt.ChunkSize = fs.SizeSuffix(tc.chunk * mib)
+				return f
+			}
+			f := start()
+			s.failPart = func(_, part int) bool { return part > tc.stored }
+			_, err := operations.Copy(ctx, f, nil, "film", src)
+			require.Error(t, err)
+			if tc.restart {
+				f = start()
+			}
+			s.failPart = nil
+			_, err = operations.Copy(ctx, f, nil, "film", src)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, s.partSizes(t))
+			assert.Len(t, s.order, tc.orders)
+			assert.Len(t, s.stored, 1)
+			assert.Empty(t, f.partSlots.used)
+		})
+	}
+}

@@ -340,6 +340,7 @@ func TestItemReload(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 14, n)
 	assert.True(t, item.IsDirty())
+	item.Flush() // the program closes it, or it would be held as cut off
 
 	// Close the file to pacify Windows, but don't call item.Close()
 	item.mu.Lock()
@@ -496,6 +497,7 @@ func TestItemReloadDirtyBeyondRemote(t *testing.T) {
 	size, err := item.GetSize()
 	require.NoError(t, err)
 	assert.Equal(t, int64(200), size)
+	item.Flush() // the program closes it, or it would be held as cut off
 
 	// Simulate an unclean shutdown: the cache file on disk is fully grown
 	// but the final range-metadata update was never persisted, so Rs
@@ -1258,6 +1260,7 @@ func b2CacheChild(t *testing.T) {
 				require.NoError(t, item.Truncate(56))
 			}
 			require.Equal(t, generation, item.info.UploadGeneration)
+			item.Flush() // the program closes the file, or its edit would be held as cut off
 			// Keep the file open: neither Close nor Sync may repair the journal.
 		} else {
 			require.True(t, item.IsDirty())
@@ -1476,7 +1479,7 @@ func TestB2VFSAdmissionRestart(t *testing.T) {
 				body, err := os.ReadFile(filepath.Join(root, "vfsMeta", "b2-vfs", "file.txt"))
 				require.NoError(t, err)
 				var info Info
-				require.NoError(t, json.Unmarshal(body, &info))
+				require.NoError(t, json.NewDecoder(bytes.NewReader(body)).Decode(&info)) // the close can follow
 				var state fs.UploadAdmissionState
 				if len(info.UploadAdmission) != 0 {
 					require.NoError(t, json.Unmarshal(info.UploadAdmission, &state))

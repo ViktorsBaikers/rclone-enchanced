@@ -28,6 +28,7 @@ type RWFileHandle struct {
 	closed      bool  // set if handle has been closed
 	opened      bool
 	writeCalled bool // if any Write() methods have been called
+	changed     bool // if the file was written or cut through it
 }
 
 // Lock performs Unix locking, not supported
@@ -245,7 +246,11 @@ func (fh *RWFileHandle) Flush() error {
 	fh.mu.Lock()
 	fs.Debugf(fh.logPrefix(), "RWFileHandle.Flush")
 	fh.updateSize()
+	item, changed := fh.item, fh.changed
 	fh.mu.Unlock()
+	if changed { // the close of another handle says nothing about what a program is writing
+		item.Flush()
+	}
 	return nil
 }
 
@@ -389,7 +394,7 @@ func (fh *RWFileHandle) _writeAt(b []byte, off int64, release bool) (n int, err 
 	if err = fh.openPending(); err != nil {
 		return n, err
 	}
-	fh.writeCalled = true
+	fh.writeCalled, fh.changed = true, true
 	if release {
 		// Do the writing with fh.mu unlocked
 		fh.mu.Unlock()
@@ -444,6 +449,7 @@ func (fh *RWFileHandle) WriteString(s string) (n int, err error) {
 //
 // Call with mutex held
 func (fh *RWFileHandle) _truncate(size int64) (err error) {
+	fh.changed = true
 	if size == fh._size() {
 		return nil
 	}

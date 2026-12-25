@@ -79,7 +79,8 @@ func (store *itemAdmissionStore) StoreUploadAdmission(ctx context.Context, state
 		state.RequestKey != "" && state.UploadID == ""
 	if state.Generation != previous.Generation ||
 		(previous.RequestKey != "" && (previous.RequestKey != state.RequestKey && !restart ||
-			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request))) ||
+			previous.IntentFingerprint != state.IntentFingerprint || string(previous.Request) != string(state.Request) ||
+			previous.PartSize != state.PartSize && !restart)) ||
 		(previous.UploadID != "" && previous.UploadID != state.UploadID && !restart) {
 		return errors.New("vfs cache: conflicting upload admission")
 	}
@@ -862,6 +863,7 @@ func (item *Item) _beginWrite() (bool, error) {
 		return false, errStale
 	}
 	item.info.Dirty = true
+	item.info.Unclosed = item.info.Unclosed || !item.writeWasDirty && !item.guardActive
 	// Retain the old admission until bytes actually change. A crash here must
 	// not replay an old clean flag over newly written source bytes.
 	if !item.writeWasDirty || item.admissionUnsaved {
@@ -881,9 +883,11 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		if begin {
 			item._newUploadGeneration()
 		}
-		item.modified, item.info.Dirty, item.info.Conflict = true, true, false
+		wasClosed := !item.info.Unclosed
+		item.modified, item.info.Dirty, item.info.Conflict, item.info.Unclosed = true, true, false, true
+		item.info.Legacy, item.waited = false, false
 		item.info.ModTime = time.Now()
-		item.info.ATime = item.info.ModTime
+		item.info.ATime, item.info.Changed = item.info.ModTime, item.info.ModTime
 		if marker != "" && (marker == item.info.UploadGeneration || marker == mutationMarkerPending || begin) {
 			item.info.MutationMarker = ""
 			if journal := item.guardJournal; journal != nil {
@@ -900,11 +904,16 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 		// unguarded write saves only with a new generation, as upstream.
 		if begin || marker != "" || item.guardActive {
 			err = item._save()
-		} else if item.info.Fingerprint != "" {
+		} else if item.info.Fingerprint != "" || wasClosed {
 			for item.admissionChanging {
 				item.cond.Wait() // a rename may have saved the ranges already
 			}
-			err = item._saveRanges()
+			if wasClosed && item._append(appended{Range: item.changed}) != nil {
+				err = item._save()
+			}
+			if err == nil && item.info.Fingerprint != "" {
+				err = item._saveRanges()
+			}
 		}
 		if err != nil && marker != "" {
 			// The bytes changed but the ranges and generation were not
@@ -932,7 +941,7 @@ func (item *Item) _finishWrite(begin, changed bool) (err error) {
 				err = saveErr
 			}
 		} else if begin && !item.writeWasDirty {
-			item.info.Dirty = false
+			item.info.Dirty, item.info.Unclosed = false, false
 			err = item._save()
 		}
 	}

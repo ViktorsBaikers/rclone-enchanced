@@ -356,12 +356,22 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 	leaf, directoryID := o.fs.opt.Enc.ToStandardName(request.Name), parentIDOrRoot(request.ParentId)
 	if selected.uploadID != "" {
 		info, err := o.selectedUploadInfo(ctx, selected.uploadID, *request, leaf, directoryID, admission)
+		smaller := int64(0)
 		if err == nil {
+			smaller = o.fs.partSlots.smallerPart(admission, info)
+		}
+		if err == nil && smaller == 0 {
 			info.source, info.sourceSize, info.sourceTime = src, request.Size, request.ModTime
 			fs.Debugf(o.fs, "upload session resumed: session %s, stored parts %d", info.uploadID, len(info.storedParts))
 			return info, nil
 		}
 		switch {
+		case smaller != 0:
+			why := fmt.Sprintf("has stored no part of %v before rclone was restarted, so they get smaller (%v)", fs.SizeSuffix(info.chunkSize), fs.SizeSuffix(smaller))
+			admission.setPartSize(smaller)
+			if err := o.restartUpload(ctx, admission, selected.uploadID, why); err != nil {
+				return nil, err
+			}
 		case admission.store != nil && errors.Is(err, errSessionMissing):
 			// A command holds the file until it ends; the journal of a mount would
 			// hold it for ever.
@@ -384,6 +394,7 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			return nil, o.folderGone(admission, remote, "upload_parent_unavailable", err)
 		}
 		selected, fresh = admission.snapshot(), true
+		request = selected.request
 	}
 	opts := rest.Opts{
 		Method: http.MethodPost, Path: "/api/v1/uploads",
@@ -417,6 +428,9 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 	}
 	if err := admission.SelectUploadID(ctx, session.ID); err != nil {
 		return nil, err
+	}
+	if admission.store != nil {
+		o.fs.partSlots.firstUse(session.ID)
 	}
 	if session.State != "" && session.State != "open" && session.State != "completed" {
 		return nil, errAdmissionUnresolved
@@ -1046,6 +1060,7 @@ func (o *Object) completeUpload(ctx context.Context, info *uploadInfo) (complete
 	}
 	defer func() { o.fs.logUploadComplete(info, completed, err) }()
 	o.fs.partSlots.release(info.admission)
+	o.fs.partSlots.forget(info.uploadID)
 	if info.guarded != nil {
 		return o.completeGuardedUpload(ctx, info)
 	}
