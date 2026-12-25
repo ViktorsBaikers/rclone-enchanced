@@ -542,7 +542,7 @@ func (f *Fs) noteOutage(ctx context.Context, err error) {
 	o.last = now
 	if !o.logged && now.Sub(o.since) >= outageNotice {
 		o.logged = true
-		fs.Logf(f, "TelDrive cannot be reached, listings of a mount wait for it for up to 2 minutes: %s", logCause(err))
+		fs.Logf(f, "TelDrive cannot be reached, listings of a mount wait for it for about 2 minutes, longer if many folders wait: %s", logCause(err))
 	}
 }
 
