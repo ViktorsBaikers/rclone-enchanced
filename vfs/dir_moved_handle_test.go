@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/operations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -72,29 +71,4 @@ func TestFileRenameAfterForget(t *testing.T) {
 	assert.Equal(t, "0B23456789", getRemote(t, r, "a/g"))
 	_, err = r.Fremote.NewObject(t.Context(), "a/f")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
-}
-
-// The remote has moved the directory already and the VFS has not yet: the hash
-// of the file can't be read, but it still is the version in the cache.
-func TestOpenDuringDirRename(t *testing.T) {
-	r, v := newWriteBackVFS(t)
-	putRemote(t, r, "a/f", "0123456789")
-	h, err := v.OpenFile("a/f", os.O_RDWR, 0)
-	require.NoError(t, err)
-	reader, err := v.OpenFile("a/f", os.O_RDONLY, 0)
-	require.NoError(t, err)
-	b := make([]byte, 10)
-	_, err = reader.ReadAt(b, 0)
-	require.NoError(t, err)
-	require.NoError(t, operations.DirMove(t.Context(), r.Fremote, "a", "b"))
-	_, err = h.WriteAt([]byte("B"), 1)
-	require.NoError(t, err)
-	_, err = reader.ReadAt(b, 0)
-	assert.NoError(t, err)
-	assert.Equal(t, "0B23456789", string(b))
-	require.NoError(t, reader.Close())
-	require.NoError(t, h.Close())
-	require.NoError(t, operations.DirMove(t.Context(), r.Fremote, "b", "a"))
-	uploadNow(t, v)
-	assert.Equal(t, "0B23456789", getRemote(t, r, "a/f"))
 }

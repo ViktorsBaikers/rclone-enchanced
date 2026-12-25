@@ -1875,7 +1875,7 @@ func (item *Item) _checkObject(o fs.Object) error {
 		fs.Debugf(item.name, "vfs cache: checking remote fingerprint %q against cached fingerprint %q", remoteFingerprint, item.info.Fingerprint)
 		if item.info.Fingerprint != "" {
 			// remote object && local object
-			if otherVersion(item.info.Fingerprint, remoteFingerprint) {
+			if remoteFingerprint != item.info.Fingerprint {
 				if !item.info.Dirty {
 					fs.Debugf(item.name, "vfs cache: removing cached entry as stale (remote fingerprint %q != cached fingerprint %q)", remoteFingerprint, item.info.Fingerprint)
 					item._remove("stale (remote is different)")

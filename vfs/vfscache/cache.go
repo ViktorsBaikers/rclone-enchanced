@@ -1233,7 +1233,7 @@ func (item *Item) _hasOther(o fs.Object) bool {
 	if item.unlinked { // o can be gone too, and then it has no hash
 		return o != nil && !sameVersion(fingerprint, fs.Fingerprint(ctx, o, true))
 	}
-	return item.opens > 0 && (o == nil || otherVersion(fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint)))
+	return item.opens > 0 && (o == nil || fingerprint != fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
 }
 
 // RemoveCreated removes the item of a file which could not be created. It does
