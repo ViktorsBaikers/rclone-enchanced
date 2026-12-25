@@ -101,6 +101,7 @@ type Item struct {
 	pause             *Pause       // this has set admissionChanging
 	handles           int          // file handles that hold the item, opened or not
 	owner             any          // the file of the first of these handles
+	left              bool         // another file has got the name, see Leave
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	savedRead         int64        // how much of the file was present at the last of them

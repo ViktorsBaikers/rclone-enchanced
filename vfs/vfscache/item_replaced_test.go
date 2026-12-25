@@ -144,3 +144,24 @@ func TestOpenTwoVersionsAtOnce(t *testing.T) {
 	closeHandle(t, c, writer)
 	closeHandle(t, c, reader)
 }
+
+// A file that takes the name leaves the item to the handles of the one before.
+// A change through those is not lost without a word.
+func TestNameTakenFromCleanWriter(t *testing.T) {
+	for _, how := range []string{"created", "replaced"} {
+		t.Run(how, func(t *testing.T) {
+			_, c := newItemTestCacheHandleCaching(t, time.Minute)
+			writer := openVersion(t, c, c.HandleItem("film", 1, false), newVersion(c, 'a', 1<<20))
+			assert.Equal(t, "a", readLetters(t, writer, 4096))
+			if how == "replaced" {
+				c.Leave("film")
+			}
+			other := c.HandleItem("film", 2, how == "created")
+			require.NotSame(t, writer, other)
+			_, err := writer.WriteAt([]byte("mine"), 0)
+			assert.ErrorIs(t, err, errStale)
+			closeHandle(t, c, writer)
+			c.ReleaseHandle(other)
+		})
+	}
+}

@@ -449,3 +449,53 @@ func TestReplacedOnRemoteWhileOpen(t *testing.T) {
 		}
 	}
 }
+
+// Two nodes have the new version of a replaced file, as after vfs/forget, and a
+// program changes it through one of them. An open of the other one does not take
+// the file from it.
+func TestReplacedFileKeepsChangeOfOtherNode(t *testing.T) {
+	const older, newer = "old content of the remote file", "NEW user data"
+	for _, openedBefore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("openedBefore=%v", openedBefore), func(t *testing.T) {
+			r, v := newWriteBackVFS(t)
+			putRemote(t, r, "f", older)
+			player, err := v.OpenFile("f", os.O_RDONLY, 0)
+			require.NoError(t, err)
+			_, err = player.ReadAt(make([]byte, 5), 0)
+			require.NoError(t, err)
+			r.WriteObject(context.Background(), "f", newer, time.Now())
+			require.NoError(t, v.root.readDir())
+			node, err := v.Stat("f") // the kernel keeps this one
+			require.NoError(t, err)
+			read := func() Handle {
+				h, err := node.Open(os.O_RDONLY)
+				require.NoError(t, err)
+				_, err = h.ReadAt(make([]byte, 5), 0)
+				require.NoError(t, err)
+				return h
+			}
+			if openedBefore {
+				require.NoError(t, read().Close())
+			}
+			v.FlushDirCache()
+			other, err := v.Stat("f")
+			require.NoError(t, err)
+			require.NotSame(t, node, other)
+			w, err := other.Open(os.O_RDWR)
+			require.NoError(t, err)
+			_, err = w.ReadAt(make([]byte, 5), 0)
+			require.NoError(t, err)
+			reader := read()
+			_, err = w.WriteAt([]byte("mine"), 0)
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+			require.NoError(t, reader.Close())
+			require.NoError(t, player.Close())
+			got, err := v.ReadFile("f")
+			require.NoError(t, err)
+			assert.Equal(t, "mine"+newer[4:], string(got))
+			uploadNow(t, v)
+			assert.Equal(t, "mine"+newer[4:], getRemote(t, r, "f"))
+		})
+	}
+}

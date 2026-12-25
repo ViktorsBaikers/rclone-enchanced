@@ -62,7 +62,6 @@ type File struct {
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
 	gone             bool                            // removed or replaced, the path belongs to another file
-	replaces         bool                            // took the path from a file that was open - read only
 }
 
 // newFile creates a new File
@@ -787,6 +786,9 @@ func (f *File) setObjectNoUpdate(o fs.Object) bool {
 	defer f.mu.Unlock()
 	if f._onlyRead() && !vfscache.SameVersion(f.ctx, f.o, o) {
 		f._leave()
+		if cache := f.d.vfs.cache; cache != nil {
+			cache.Leave(f._cachePath())
+		}
 		return false
 	}
 	f.o = o

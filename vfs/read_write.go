@@ -116,7 +116,7 @@ func (f *File) handleItem(flags int) (item *vfscache.Item, exists bool, err erro
 	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {
 		return nil, true, EEXIST
 	}
-	return cache.HandleItem(name, f, f.replaces || flags&os.O_CREATE != 0 && !exists), exists, nil
+	return cache.HandleItem(name, f, flags&os.O_CREATE != 0 && !exists), exists, nil
 }
 
 // readOnly returns whether flags say fh is read only
