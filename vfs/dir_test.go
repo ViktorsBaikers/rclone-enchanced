@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -937,4 +938,33 @@ func TestDirModTimeRace(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// featuresFs counts the calls of Features: ForgetAll makes one each time
+type featuresFs struct {
+	fs.Fs
+	calls atomic.Int64
+}
+
+func (f *featuresFs) Features() *fs.Features {
+	f.calls.Add(1)
+	return f.Fs.Features()
+}
+
+// Without a DirCacheTime the clean up of a directory which holds a new file
+// must not start over all the time
+func TestDirCacheTimeZeroNewFile(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeWrites
+	opt.WriteBack = fs.Duration(time.Second)
+	opt.DirCacheTime = 0
+	r := fstest.NewRun(t)
+	f := &featuresFs{Fs: r.Fremote}
+	vfs := New(context.Background(), f, &opt)
+	defer cleanupVFS(t, vfs)
+	require.NoError(t, vfs.MkdirAll("dir/sub", 0777))
+	require.NoError(t, vfs.WriteFile("dir/sub/file", []byte("x"), 0777))
+	before := f.calls.Load()
+	time.Sleep(200 * time.Millisecond)
+	assert.Less(t, f.calls.Load()-before, int64(50))
 }

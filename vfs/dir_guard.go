@@ -285,7 +285,7 @@ func (d *Dir) _publishRead(when time.Time, epoch uint64) error {
 	} else {
 		d.read = when
 	}
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+	d.cleanupTimer.Reset(d.vfs.dirCleanupAfter())
 	return nil
 }
 
