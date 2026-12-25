@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -613,7 +614,9 @@ func (d *Dir) DelVirtual(leaf string) {
 // _readDir reads the directory and sets d.items unless they are fresh. Call with
 // d.mu held; it is released while the remote is asked, so that a slow folder
 // holds up nobody else. Readers of one folder share a listing.
-func (d *Dir) _readDir() error {
+//
+// If ctx ends the listing goes on for the others.
+func (d *Dir) _readDir(ctx context.Context) error {
 	for {
 		when := time.Now()
 		age, stale, epoch := d._readState(when)
@@ -634,6 +637,8 @@ func (d *Dir) _readDir() error {
 		select {
 		case <-read.done:
 			err = read.err
+		case <-ctx.Done():
+			err = ctx.Err()
 		case <-d.vfs.ctx.Done():
 			err = d.vfs.ctx.Err()
 		}
@@ -976,7 +981,7 @@ func (d *Dir) readDir() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d._expire()
-	return d._readDir()
+	return d._readDir(d.vfs.ctx)
 }
 
 // jsonErrorf formats the string according to a format specifier and
@@ -1044,7 +1049,7 @@ func (d *Dir) stat(leaf string) (node Node, err error) {
 // statOnce is stat without the repetition
 func (d *Dir) statOnce(leaf string) (Node, error) {
 	d.mu.Lock()
-	err := d._readDir()
+	err := d._readDir(d.vfs.ctx)
 	if err != nil {
 		// An exact pending path may resolve from trusted overlay metadata even
 		// when the origin listing fails. The directory itself stays stale and
@@ -1103,7 +1108,7 @@ func (d *Dir) statOnce(leaf string) (Node, error) {
 func (d *Dir) isEmpty() (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	err := d._readDirRetry()
+	err := d._readDirRetry(d.vfs.ctx)
 	if err != nil {
 		return false, err
 	}
@@ -1193,9 +1198,15 @@ func (d *Dir) Stat(name string) (node Node, err error) {
 
 // ReadDirAll reads the contents of the directory sorted
 func (d *Dir) ReadDirAll() (items Nodes, err error) {
+	return d.ReadDirAllContext(d.vfs.ctx)
+}
+
+// ReadDirAllContext is ReadDirAll for a reader that no longer waits for a
+// server that is away when ctx ends.
+func (d *Dir) ReadDirAllContext(ctx context.Context) (items Nodes, err error) {
 	// fs.Debugf(d.path, "Dir.ReadDirAll")
 	d.mu.Lock()
-	err = d._readDirRetry()
+	err = d._readDirWait(ctx)
 	if err != nil {
 		fs.Debugf(d.path, "Dir.ReadDirAll error: %v", err)
 		d.mu.Unlock()

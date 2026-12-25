@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"context"
 	"errors"
 	"path"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
@@ -193,13 +195,55 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 	return true
 }
 
+// listOutage is how long the listing of a folder waits for a server that is
+// away. Plex takes a folder with an error for an empty one and deletes its films
+// from the library.
+const listOutage = 2 * time.Minute
+
+// _readDirWait is _readDirRetry, which outlasts an outage of the server. The end
+// of ctx counts only after the first failure: a mount ends ctx for every signal
+// that the reader gets, and a reader may take that for the end of the folder.
+// Call with d.mu held; it is released while it waits.
+func (d *Dir) _readDirWait(ctx context.Context) error {
+	start := time.Now()
+	err := d._readDirRetry(d.vfs.ctx)
+	for err != nil && serverIsAway(err) && time.Since(start) < listOutage {
+		fs.Debugf(d.path, "Server is away, waiting to list the folder: %v", err)
+		d.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-d.vfs.ctx.Done():
+		case <-time.After(time.Second):
+		}
+		d.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.vfs.ctx.Err() != nil {
+			return err
+		}
+		err = d._readDirRetry(ctx)
+	}
+	return err
+}
+
+// serverIsAway reports whether the server or a proxy before it gave no answer,
+// rather than one about the folder.
+func serverIsAway(err error) bool {
+	var answer interface{ ServerIsAway() bool }
+	if errors.As(err, &answer) {
+		return answer.ServerIsAway()
+	}
+	return !dirReadInvalidated(err) && fserrors.ShouldRetry(err)
+}
+
 // _readDirRetry reads the directory, repeating a read crossed by a namespace
 // event at most maxDirReadRetries times in all. Call with d.mu held; it is
 // released during a delay, never after a successful read.
-func (d *Dir) _readDirRetry() error {
+func (d *Dir) _readDirRetry(ctx context.Context) error {
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
-		err := d._readDir()
+		err := d._readDir(ctx)
 		if err == nil {
 			return nil
 		}

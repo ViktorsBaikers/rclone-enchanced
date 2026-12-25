@@ -366,6 +366,16 @@ func (e *apiError) foreignMissing() bool {
 	return e.Code == "" && (e.StatusCode == http.StatusNotFound || e.StatusCode == http.StatusGone)
 }
 
+// ServerIsAway reports whether TelDrive did not answer: it or a proxy before it
+// says that it is not there for now.
+func (e *apiError) ServerIsAway() bool {
+	switch e.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
 func (e *apiError) Unwrap() error {
 	if e == nil {
 		return nil
