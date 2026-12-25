@@ -21,6 +21,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/lib/ranges"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -315,6 +316,42 @@ func TestNewerRemoteIsNotReplacedAfterStart(t *testing.T) {
 	}
 }
 
+// startOlderRclone does what rclone 1.76.1 does with a changed file when it starts:
+// it opens the file and closes it again, which gets the missing parts from the remote.
+func startOlderRclone(t *testing.T, data, meta, remote string) {
+	body, err := os.ReadFile(meta)
+	require.NoError(t, err)
+	var info Info
+	require.NoError(t, json.Unmarshal(body, &info))
+	fd, err := os.OpenFile(data, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, fd.Close()) }()
+	fi, err := fd.Stat()
+	require.NoError(t, err)
+	info.Size = fi.Size()
+	if old, err := os.ReadFile(remote); err == nil {
+		if info.Fingerprint == "" {
+			fi, err := os.Stat(remote)
+			require.NoError(t, err)
+			info.Fingerprint = fmt.Sprintf("%d,%v", len(old), fi.ModTime().UTC())
+		}
+		for r := (ranges.Range{Size: min(int64(len(old)), info.Size)}); !r.IsEmpty(); {
+			var part ranges.Range
+			var present bool
+			part, r, present = info.Rs.Find(r)
+			if !present {
+				_, err = fd.WriteAt(old[part.Pos:part.End()], part.Pos)
+				require.NoError(t, err)
+			}
+			info.Rs.Insert(part)
+		}
+	}
+	body, err = json.Marshal(map[string]any{"ModTime": info.ModTime, "ATime": time.Now(), "Size": info.Size, "Rs": info.Rs, "Fingerprint": info.Fingerprint, "Dirty": true})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(meta, body, 0o600))
+	require.NoError(t, os.Chtimes(data, info.ModTime, info.ModTime))
+}
+
 // A file whose copy was cut off by a stop is not sent if it has holes, or if the
 // remote still has the version before it, until it was written again.
 func TestCutOffFileIsNotSent(t *testing.T) {
@@ -329,15 +366,17 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 	half := letter("N")
 	sized := func(item *Item) error { return errors.Join(item.Truncate(size), half(item)) }
 	for _, test := range []struct {
-		name   string
-		base   bool // the file was on the remote before
-		older  bool // cut off by rclone 1.76.1
-		closed bool
-		reboot bool
-		write  func(item *Item) error
-		sent   bool
-		holes  bool
-		start  string
+		name     string
+		base     bool // the file was on the remote before
+		baseSize int  // if it is not size
+		older    bool // cut off by rclone 1.76.1
+		closed   bool
+		reboot   bool
+		write    func(item *Item) error
+		sent     bool
+		holes    bool
+		start    string
+		starts   int // how often rclone 1.76.1 was started afterwards
 	}{
 		{name: "new", write: half},
 		{name: "new, older rclone", older: true, write: half},
@@ -356,6 +395,16 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 		{name: "over another, older rclone, closed", base: true, older: true, closed: true, write: half, sent: true},
 		{name: "over another with a hole", base: true, write: sized, holes: true},
 		{name: "older rclone fetched the start of the other", base: true, older: true, closed: true, write: letter("O"), start: "O"},
+		{name: "new, older rclone started again", older: true, write: half, starts: 1},
+		{name: "new, older rclone started five times", older: true, write: half, starts: 5},
+		{name: "new with a hole, older rclone started again", older: true, write: sized, holes: true, starts: 1},
+		{name: "new, older rclone, closed, started again", older: true, closed: true, write: half, sent: true, starts: 1},
+		{name: "new with a hole, closed, older rclone started again", older: true, closed: true, write: sized, sent: true, starts: 1},
+		{name: "over another, older rclone started again", base: true, older: true, write: half, start: "O", starts: 1},
+		{name: "over another, older rclone, closed, started again", base: true, older: true, closed: true, write: half, sent: true, starts: 1},
+		{name: "over a shorter one, older rclone", base: true, baseSize: size / 4, older: true, write: half},
+		{name: "over a shorter one, older rclone started again", base: true, baseSize: size / 4, older: true, write: half, start: "ON", starts: 1},
+		{name: "over a shorter one, older rclone, closed, started again", base: true, baseSize: size / 4, older: true, closed: true, write: half, sent: true, starts: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			legacy := maps.Clone(legacyFields)
@@ -366,7 +415,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 			var o fs.Object
 			if test.base {
 				var err error
-				r.WriteObject(context.Background(), "file", strings.Repeat("O", size), time.Now().Add(-100*time.Hour))
+				r.WriteObject(context.Background(), "file", strings.Repeat("O", cmp.Or(test.baseSize, size)), time.Now().Add(-100*time.Hour))
 				o, err = c.fremote.NewObject(context.Background(), "file")
 				require.NoError(t, err)
 			}
@@ -388,7 +437,8 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				require.NoError(t, os.Truncate(filepath.Join(image, root, "file"), size/2))
 				require.NoError(t, os.Truncate(filepath.Join(image, root, "file"), size))
 			}
-			start := strings.Repeat(cmp.Or(test.start, "N"), size/2)
+			letters := cmp.Or(test.start, "N")
+			start := strings.Repeat(letters[:1], size/4) + strings.Repeat(letters[len(letters)-1:], size/4)
 			if test.older {
 				if !test.closed {
 					// It is from the first write.
@@ -404,6 +454,9 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 					fields["Boot"] = "earlier"
 				}
 				changeMeta(t, filepath.Join(image, metaRoot, "file"), fields)
+			}
+			for range test.starts {
+				startOlderRclone(t, filepath.Join(image, root, "file"), filepath.Join(image, metaRoot, "file"), filepath.Join(r.Fremote.Root(), "file"))
 			}
 			remote := func() string {
 				body, err := os.ReadFile(filepath.Join(r.Fremote.Root(), "file"))
@@ -475,6 +528,52 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				require.NoError(t, item.Close(nil))
 				require.Eventually(t, func() bool { return remote() == "copied again" }, 10*time.Second, time.Millisecond)
 			})
+		})
+	}
+}
+
+// Of a file whose data was all lost rclone 1.76.1 leaves the same as of an empty
+// one, so an empty file is only sent under a new name.
+func TestEmptyFileOfOlderRclone(t *testing.T) {
+	for _, base := range []bool{false, true} {
+		t.Run(fmt.Sprintf("over another %v", base), func(t *testing.T) {
+			r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
+			var o fs.Object
+			remote := filepath.Join(r.Fremote.Root(), "file")
+			if base {
+				var err error
+				r.WriteObject(context.Background(), "file", "the only good version", time.Now().Add(-100*time.Hour))
+				o, err = c.fremote.NewObject(context.Background(), "file")
+				require.NoError(t, err)
+			}
+			item, _ := c.get("file")
+			require.NoError(t, item.Open(o))
+			require.NoError(t, item.Truncate(0))
+			item.Dirty()
+			c.writeback.Suspend()
+			require.NoError(t, item.Close(nil))
+			image := killImage(t)
+			data, err := filepath.Rel(config.GetCacheDir(), c.toOSPath("file"))
+			require.NoError(t, err)
+			meta, err := filepath.Rel(config.GetCacheDir(), c.toOSPathMeta("file"))
+			require.NoError(t, err)
+			changeMeta(t, filepath.Join(image, meta), map[string]any{"Changed": nil, "SourceEnd": nil, "Boot": nil, "Run": nil, "Unclosed": nil, "UploadGeneration": nil})
+			startOlderRclone(t, filepath.Join(image, data), filepath.Join(image, meta), remote)
+			log := captureLog(t, slog.LevelError)
+			withImage(t, c, image, func(c *Cache) {
+				require.Eventually(t, func() bool {
+					uploading, queued := c.writeback.Stats()
+					return uploading+queued == 0
+				}, 10*time.Second, time.Millisecond)
+			})
+			got, err := os.ReadFile(remote)
+			require.NoError(t, err)
+			if base {
+				assert.Equal(t, "the only good version", string(got))
+				assert.Equal(t, 1, log.count("stopped before this file was written in full, so it is not uploaded"))
+			} else {
+				assert.Empty(t, got)
+			}
 		})
 	}
 }
@@ -712,30 +811,35 @@ func TestHardStopWithWaitingFile(t *testing.T) {
 		kept       string // the start of what is left
 		sent       bool
 		linux      bool
+		again      bool // rclone 1.76.1 can start again before the new version does
 	}{
-		{name: "nothing lost", data: none, meta: none, kept: body, sent: true},
-		{name: "data short", data: write(body[:size/2]), meta: none, kept: body[:size/2]},
-		{name: "data empty", data: write(""), meta: none},
-		{name: "end of the data missing", data: hole(size / 2), meta: none, kept: body[:size/2], linux: true},
-		{name: "all data missing", data: hole(0), meta: none, linux: true},
+		{name: "nothing lost", data: none, meta: none, kept: body, sent: true, again: true},
+		{name: "data short", data: write(body[:size/2]), meta: none, kept: body[:size/2], again: true},
+		{name: "data empty", data: write(""), meta: none, again: true},
+		{name: "end of the data missing", data: hole(size / 2), meta: none, kept: body[:size/2], linux: true, again: true},
+		{name: "all data missing", data: hole(0), meta: none, linux: true, again: true},
 		{name: "metadata empty", data: none, meta: write(""), kept: body},
 		{name: "metadata zeros", data: none, meta: write(strings.Repeat("\x00", 300)), kept: body},
 		{name: "metadata cut", data: none, meta: write(`{"ModTime":"2026-12-2`), kept: body},
 		{name: "metadata missing", data: none, meta: func(t *testing.T, osPath string) { require.NoError(t, os.Remove(osPath)) }, kept: body},
 		{name: "metadata and data", data: write(body[:size/2]), meta: write(""), kept: body[:size/2]},
 	} {
-		for _, older := range []bool{false, true} {
-			for _, base := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/older rclone %v/over another %v", test.name, older, base), func(t *testing.T) {
+		for _, starts := range []int{-1, 0, 1, 2} { // of rclone 1.76.1 after the stop, -1 if the file is not from it
+			older := starts >= 0
+			if starts > 0 && !test.again {
+				continue
+			}
+			for _, base := range []int{0, size / 4, 2 * size} {
+				t.Run(fmt.Sprintf("%s/older rclone %v/started %d times/over another of %d", test.name, older, max(starts, 0), base), func(t *testing.T) {
 					if test.linux && runtime.GOOS != "linux" {
 						t.Skip("nothing is known of the holes")
 					}
 					r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 10*time.Millisecond)
 					var o fs.Object
 					old := ""
-					if base {
+					if base > 0 {
 						var err error
-						old = strings.Repeat("O", 2*size)
+						old = strings.Repeat("O", base)
 						r.WriteObject(context.Background(), "file", old, time.Now().Add(-100*time.Hour))
 						o, err = c.fremote.NewObject(context.Background(), "file")
 						require.NoError(t, err)
@@ -764,6 +868,9 @@ func TestHardStopWithWaitingFile(t *testing.T) {
 					test.data(t, data)
 					require.NoError(t, os.Chtimes(data, before, before))
 					test.meta(t, meta)
+					for range starts {
+						startOlderRclone(t, data, meta, filepath.Join(r.Fremote.Root(), "file"))
+					}
 
 					log := captureLog(t, slog.LevelError)
 					for i := range 2 {

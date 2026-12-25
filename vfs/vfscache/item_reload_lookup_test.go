@@ -172,7 +172,7 @@ func TestItemReloadLookupErrorPartialOpenCloseNotSentSparse(t *testing.T) {
 // uploaded as is, as upstream does: the hole is legitimately zeros.
 func TestItemNewSparseFileUploads(t *testing.T) {
 	r, c, _ := newOutageCache(t)
-	writeDirtyEntry(t, c, "new.txt", "ABCDE", 10, 5, "")
+	writeDirtyEntry(t, c, "new.txt", "ABCDE", 10, 10, "")
 	item, _ := c.get("new.txt")
 	require.NoError(t, item.Open(nil))
 	require.NoError(t, item.Close(nil))

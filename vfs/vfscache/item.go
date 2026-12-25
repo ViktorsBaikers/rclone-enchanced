@@ -284,6 +284,7 @@ func newItem(c *Cache, name string) (item *Item) {
 			err = &shortDataError{size: fi.Size(), recorded: item.info.Size}
 		}
 		item.info.Size = fi.Size()
+		recorded := item.info.Rs
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: fi.Size()})
 		if end, ok := item._sourceEnd(); ok && err == nil {
 			if item.info.Legacy {
@@ -291,7 +292,7 @@ func newItem(c *Cache, name string) (item *Item) {
 				rebooted = err != nil || fi.ModTime().Before(time.Unix(int64(started), 0))
 			}
 			if end == 0 || item.info.Legacy || item.info.CutOff {
-				item._checkCutOff(osPath, fi, later, rebooted)
+				item._checkCutOff(osPath, fi, recorded, later, rebooted)
 			}
 			if item.info.CutOff {
 				// What is missing stays so.
@@ -303,7 +304,7 @@ func newItem(c *Cache, name string) (item *Item) {
 				size := item.info.Size
 				item.info.SourceEnd = &size
 				if size == 0 { // a program was writing it anew
-					item._checkCutOff(osPath, fi, later, rebooted)
+					item._checkCutOff(osPath, fi, recorded, later, rebooted)
 				}
 			}
 		}
@@ -351,18 +352,24 @@ func newItem(c *Cache, name string) (item *Item) {
 // _checkCutOff looks for a file that rclone or the machine stopped in the middle
 // of writing, as far as the disk tells. An upload would only do harm, so it is not
 // sent until a program has written it again. later says that its data is younger
-// than its metadata, and rebooted that the machine has started since.
+// than its metadata, and rebooted that the machine has started since. recorded are
+// the parts in the metadata, also those behind the end of the file.
 //
 // Call with the lock held.
-func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, later, rebooted bool) {
+func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, recorded ranges.Ranges, later, rebooted bool) {
 	info := &item.info
 	end, _ := item._sourceEnd() // if it is not 0, the remote has the rest
 	unclosed := info.Unclosed && end == 0
-	if info.Legacy && end == 0 {
-		// Without parts, as rclone 1.76.1 saves them at the close.
-		unclosed = later || len(info.Rs) == 0 && (info.Size > 0 || !fi.ModTime().Equal(info.ModTime))
+	beyond := false
+	if info.Legacy {
+		// rclone 1.76.1 saves the parts only at the close. At each start it opens and
+		// closes the file, which sets the size and the time to those of the file and
+		// the metadata, but keeps the parts.
+		unclosed = end == 0 && (later || len(recorded) == 0 && !fi.ModTime().Equal(info.ModTime)) ||
+			info.Size > end && !recorded.Present(ranges.Range{Pos: end, Size: info.Size - end})
+		beyond = len(recorded) > 0 && recorded[len(recorded)-1].End() > info.Size
 	}
-	if !unclosed && !info.CutOff && !rebooted {
+	if !unclosed && !beyond && !info.CutOff && !rebooted {
 		return
 	}
 	fd, err := os.Open(osPath)
@@ -371,8 +378,10 @@ func (item *Item) _checkCutOff(osPath string, fi os.FileInfo, later, rebooted bo
 		var found ranges.Ranges
 		found, err = withoutHoles(fd, ranges.Ranges{{Pos: 0, Size: info.Size}})
 		for _, r := range info.Rs {
-			unclosed = unclosed || !found.Present(r)
+			unclosed = unclosed || rebooted && !found.Present(r)
 		}
+		// It also records too much if a file was made longer, which leaves a hole at the end.
+		unclosed = unclosed || beyond && (info.Size == 0 || found.Present(ranges.Range{Pos: info.Size - 1, Size: 1}))
 		if err == nil && (unclosed || info.CutOff) {
 			info.CutOff, info.Rs = true, found
 			item._logCutOff()
@@ -1954,6 +1963,12 @@ func (item *Item) reload(ctx context.Context) error {
 // Call with the lock held.
 func (item *Item) _checkNewer(o fs.Object) {
 	f, ctx := item.c.fremote, item.c.ctx
+	if item.info.Legacy && item.info.Size == 0 && o.Size() > 0 {
+		// After a hard stop rclone 1.76.1 leaves the same as of a file which was emptied.
+		item.info.CutOff = true
+		item._logCutOff()
+		return
+	}
 	last := item.info.ModTime
 	if !item.info.Legacy && item.info.Changed.After(last) || item.info.Legacy && item.info.Fingerprint == "" {
 		last = item.info.Changed
