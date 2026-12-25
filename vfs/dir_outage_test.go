@@ -34,14 +34,18 @@ type awayFs struct {
 	lists atomic.Int32 // of away
 }
 
-func (f *awayFs) List(_ context.Context, dir string) (fs.DirEntries, error) {
+func (f *awayFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	if dir == "" {
 		return fs.DirEntries{mockdir.New("away"), mockdir.New("near")}, nil
 	}
 	if dir == "away" {
 		f.lists.Add(1)
 		if err := f.err.Load(); err != nil {
-			time.Sleep(4 * time.Second) // the backend repeats the request
+			select { // the backend repeats the request
+			case <-time.After(4 * time.Second):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("list: %w", *err)
 		}
 	}
@@ -58,6 +62,7 @@ func inOutage(t *testing.T, err error, fn func(t *testing.T, f *awayFs, v *VFS, 
 		opt := vfscommon.Opt
 		opt.PollInterval = 0
 		v := New(context.Background(), f, &opt)
+		defer synctest.Wait()
 		defer v.Shutdown()
 		node, statErr := v.Stat("away")
 		require.NoError(t, statErr)
