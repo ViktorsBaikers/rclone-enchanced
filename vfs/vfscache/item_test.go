@@ -920,6 +920,26 @@ func TestItemHandleCachingReplacedReopenReadsRemote(t *testing.T) {
 	}
 }
 
+// The download of the old version writes what it has in its buffer to the cache
+// file when it ends. None of that may count as the new version.
+func TestItemHandleCachingReplacedReopenKeepsNoOldBytes(t *testing.T) {
+	r, c := newItemTestCacheHandleCaching(t, 10*time.Second)
+	_, obj, item := newFileLength(t, r, c, "existing", 4<<20)
+	require.NoError(t, item.Open(obj))
+	_, err := item.ReadAt(make([]byte, 1), 0)
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond) // for the buffer to fill
+	require.NoError(t, item.Close(nil))
+
+	contents, obj, _ := newFileLength(t, r, c, "existing", 3<<20)
+	require.NoError(t, item.Open(obj))
+	buf := make([]byte, len(contents))
+	_, err = item.ReadAt(buf, 0)
+	require.NoError(t, err)
+	assert.True(t, contents == string(buf), "bytes of the old version")
+	require.NoError(t, item.Close(nil))
+}
+
 func TestItemReloadNewDirtyFileReadsLocalData(t *testing.T) {
 	_, c := newItemTestCache(t)
 	c.opt.WriteBack = fs.Duration(time.Hour)
