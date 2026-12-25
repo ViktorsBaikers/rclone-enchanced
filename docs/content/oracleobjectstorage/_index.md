@@ -823,7 +823,7 @@ change the name of an object.
 rclone backend rename remote: [options] [<arguments>+]
 ```
 
-This command can be used to rename an object.
+This command can be used to rename a object.
 
 Usage example:
 

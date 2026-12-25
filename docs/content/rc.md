@@ -735,6 +735,10 @@ format. Each block describes a single option.
 | Advanced | bool | N | set if this is an advanced config option |
 | Exclusive | bool | N | set if the answer can only be one of the examples (empty string allowed unless Required or Default is set) |
 | Sensitive | bool | N | set if this option should be redacted when using `rclone config redacted` |
+| Global | bool | Y | set if only the global value is used, so the option must be set with [options/set](#options-set) and not per call |
+| Exec | bool | Y | set if the value is a program which rclone runs on this machine |
+| IsPath | bool | Y | set if the value is a path on this machine which rclone reads or writes |
+| Written | bool | Y | set if the backend may write a new value to the config while it runs, e.g. a refreshed token |
 | DefaultStr | string | N | Default rendered as a string for display, eg "NOTICE" when Default is 5 for `log_level` - sizes may be rounded so don't use this to set the option |
 | ValueStr | string | N | Value, or Default if Value isn't set, rendered as a string which can be used to set the option |
 | Type | string | N | name of the type of the option, eg "string", "bool", "Duration", "SizeSuffix" or "stringArray" |
@@ -1050,16 +1054,7 @@ See the [config paths](/commands/rclone_config_paths/) command for more informat
 ### config/providers: Shows how providers are configured in the config file. {#config-providers}
 
 Returns a JSON object:
-- providers - array of objects, one for each backend, with these keys
-    - Name - name of the backend, used as the type in the config file
-    - Description - description of the backend
-    - Prefix - prefix for the backend's command line flags
-    - Options - array of Option blocks for the backend's config
-    - CommandHelp - array of backend commands, each with Name, Short, Long and Opts
-    - Aliases - other names this backend is known by
-    - Hide - set if this backend shouldn't be shown in the configurator
-    - MetadataInfo - help about the metadata this backend supports, with System and Help keys, or null
-    - Overview - object describing the backend, e.g. its Tier, Features and Hashes
+- providers - array of objects
 
 See the [config providers](/commands/rclone_config_providers/) command
 for more information on the above.
@@ -1536,7 +1531,7 @@ Returns
 This takes the following parameters:
 
 - concurrency - int - do this many commands concurrently. Defaults to `--transfers` if not set.
-- inputs - a list of inputs to the commands with an extra `_path` parameter
+- inputs - an list of inputs to the commands with an extra `_path` parameter
 
 ```json
 {
@@ -2289,7 +2284,7 @@ Useful for testing error handling.
 
 **Authentication is not required for this call.**
 
-### rc/fatal: This returns a fatal error {#rc-fatal}
+### rc/fatal: This returns an fatal error {#rc-fatal}
 
 This returns an error with the input as part of its error string.
 Useful for testing error handling.
