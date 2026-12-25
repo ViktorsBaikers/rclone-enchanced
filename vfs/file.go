@@ -496,8 +496,8 @@ func (f *File) commitRename(destDir *Dir, newName string, newObject fs.Object, s
 		failed = true
 		return err
 	}
-	if d == destDir && d.items[leaf] == Node(f) {
-		d._delObject(leaf)
+	if d == destDir {
+		d._delNode(leaf, f)
 	}
 	f.d, f.dPath, f.leaf = destDir, destDir.path, newName
 	if newObject != nil {

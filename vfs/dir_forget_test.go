@@ -190,3 +190,34 @@ func TestDirGoneFolderKeepsUnsentFile(t *testing.T) {
 	require.ErrorIs(t, err, ENOENT)
 	require.False(t, v.root.hasVirtual())
 }
+
+// A name that the mount moves or removes is gone, also if the folder is
+// forgotten and listed again before the remote has made the change.
+func TestDirForgetDuringChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, old string
+		change    func(v *VFS) error
+	}{
+		{"rename", "top/dir/old", func(v *VFS) error { return v.Rename("top/dir/old", "top/dir/new") }},
+		{"move", "top/dir/old", func(v *VFS) error { return v.Rename("top/dir/old", "top/new") }},
+		{"rename_folder", "top/dir", func(v *VFS) error { return v.Rename("top/dir", "top/new") }},
+		{"move_folder", "top/dir", func(v *VFS) error { return v.Rename("top/dir", "new") }},
+		{"remove", "top/dir/old", func(v *VFS) error { return v.Remove("top/dir/old") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, f, v := newHookVFS(t)
+			r.WriteObject(t.Context(), "top/dir/old", "old", time.Now())
+			f.hook = func(_ context.Context, op, _ string) error {
+				if op != "move" && op != "dirmove" && op != "remove" {
+					return nil
+				}
+				v.root.ForgetAll()
+				_, err := v.Stat(tc.old)
+				return err
+			}
+			require.NoError(t, tc.change(v))
+			_, err := v.Stat(tc.old)
+			require.ErrorIs(t, err, ENOENT)
+		})
+	}
+}

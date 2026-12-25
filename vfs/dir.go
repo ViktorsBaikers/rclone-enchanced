@@ -567,7 +567,17 @@ func (d *Dir) delObject(leaf string) {
 func (d *Dir) delNode(leaf string, node Node) (gone bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d._delNode(leaf, node)
+}
+
+// _delNode is delNode. Call with d.mu held.
+func (d *Dir) _delNode(leaf string, node Node) (gone bool) {
 	if got, ok := d.items[leaf]; ok && got != node {
+		if _, added := d.virtual[leaf]; !added {
+			// After a forget it may be from a listing older than the change.
+			d._forgetListing()
+			d.read, d.forgot = time.Time{}, time.Now()
+		}
 		return false
 	}
 	d._delObject(leaf)
