@@ -577,3 +577,24 @@ func TestFileModTimeDuringMove(t *testing.T) {
 	close(done)
 	wg.Wait()
 }
+
+// A listing from before an upload that is merged at the end of the upload doesn't
+// bring the replaced object back.
+func TestFileSetObjectDuringOldListing(t *testing.T) {
+	r, _, file, _ := fileCreate(t, vfscommon.CacheModeOff)
+	replaced := file.getObject()
+	uploaded, err := r.Fremote.NewObject(context.Background(), replaced.Remote())
+	require.NoError(t, err)
+	dir := file.Dir()
+	dir.mu.Lock() // the listing holds it while it is merged
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		file.setObject(uploaded)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	assert.True(t, file.setObjectNoUpdate(replaced))
+	dir.mu.Unlock()
+	<-done
+	assert.Same(t, uploaded, file.getObject())
+}

@@ -849,15 +849,19 @@ func (f *File) setSize(n int64) {
 
 // Update the object when written and add it to the directory
 func (f *File) setObject(o fs.Object) {
+	f.mu.RLock()
+	d := f.d
+	f.mu.RUnlock()
+
+	// First, as an older listing can bring back the replaced object until then.
+	// File.mu must not be held.
+	d.addNode(f, true)
+
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.o = o
 	f._setIsLink()
 	_ = f._applyPendingModTime()
-	d := f.d
-	f.mu.Unlock()
-
-	// Release File.mu before calling Dir method
-	d.addNode(f, true)
 }
 
 // Update the object but don't update the directory cache - for use by

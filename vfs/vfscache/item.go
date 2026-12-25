@@ -1817,10 +1817,13 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 	if item.o != nil {
 		fs.Debugf(item.name, "vfs cache: writeback object to VFS layer")
 		// Write the object back to the VFS layer last with mutex unlocked
-		item._noteStored(item.o, storeFn)
-	}
-	if err := current(); err != nil {
-		return err
+		o, size := item.o, item.info.Size
+		item._noteStored(o, storeFn)
+		if err := current(); err != nil {
+			return err
+		}
+		// Until the VFS layer has it, a file can be opened with the replaced one.
+		item.o, item.info.Size = o, size
 	}
 
 	// Show item is clean and is eligible for cache removal

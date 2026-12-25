@@ -27,6 +27,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/ranges"
@@ -1956,4 +1957,31 @@ func TestItemRunStart(t *testing.T) {
 	}
 	item.info.Rs = nil
 	assert.Equal(t, int64(7), item.RunStart(7))
+}
+
+// A listing from before an upload brings the replaced object back to the
+// directory tree, and somebody opens the file with it, before the tree has got the
+// new one.
+func TestItemOpenWithReplacedObjectDuringStore(t *testing.T) {
+	r, c := newItemTestCache(t)
+	old, o, item := newFile(t, r, c, "existing")
+	older := object.NewMemoryObject("existing", o.ModTime(context.Background()), []byte(old))
+	require.NoError(t, item.Open(o))
+	require.NoError(t, item.Truncate(0))
+	contents := strings.Repeat("new", 1000)
+	_, err := item.WriteAt([]byte(contents), 0)
+	require.NoError(t, err)
+	c.opt.WriteBack = fs.Duration(time.Hour)
+	require.NoError(t, item.Close(nil))
+	require.NoError(t, item.store(context.Background(), func(fs.Object) {
+		require.NoError(t, item.Open(older))
+	}))
+	size, err := item.GetSize()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(contents)), size)
+	body := make([]byte, 2*len(contents))
+	n, err := item.ReadAt(body, 0)
+	assert.Equal(t, io.EOF, err)
+	assert.Equal(t, contents, string(body[:n]))
+	require.NoError(t, item.Close(nil))
 }
