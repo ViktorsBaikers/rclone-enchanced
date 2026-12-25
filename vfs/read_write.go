@@ -382,21 +382,23 @@ func (fh *RWFileHandle) _writeAt(b []byte, off int64, release bool) (n int, err 
 	if err = fh.openPending(); err != nil {
 		return n, err
 	}
-	if fh.flags&os.O_APPEND != 0 {
-		// From open(2): Before each write(2), the file offset is
-		// positioned at the end of the file, as if with lseek(2).
-		size := fh._size()
-		fh.offset = size
-		off = fh.offset
-	}
 	fh.writeCalled = true
 	if release {
 		// Do the writing with fh.mu unlocked
 		fh.mu.Unlock()
 	}
-	n, err = fh.item.WriteAt(b, off)
+	if fh.flags&os.O_APPEND != 0 {
+		// From open(2): Before each write(2), the file offset is
+		// positioned at the end of the file, as if with lseek(2).
+		n, off, err = fh.item.Append(b)
+	} else {
+		n, err = fh.item.WriteAt(b, off)
+	}
 	if release {
 		fh.mu.Lock()
+	}
+	if fh.flags&os.O_APPEND != 0 {
+		fh.offset = off
 	}
 	if err != nil {
 		return n, err

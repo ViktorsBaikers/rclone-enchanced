@@ -113,6 +113,9 @@ type Item struct {
 	saveTimer         *time.Timer  // pending save of written ranges
 	writing           ranges.Range // where a write is under way, which a download must not touch
 	changed           ranges.Range // what the change that is under way wrote, for _saveRanges
+	disk              sync.RWMutex // read locked by saveRead and downloads while they write without mu, see _waitDisk
+	savingRead        bool         // saveRead is at work
+	cuts              int64        // number of times the size of the file was set
 }
 
 // Info is persisted to backing store
@@ -204,6 +207,9 @@ var (
 
 // fsync is replaced in tests.
 var fsync = (*os.File).Sync
+
+// writeDownload writes what was downloaded. It is replaced in tests.
+var writeDownload = (*os.File).WriteAt
 
 // StoreFn is called back with an object after it has been uploaded
 type StoreFn func(fs.Object)
@@ -496,6 +502,7 @@ func (item *Item) _saveSynced(sync bool) (err error) {
 	if item._isSaved() {
 		return nil
 	}
+	item._waitDisk()
 	tmp, err := item._writeInfo(item.info, sync)
 	if err != nil {
 		return err
@@ -736,7 +743,9 @@ func (item *Item) _truncate(size int64) (err error) {
 	} else {
 		fs.Debugf(item.name, "vfs cache: truncate to size=%d", size)
 
+		item._waitDisk()
 		item.changes++
+		item.cuts++
 		err = fd.Truncate(size)
 		if err != nil {
 			return fmt.Errorf("vfs cache: truncate: %w", err)
@@ -875,8 +884,10 @@ func (item *Item) _stat() (fi os.FileInfo, err error) {
 //
 // Call with mutex held
 func (item *Item) _getSize() (size int64, err error) {
-	if item.shrinking {
-		return item.info.Size, nil // the file still has to be cut
+	if item.shrinking || !item.writing.IsEmpty() {
+		// The file still has to be cut, or WriteAt makes it longer right now
+		// and compares with this size after it.
+		return item.info.Size, nil
 	}
 	fi, err := item._stat()
 	if err != nil {
@@ -1304,6 +1315,13 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 			fs.Errorf(name, "vfs cache: failed to save an upload conflict: %v", saveErr)
 		}
 	}
+	if _, aware := item.c.fremote.(fs.UploadAdmissionChecker); aware && ctx.Err() != nil && item.c.ctx.Err() == nil && !item.guardActive && !item.unlinked {
+		// Such a remote returns an object with an ID only if it has stored the
+		// file. The rename that canceled the upload has to move that one.
+		if stored, ok := o.(fs.IDer); ok && stored.ID() != "" {
+			item._noteStored(o, storeFn)
+		}
+	}
 	if err := current(); err != nil {
 		return err
 	}
@@ -1386,13 +1404,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	if item.o != nil {
 		fs.Debugf(item.name, "vfs cache: writeback object to VFS layer")
 		// Write the object back to the VFS layer last with mutex unlocked
-		o, name := item.o, item.name
-		item.mu.Unlock()
-		if storeFn != nil {
-			storeFn(o)
-		}
-		item.c.noteUploaded(name, o)
-		item.mu.Lock()
+		item._noteStored(item.o, storeFn)
 	}
 	if err := current(); err != nil {
 		return err
@@ -1410,6 +1422,19 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 
 	return nil
+}
+
+// _noteStored tells the VFS layer the object of a file which was stored.
+//
+// Call with the lock held. It unlocks.
+func (item *Item) _noteStored(o fs.Object, storeFn StoreFn) {
+	name := item.name
+	unlockMutexForCall(&item.mu, func() {
+		if storeFn != nil {
+			storeFn(o)
+		}
+		item.c.noteUploaded(name, o)
+	})
 }
 
 // Store stores the local cache file to the remote object, returning
@@ -1482,17 +1507,55 @@ func (item *Item) closeAfterGrace() {
 
 // saveRead saves which parts of an open file are cached if that has changed
 // since the last save, so that a kill does not cost them. It does not sync: a
-// power cut costs at most another download, see _dropHoles, and readers wait for
-// the lock meanwhile. A file with changes has its own saves.
+// power cut costs at most another download, see _dropHoles. A busy disk can take
+// seconds for it, so readers do not wait for that. A file with changes has its
+// own saves.
 func (item *Item) saveRead() {
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	if item.fd == nil || item.info.Rs.Size() == item.savedRead || item.info.Dirty || item._mustSync() {
+	for item.savingRead {
+		item.cond.Wait()
+	}
+	if item.fd == nil || item.info.Rs.Size() == item.savedRead || item.info.Dirty || item._mustSync() ||
+		item.unlinked || item.admissionChanging || item.admissionErr != nil {
 		return
 	}
-	if err := item._save(); err != nil {
+	info, osPathMeta := item.info, item.c.toOSPathMeta(item.name)
+	info.Rs = slices.Clone(info.Rs)
+	item.savedInfo, item.loadedInfo, item.savedRead = nil, nil, info.Rs.Size()
+	item.savingRead = true
+	item.disk.RLock()
+	var err error
+	defer func() {
+		item.savingRead = false
+		item.cond.Broadcast()
+	}()
+	unlockMutexForCall(&item.mu, func() {
+		defer item.disk.RUnlock()
+		var tmp string
+		if tmp, err = item._writeInfo(info, false); err == nil {
+			if err = os.Rename(tmp, osPathMeta); err != nil {
+				err = errors.Join(err, os.Remove(tmp))
+			}
+		}
+	})
+	if err != nil {
+		item.savedRead = -1
 		fs.Errorf(item.name, "vfs cache: failed to save which parts are cached: %v", err)
+		return
 	}
+	item.saves++
+}
+
+// _waitDisk waits for the writes to the disk which run without the lock. None
+// can begin before the caller releases the lock. Everything has to call it
+// before it changes the name, the size or the metadata, or writes data, which
+// these writes would undo.
+//
+// Call with the lock held.
+func (item *Item) _waitDisk() {
+	item.disk.Lock()
+	item.disk.Unlock() //nolint:staticcheck // only to wait
 }
 
 // endGrace closes an item in its grace period now, and waits for uploads which
@@ -1799,7 +1862,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 			// rebinds it.
 			return nil
 		}
-		item.info.Size = o.Size()
+		if item.writing.IsEmpty() {
+			item.info.Size = o.Size()
+		}
 	}
 	item.o = o
 
@@ -1873,6 +1938,7 @@ func (item *Item) _removeFile(reason string) {
 // call with lock held
 func (item *Item) _removeMeta(reason string) {
 	item._stopSaveTimer()
+	item._waitDisk()
 	item.savedInfo, item.loadedInfo = nil, nil
 	if item.unlinked {
 		return // the path belongs to another item
@@ -2456,23 +2522,26 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 		if item.info.Size > size && off+int64(len(b)) > size {
 			continue // the range was looked up for a shorter file
 		}
-		if !item.admissionChanging || item.info.Dirty || item.o == nil || item.o.Size() == item.info.Size {
+		if item.info.Dirty || item.o == nil || item.o.Size() == item.info.Size {
 			break
+		}
+		if !item.admissionChanging {
+			// Check to see if object has shrunk - if so don't read too much.
+			if item.unlinked || item.o.Size() < 0 {
+				break
+			}
+			fs.Debugf(item.o, "Size has changed from %d to %d", item.info.Size, item.o.Size())
+			err = item._truncate(item.o.Size())
+			if err != nil {
+				return 0, err
+			}
+			continue // it can also have grown
 		}
 		// A Truncate which has begun is no change of the object, and the range
 		// was looked up for the new size.
 		item.cond.Wait()
 		if item.fd == nil {
 			return 0, errors.New("vfs cache item ReadAt: file closed while waiting")
-		}
-	}
-
-	// Check to see if object has shrunk - if so don't read too much.
-	if item.o != nil && !item.info.Dirty && !item.unlinked && item.o.Size() != item.info.Size {
-		fs.Debugf(item.o, "Size has changed from %d to %d", item.info.Size, item.o.Size())
-		err = item._truncate(item.o.Size())
-		if err != nil {
-			return 0, err
 		}
 	}
 
@@ -2492,6 +2561,18 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 
 // WriteAt bytes to the file at off
 func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
+	n, _, err = item.writeAt(b, off, false)
+	return n, err
+}
+
+// Append writes bytes to the end of the file, which off returns. It is looked
+// up with other writes kept out, as those could be making the file longer.
+func (item *Item) Append(b []byte) (n int, off int64, err error) {
+	return item.writeAt(b, 0, true)
+}
+
+// writeAt is WriteAt, or Append if atEnd is set.
+func (item *Item) writeAt(b []byte, off int64, atEnd bool) (n int, start int64, err error) {
 	item.preAccess()
 	defer item.postAccess()
 	item.mutation.Lock()
@@ -2499,16 +2580,21 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 	item.mu.Lock()
 	if item.fd == nil {
 		item.mu.Unlock()
-		return 0, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
+		return 0, off, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
 	}
 	begin := false
 	if len(b) != 0 {
 		begin, err = item._beginMutation(item.c.ctx, true)
 		if err != nil {
 			item.mu.Unlock()
-			return 0, err
+			return 0, off, err
 		}
 	}
+	if atEnd {
+		_, _ = item._getSize()
+		off = item.info.Size
+	}
+	item._waitDisk()
 	item.writing = ranges.Range{Pos: off, Size: int64(len(b))}
 	item.mu.Unlock()
 	// Do the writing with Item.mu unlocked
@@ -2539,7 +2625,7 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 		err = errors.Join(err, item._finishWrite(begin, n > 0))
 	}
 	item.mu.Unlock()
-	return n, err
+	return n, off, err
 }
 
 // WriteAtNoOverwrite writes b to the file, but will not overwrite
@@ -2554,51 +2640,43 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 // bytes which were processed but not actually written to the file.
 func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, err error) {
 	item.mu.Lock()
-	for !item.writing.Intersection(ranges.Range{Pos: off, Size: int64(len(b))}).IsEmpty() {
-		item.cond.Wait() // the new data may be in the file, but is not in the ranges yet
-	}
-
-	// Don't write past the end of the item. If the file was shrunk
-	// with Truncate while the remote object is still longer, the
-	// downloader would otherwise grow the cache file back to the
-	// size of the remote object.
-	beyond := 0
-	if end := off + int64(len(b)); end > item.info.Size {
-		keep := max(item.info.Size-off, 0)
-		beyond = len(b) - int(keep)
-		b = b[:keep]
-	}
-
-	var (
-		// Range we wish to write
-		r = ranges.Range{Pos: off, Size: int64(len(b))}
-		// Ranges that we need to write
-		foundRanges = item.info.Rs.FindAll(r)
-		// Length of each write
-		nn int
-	)
-
-	// Write the range out ignoring already written chunks
-	// fs.Debugf(item.name, "Ranges = %v", item.info.Rs)
-	for i := range foundRanges {
-		foundRange := &foundRanges[i]
-		// fs.Debugf(item.name, "foundRange[%d] = %v", i, foundRange)
-		if foundRange.R.Pos != off {
-			err = errors.New("internal error: offset of range is wrong")
-			break
+	defer item.mu.Unlock()
+	for len(b) > 0 && err == nil {
+		r := ranges.Range{Pos: off, Size: int64(len(b))}
+		if !item.writing.Intersection(r).IsEmpty() {
+			item.cond.Wait() // the new data may be in the file, but is not in the ranges yet
+			continue
 		}
-		size := int(foundRange.R.Size)
-		if foundRange.Present {
-			// if present want to skip this range
-			// fs.Debugf(item.name, "skip chunk offset=%d size=%d", off, size)
-			nn = size
-			skipped += size
+
+		// Don't write past the end of the item. If the file was shrunk
+		// with Truncate while the remote object is still longer, the
+		// downloader would otherwise grow the cache file back to the
+		// size of the remote object.
+		r.Clip(item.info.Size)
+		if r.IsEmpty() {
+			return n + len(b), skipped + len(b), nil
+		}
+
+		// Write the range out ignoring already written chunks
+		found, _, present := item.info.Rs.Find(r)
+		nn := int(found.Size)
+		if present {
+			skipped += nn
 		} else {
-			// if range not present then we want to write it
-			// fs.Debugf(item.name, "write chunk offset=%d size=%d", off, size)
-			nn, err = item.fd.WriteAt(b[:size], off)
+			size, fd, cuts := nn, item.fd, item.cuts
+			item.disk.RLock()
+			unlockMutexForCall(&item.mu, func() {
+				defer item.disk.RUnlock()
+				nn, err = writeDownload(fd, b[:size], off) // a busy disk can take seconds, and readers go on
+			})
 			if err == nil && nn != size {
 				err = fmt.Errorf("downloader: short write: tried to write %d but only %d written", size, nn)
+			}
+			if item.fd != fd || item.cuts != cuts {
+				if err != nil {
+					return n, skipped, err
+				}
+				continue // the file has lost it again
 			}
 			item._written(off, int64(nn))
 			item.changes++
@@ -2606,14 +2684,6 @@ func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, e
 		off += int64(nn)
 		b = b[nn:]
 		n += nn
-		if err != nil {
-			break
-		}
-	}
-	item.mu.Unlock()
-	if err == nil {
-		n += beyond
-		skipped += beyond
 	}
 	return n, skipped, err
 }
@@ -2918,8 +2988,10 @@ func (item *Item) swap(name, newName, record string, pause *Pause) (replaced *It
 	}
 	if replaced != nil {
 		replaced._stopSaveTimer()
+		replaced._waitDisk()
 		replaced.unlinked = true
 	}
+	item._waitDisk()
 	delete(c.item, name)
 	c.item[newName] = item
 	c.moving[name] = true
