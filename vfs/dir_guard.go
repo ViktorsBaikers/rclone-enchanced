@@ -25,7 +25,7 @@ type dirNamespace struct {
 
 	removing map[string]ownRemoval // ID -> entries this VFS removes, until their event
 
-	connected chan struct{} // closed by the first change that covers every directory, if somebody waits
+	resets chan struct{} // holds one signal after a change that covers every directory
 }
 
 // ownRemoval is the entry at path which the VFS removes from the directory
@@ -90,10 +90,7 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 		n.all = n.epoch
 		clear(n.listed)
 		clear(n.removing) // their events may be lost
-		if n.connected != nil {
-			close(n.connected)
-			n.connected = nil
-		}
+		n._reset()
 		return nil
 	}
 	own := n.removing[scope.RemovedID]
@@ -125,6 +122,14 @@ func (n *dirNamespace) invalidate(scope fs.ChangeScope) error {
 		}
 	}
 	return nil
+}
+
+// _reset signals that the directories are to be refreshed.
+func (n *dirNamespace) _reset() {
+	select {
+	case n.resets <- struct{}{}:
+	default:
+	}
 }
 
 // removes notes that the VFS is about to remove entry at path from d. Call done
@@ -203,29 +208,48 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 // connection of the change events.
 const refreshStartLimit = 5 * time.Second
 
-// waitForChanges waits until the change events are connected. That makes every
-// earlier listing stale, as a change between the two would be lost, while a
-// listing that begins afterwards is good.
-func (vfs *VFS) waitForChanges() {
+// refreshPause is the shortest time between two refreshes that nobody asked for.
+const refreshPause = time.Minute
+
+// refresh reads the whole tree at the start, and again each time that every
+// directory became stale at once, as when the change events had to start anew. One
+// that changes crossed until the last try is made again after a longer pause.
+func (vfs *VFS) refresh(pause time.Duration) {
+	defer vfscommon.RecoverPanic(vfs.f, nil)
+	fs.Debugf(vfs.f, "Refreshing VFS directory cache")
 	n := vfs.namespace
-	if n == nil || vfs.Opt.PollInterval <= 0 {
-		return
+	if n != nil && vfs.Opt.PollInterval > 0 {
+		// The first connection makes every earlier listing stale, as a change
+		// between the two would be lost.
+		select {
+		case <-n.resets:
+		case <-time.After(refreshStartLimit):
+			fs.Debugf(vfs.f, "Refreshing the directory cache without change events")
+		case <-vfs.ctx.Done():
+		}
 	}
-	n.mu.Lock()
-	if n.all != 0 {
-		n.mu.Unlock()
-		return
-	}
-	if n.connected == nil {
-		n.connected = make(chan struct{})
-	}
-	connected := n.connected
-	n.mu.Unlock()
-	select {
-	case <-connected:
-	case <-time.After(refreshStartLimit):
-		fs.Debugf(vfs.f, "Refreshing the directory cache without change events")
-	case <-vfs.ctx.Done():
+	for wait := pause; vfs.ctx.Err() == nil; {
+		err := vfs.root.refreshTree()
+		if err != nil {
+			fs.Errorf(vfs.f, "Error refreshing VFS directory cache: %v", err)
+		}
+		if n == nil {
+			return
+		}
+		if dirReadInvalidated(err) {
+			n._reset()
+			wait *= 2 // during a long import it may fail for hours
+		} else {
+			wait = pause
+		}
+		select {
+		case <-vfs.ctx.Done():
+		case <-time.After(wait):
+		}
+		select {
+		case <-vfs.ctx.Done():
+		case <-n.resets:
+		}
 	}
 }
 

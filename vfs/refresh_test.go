@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -141,6 +142,64 @@ func TestReadersDuringRefresh(t *testing.T) {
 	}
 	require.NoError(t, b3VFSReceive(t, result))
 	require.Less(t, c.count(), folders/2, "requests")
+}
+
+// Everything that is stale at once is read at once again: after a new start of
+// the stream, or after an event in a folder nobody has listed. A short break of
+// the connection makes nothing stale and costs no request.
+func TestRefreshAfterReset(t *testing.T) {
+	c := new(b3VFSCatalog)
+	c.replace(b3VFSNestedRows(false)...)
+	f, streams := b3VFSBackend(t, "", c.serve)
+	v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+	s := b3VFSStart(t, streams)
+	go v.refresh(0)
+	refreshed := func(requests int) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			_, stale, _ := v.root._readState(time.Now())
+			return c.count() == requests && !stale
+		}, 5*time.Second, time.Millisecond, "refresh %d", requests)
+	}
+	refreshed(1)
+
+	s = b3VFSApply(t, s, streams, 11, b3VFSReady("replay", 10)+b3VFSChange(11, "file.updated", b3OldA, "file", b3VFSLocation(b3A, "old-a"), b3VFSLocation(b3A, "new-a")))
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, 1, c.count(), "requests after a short break")
+
+	c.replace(b3VFSNestedRows(true)...)
+	s.send(t, "event: sync.required\ndata: {\"reason\":\"cursor_expired\"}\n\n")
+	s = b3VFSApply(t, b3VFSNext(t, streams, ""), streams, 20, b3VFSReady("baseline", 20))
+	refreshed(2)
+	b3VFSID(t, v, "a/new-a", b3NewA)
+	b3VFSID(t, v, "a/b/new-b", b3NewB)
+
+	b3VFSApply(t, s, streams, 21, b3VFSReady("replay", 20)+b3VFSChange(21, "file.created", b3OldA, "file", "", b3VFSLocation(b3VFSResource(77), "x")))
+	refreshed(3)
+	b3VFSID(t, v, "a/b/new-b", b3NewB)
+	require.Equal(t, 3, c.count(), "requests")
+}
+
+// A refresh that failed because of changes is made again later.
+func TestRefreshAfterFailure(t *testing.T) {
+	c := new(b3VFSCatalog)
+	c.replace(b3VFSNestedRows(false)...)
+	var v *VFS
+	f, streams := b3VFSBackend(t, "", func(w http.ResponseWriter, r *http.Request) {
+		c.serve(w, r)
+		if c.count() <= refreshTries {
+			_ = v.namespace.invalidate(fs.ChangeScope{Parents: []string{"a"}})
+		}
+	})
+	v = b3VFSNew(t, f, vfscommon.CacheModeOff)
+	v.dirReadWait = func(time.Duration) {}
+	b3VFSStart(t, streams)
+	go v.refresh(time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, stale, _ := v.root._readState(time.Now())
+		return !stale
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, refreshTries+1, c.count(), "requests")
 }
 
 // Several changes in a row, as when a season arrives, do not end a refresh, and

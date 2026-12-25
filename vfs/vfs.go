@@ -257,7 +257,7 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	// Start polling function
 	features := vfs.f.Features()
 	if do := features.ScopedChangeNotify; do != nil {
-		vfs.namespace = &dirNamespace{listed: make(map[string]uint64)}
+		vfs.namespace = &dirNamespace{listed: make(map[string]uint64), resets: make(chan struct{}, 1)}
 		vfs.pollChan = make(chan time.Duration)
 		do(vfs.ctx, vfs.namespace.invalidate, vfs.pollChan)
 		vfs.pollChan <- time.Duration(vfs.Opt.PollInterval)
@@ -286,7 +286,7 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 
 	// Refresh the dircache if required
 	if vfs.Opt.Refresh {
-		go vfs.refresh()
+		go vfs.refresh(refreshPause)
 	}
 
 	// Handle supported signals
@@ -296,17 +296,6 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	vfs.SetCacheMode(vfs.Opt.CacheMode)
 
 	return vfs
-}
-
-// refresh the directory cache for all directories
-func (vfs *VFS) refresh() {
-	defer vfscommon.RecoverPanic(vfs.f, nil)
-	fs.Debugf(vfs.f, "Refreshing VFS directory cache")
-	vfs.waitForChanges()
-	err := vfs.root.refreshTree()
-	if err != nil {
-		fs.Errorf(vfs.f, "Error refreshing VFS directory cache: %v", err)
-	}
 }
 
 // Reload VFS cache on SIGHUP
