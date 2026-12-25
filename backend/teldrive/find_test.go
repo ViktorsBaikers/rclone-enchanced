@@ -104,7 +104,7 @@ func TestFindObjectFallsBackOnServerWithoutNameFilter(t *testing.T) {
 					sawName.Store(true)
 				}
 				page, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
-				var resp api.ReadMetadataResponse
+				resp := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 				for i := range 200 {
 					resp.Files = append(resp.Files, api.FileInfo{Id: "x", Name: "other-" + strconv.Itoa(page*200+i), Kind: "file"})
 				}
@@ -145,7 +145,7 @@ func newRootListing(t *testing.T, exactName bool) (*Fs, *[]url.Values) {
 	return newFindTestFs(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		queries = append(queries, q)
-		var resp api.ReadMetadataResponse
+		resp := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 		first, _ := strconv.Atoi(q.Get("cursor"))
 		last := min(first+200, 1000)
 		filter := exactName && q.Has("name")

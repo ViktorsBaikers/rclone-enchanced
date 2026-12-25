@@ -294,7 +294,7 @@ func TestListingRootParameters(t *testing.T) {
 				return
 			}
 			parents = append(parents, query.Get("parentId"))
-			page := api.ReadMetadataResponse{}
+			page := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 			if query.Get("cursor") == "" {
 				page.NextCursor = "page-2"
 			}

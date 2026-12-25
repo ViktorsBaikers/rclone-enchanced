@@ -41,13 +41,6 @@ type ReadMetadataResponse struct {
 	NextCursor string     `json:"nextCursor,omitempty"`
 }
 
-type MetadataRequestOptions struct {
-	Cursor string
-	Limit  int64
-	Status string
-	Scope  string
-}
-
 type FolderCreateRequest struct {
 	ParentId       string     `json:"parentId,omitempty"`
 	Name           string     `json:"name"`

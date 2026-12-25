@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/backend/teldrive/api"
@@ -163,34 +162,18 @@ func (f *Fs) listTopLevelTrash(ctx context.Context) ([]api.FileInfo, error) {
 }
 
 func (f *Fs) listFilesByParent(ctx context.Context, parentID, status string) ([]api.FileInfo, error) {
-	cursor := ""
+	pages := f.listPages(parentID, 200)
+	pages.parameters.Set("status", status)
 	var files []api.FileInfo
-	for {
-		parameters := url.Values{
-			"limit":  []string{"200"},
-			"status": []string{status},
-		}
-		setParentParameter(parameters, parentID)
-		if cursor != "" {
-			parameters.Set("cursor", cursor)
-		}
-		opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/files", Parameters: parameters}
-		var page api.ReadMetadataResponse
-		var resp *http.Response
-		err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-			var callErr error
-			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
-			return shouldRetry(ctx, resp, callErr)
-		})
-		if err != nil {
+	for more := true; more; {
+		var page []api.FileInfo
+		var err error
+		if page, more, err = pages.next(ctx); err != nil {
 			return nil, err
 		}
-		files = append(files, page.Files...)
-		if page.NextCursor == "" {
-			return files, nil
-		}
-		cursor = page.NextCursor
+		files = append(files, page...)
 	}
+	return files, nil
 }
 
 var (

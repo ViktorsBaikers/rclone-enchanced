@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
@@ -55,18 +56,71 @@ func TestListRPaginates(t *testing.T) {
 	assert.Equal(t, []string{"", "c2", "c3"}, cursors)
 }
 
-// A page that does not say what is in the folder is an error, not an empty page.
-func TestListingWithoutItems(t *testing.T) {
-	for _, answer := range []string{`{}`, `{"error":{"code":"internal","message":"x"}}`} {
-		o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("cursor") == "" {
-				_, _ = w.Write([]byte(`{"items":[{"id":"a-id","name":"a","kind":"file"}],"nextCursor":"c2"}`))
-				return
-			}
-			_, _ = w.Write([]byte(answer))
+// listings are all the ways to read a listing of the folder dir with the ID dir-id.
+var listings = map[string]func(ctx context.Context, f *Fs) error{
+	"ListP": func(ctx context.Context, f *Fs) error {
+		return f.ListP(ctx, "dir", func(fs.DirEntries) error { return nil })
+	},
+	"ListR": func(ctx context.Context, f *Fs) error {
+		return f.ListR(ctx, "dir", func(fs.DirEntries) error { return nil })
+	},
+	"findObject": func(ctx context.Context, f *Fs) error {
+		_, err := f.findObject(ctx, "dir-id", "missing")
+		return err
+	},
+	"trash": func(ctx context.Context, f *Fs) error {
+		_, err := f.listFilesByParent(ctx, "dir-id", "trashed")
+		return err
+	},
+}
+
+// newListingFs answers each listing of dir-id with page, by its cursor. A page
+// that is missing gets the 404 of the server. Path lookups find dir and top.
+func newListingFs(t *testing.T, page map[string]string) *Fs {
+	o := newUploadTestObject(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("name") == "dir" {
+			_, _ = w.Write([]byte(`{"items":[{"id":"dir-id","name":"dir","kind":"folder"}]}`))
+			return
+		}
+		answer, ok := page[q.Get("cursor")]
+		if !ok {
+			apiErrorReply(w, http.StatusNotFound, "not_found")
+			return
+		}
+		_, _ = w.Write([]byte(answer))
+	})
+	o.fs.listWait = noWait
+	return o.fs
+}
+
+const firstPage = `{"items":[{"id":"a-id","parentId":"dir-id","name":"a","kind":"file"}],"nextCursor":"c2"}`
+
+// An answer that does not say what is in the folder is an error, not an empty
+// page.
+func TestListingAnswers(t *testing.T) {
+	for name, list := range listings {
+		for _, answer := range []string{
+			`{}`, `null`, `{"items":null}`, `{"items":{}}`, `{"items":"x"}`, `[]`,
+			`{"items":[null]}`, `{"items":[{"id":"b-id","kind":"file"}]}`, `{"items":[{"name":"b","kind":"file"}]}`,
+			`{"error":{"code":"internal","message":"x"}}`,
+		} {
+			t.Run(name+"/"+answer, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				pages := map[string]string{"": firstPage, "c1": firstPage, "c2": answer}
+				err := list(ctx, newListingFs(t, pages))
+				require.Error(t, err)
+				assert.NoError(t, ctx.Err(), "it does not end")
+				assert.NotErrorIs(t, err, fs.ErrorDirNotFound)
+				assert.NotErrorIs(t, err, fs.ErrorObjectNotFound)
+			})
+		}
+		t.Run(name+"/empty", func(t *testing.T) {
+			require.NoError(t, list(t.Context(), newListingFs(t, map[string]string{"": firstPage, "c2": `{"items":[]}`})))
 		})
-		callback := func(fs.DirEntries) error { return nil }
-		assert.ErrorContains(t, o.fs.ListP(context.Background(), "", callback), "has no items", answer)
-		assert.ErrorContains(t, o.fs.ListR(context.Background(), "", callback), "has no items", answer)
+	}
+	for _, answer := range []string{`{}`, `null`, `{"items":null}`} {
+		assert.ErrorContains(t, newListingFs(t, map[string]string{"": answer}).Rmdir(t.Context(), "dir"), "no items", answer)
 	}
 }

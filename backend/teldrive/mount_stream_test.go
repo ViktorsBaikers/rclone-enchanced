@@ -19,7 +19,7 @@ import (
 // names no file and asks for no command either.
 func TestMountStreamWithoutScopeNeutralText(t *testing.T) {
 	o := newUploadTestObject(t, func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{})
+		_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{}})
 	})
 	ctx, ci := fs.AddConfig(context.Background())
 	ci.CommandRunID = 0

@@ -93,7 +93,7 @@ func moveFenceCatalog(onList func()) http.HandlerFunc {
 			return
 		}
 		query := r.URL.Query()
-		var files []api.FileInfo
+		files := []api.FileInfo{}
 		switch query.Get("parentId") {
 		case "":
 			files = []api.FileInfo{{Id: b3Left, Name: "left", Kind: "folder"}, {Id: b3Right, Name: "right", Kind: "folder"}}

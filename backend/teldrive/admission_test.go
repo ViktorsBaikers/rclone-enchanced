@@ -87,7 +87,7 @@ func newB2AdmissionFixture(t *testing.T, ctx context.Context) *b2AdmissionFixtur
 			}
 			_ = json.NewEncoder(w).Encode(page)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files":
-			page := api.ReadMetadataResponse{}
+			page := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 			parentID := r.URL.Query().Get("parentId")
 			if x.file != nil && x.onFileList != nil {
 				x.onFileList(parentID)
@@ -1317,7 +1317,7 @@ func newB2DiscoveryOracle(t *testing.T, ctx context.Context) *b2DiscoveryOracle 
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/files":
 			x.metadata++
-			page := api.ReadMetadataResponse{}
+			page := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 			for _, info := range x.files {
 				if info.ParentId == r.URL.Query().Get("parentId") || r.URL.Query().Get("scope") == "recursive" {
 					page.Files = append(page.Files, info)

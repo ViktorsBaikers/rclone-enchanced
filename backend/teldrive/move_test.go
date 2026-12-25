@@ -37,7 +37,7 @@ func moveFixture(t *testing.T, collision bool, failPatch, failMove func(n int) b
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/files":
-			var page api.ReadMetadataResponse
+			page := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 			if collision {
 				page.Files = []api.FileInfo{{Id: "other", Name: r.URL.Query().Get("name"), Kind: "file"}}
 			}

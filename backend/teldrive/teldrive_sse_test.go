@@ -408,7 +408,7 @@ func b3BlockedAlias(t *testing.T, operation string, pause bool) {
 	f, requests := b3StreamFixture(t, "", func(w http.ResponseWriter, r *http.Request) {
 		if origin.Add(1) > 1 {
 			// After the move the origin no longer lists the folder under left.
-			_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{})
+			_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{}})
 			return
 		}
 		if r.URL.Query().Get("parentId") != b3Left {

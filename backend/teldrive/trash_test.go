@@ -40,7 +40,7 @@ func trashFixture(t *testing.T, listing404 bool) (*Fs, func() []string) {
 				apiErrorReply(w, http.StatusNotFound, "not_found")
 				return
 			}
-			var page api.ReadMetadataResponse
+			page := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 			switch q.Get("parentId") + "/" + q.Get("status") + "/" + q.Get("cursor") {
 			case "/trashed/":
 				page.Files = []api.FileInfo{{Id: trashRootItem, Name: "gone.txt", Kind: "file"}}

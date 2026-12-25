@@ -108,7 +108,7 @@ func (s *staleTree) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	known := parent == ""
-	var reply api.ReadMetadataResponse
+	reply := api.ReadMetadataResponse{Files: []api.FileInfo{}}
 	for _, row := range s.rows {
 		known = known || row.Id == parent
 		if row.ParentId == parent && (name == "" || row.Name == name) {

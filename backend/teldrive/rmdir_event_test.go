@@ -39,7 +39,7 @@ func TestRmdirCrossedByEvent(t *testing.T) {
 			if q.Get("parentId") == b3Left {
 				checks.Add(1)
 			}
-			_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{})
+			_ = json.NewEncoder(w).Encode(api.ReadMetadataResponse{Files: []api.FileInfo{}})
 		}
 	}))
 	t.Cleanup(server.Close)

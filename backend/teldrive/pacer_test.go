@@ -64,7 +64,7 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 		switch {
 		case r.URL.Path == "/api/v1/files":
 			if !throttled("list", x.lists.Add(1)) {
-				_, _ = io.WriteString(w, `{"files":[]}`)
+				_, _ = io.WriteString(w, `{"items":[]}`)
 			}
 		case strings.HasPrefix(r.URL.Path, "/api/v1/files/bad"):
 			x.bads.Add(1)

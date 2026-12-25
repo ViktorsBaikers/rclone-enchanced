@@ -691,41 +691,53 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	return f, nil
 }
 
-// readMetaDataForID reads one page of directoryID. The caller resolves the
-// path once, so every page of a listing comes from the same directory.
-func (f *Fs) readMetaDataForID(ctx context.Context, directoryID string, options *api.MetadataRequestOptions) (*api.ReadMetadataResponse, error) {
-	opts := rest.Opts{
-		Method: "GET",
-		Path:   "/api/v1/files",
-		Parameters: url.Values{
-			"limit": []string{strconv.FormatInt(options.Limit, 10)},
-		},
-	}
-	setParentParameter(opts.Parameters, directoryID)
-	if options.Scope != "" {
-		opts.Parameters.Set("scope", options.Scope)
-	}
-	if options.Cursor != "" {
-		opts.Parameters.Set("cursor", options.Cursor)
-	}
-	if options.Status != "" {
-		opts.Parameters.Set("status", options.Status)
-	}
-	const noItems = "no items"
-	var info api.ReadMetadataResponse
-	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-		info = api.ReadMetadataResponse{Files: []api.FileInfo{{Id: noItems}}}
-		resp, err := f.srv.CallJSON(ctx, &opts, nil, &info)
-		return shouldRetry(ctx, resp, err)
+// filePages reads a listing of /api/v1/files page by page.
+type filePages struct {
+	f          *Fs
+	parameters url.Values
+	lookup     bool            // the parameters hold a name, which errors must not show
+}
+
+// next returns the files of the next page and if there are more pages.
+//
+// An answer that does not say what is in the folder is an error: taken
+// for an empty folder, it would make a sync delete the copy.
+func (p *filePages) next(ctx context.Context) (files []api.FileInfo, more bool, err error) {
+	opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/files", Parameters: p.parameters}
+	var page api.ReadMetadataResponse
+	err = p.f.pacer.CallRetryAfter(ctx, func() (bool, error) {
+		page = api.ReadMetadataResponse{}
+		resp, err := p.f.srv.CallJSON(ctx, &opts, nil, &page)
+		retry, err := shouldRetry(ctx, resp, err)
+		if err != nil && p.lookup {
+			err = &lookupError{cause: err}
+		}
+		return retry, err
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if len(info.Files) == 1 && info.Files[0].Id == noItems {
-		// Taken for an empty folder, it would make a sync delete the copy.
-		return nil, errors.New("the answer to a listing has no items")
+	if page.Files == nil {
+		return nil, false, errors.New("the answer to a listing has no items")
 	}
-	return &info, nil
+	for _, item := range page.Files {
+		if item.Id == "" || item.Name == "" {
+			return nil, false, errors.New("the answer to a listing has an item without a name or an ID")
+		}
+	}
+	if page.NextCursor == "" {
+		return page.Files, false, nil
+	}
+	p.parameters.Set("cursor", page.NextCursor)
+	return page.Files, true, nil
+}
+
+// listPages lists the folder directoryID. The caller resolves the path once,
+// so every page of a listing comes from the same directory.
+func (f *Fs) listPages(directoryID string, limit int64) *filePages {
+	parameters := url.Values{"limit": []string{strconv.FormatInt(limit, 10)}}
+	setParentParameter(parameters, directoryID)
+	return &filePages{f: f, parameters: parameters}
 }
 
 // checkListed fails with ErrNamespaceChanged once dir no longer resolves to
@@ -906,9 +918,9 @@ func (f *Fs) refreshPath(ctx context.Context, dir string) error {
 // may have changed, or its path may lead elsewhere, before the listing completes.
 func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 	listing := f.dirCache.StartListing(dir)
-	opts := &api.MetadataRequestOptions{Limit: f.opt.PageSize}
+	var pages *filePages
 	var all fs.DirEntries
-	for {
+	for more := true; more; {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 			return nil, err
 		}
@@ -919,8 +931,12 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 			}
 			listing.ID = id
 		}
-		info, err := f.readMetaDataForID(ctx, listing.ID, opts)
-		if err != nil {
+		if pages == nil {
+			pages = f.listPages(listing.ID, f.opt.PageSize)
+		}
+		var files []api.FileInfo
+		var err error
+		if files, more, err = pages.next(ctx); err != nil {
 			if errors.Is(err, fs.ErrorObjectNotFound) {
 				return nil, cmp.Or(f.dirCache.CheckListing(listing), fs.ErrorDirNotFound)
 			}
@@ -929,7 +945,7 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 		if err := f.dirCache.CheckListing(listing); err != nil {
 			return nil, err
 		}
-		for _, item := range info.Files {
+		for _, item := range files {
 			remote := path.Join(dir, f.opt.Enc.ToStandardName(item.Name))
 			switch item.Kind {
 			case "folder":
@@ -947,10 +963,6 @@ func (f *Fs) listEpoch(ctx context.Context, dir string) (fs.DirEntries, error) {
 				}
 			}
 		}
-		if info.NextCursor == "" {
-			break
-		}
-		opts.Cursor = info.NextCursor
 	}
 	if len(all) > 0 {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
@@ -975,14 +987,15 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 	if err != nil {
 		return err
 	}
-	opts := &api.MetadataRequestOptions{Limit: f.opt.PageSize, Scope: "recursive"}
+	pages := f.listPages(directoryID, f.opt.PageSize)
+	pages.parameters.Set("scope", "recursive")
 	var items []api.FileInfo
-	for {
+	for more := true; more; {
 		if err := f.reconcileDiscovery(ctx, dir, true); err != nil {
 			return err
 		}
-		info, err := f.readMetaDataForID(ctx, directoryID, opts)
-		if err != nil {
+		var files []api.FileInfo
+		if files, more, err = pages.next(ctx); err != nil {
 			if errors.Is(err, fs.ErrorObjectNotFound) {
 				return cmp.Or(f.checkListed(dir, directoryID, epoch, mark), fs.ErrorDirNotFound)
 			}
@@ -991,11 +1004,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 		if err := f.checkListed(dir, directoryID, epoch, mark); err != nil {
 			return err
 		}
-		items = append(items, info.Files...)
-		if info.NextCursor == "" {
-			break
-		}
-		opts.Cursor = info.NextCursor
+		items = append(items, files...)
 	}
 	byID := make(map[string]*api.FileInfo, len(items))
 	for i := range items {
@@ -1227,47 +1236,28 @@ func (e *lookupError) Unwrap() error {
 
 func (f *Fs) findObject(ctx context.Context, pathID, leaf string) ([]api.FileInfo, error) {
 	encodedLeaf := f.opt.Enc.FromStandardName(leaf)
-	cursor := ""
+	pages := f.listPages(pathID, 200)
+	pages.lookup = true
+	// K1: name needs parentId or path (else 422) and 1..255 bytes; servers without the filter ignore it, so keep the exact compare and cursor loop.
+	if encodedLeaf != "" && len(encodedLeaf) <= 255 {
+		pages.parameters.Set("name", encodedLeaf)
+		if !pages.parameters.Has("parentId") {
+			pages.parameters.Set("path", "/")
+		}
+	}
 	for {
-		opts := rest.Opts{
-			Method:     "GET",
-			Path:       "/api/v1/files",
-			Parameters: url.Values{"limit": []string{"200"}},
-		}
-		setParentParameter(opts.Parameters, pathID)
-		// K1: name needs parentId or path (else 422) and 1..255 bytes; servers without the filter ignore it, so keep the exact compare and cursor loop.
-		if encodedLeaf != "" && len(encodedLeaf) <= 255 {
-			opts.Parameters.Set("name", encodedLeaf)
-			if !opts.Parameters.Has("parentId") {
-				opts.Parameters.Set("path", "/")
-			}
-		}
-		if cursor != "" {
-			opts.Parameters.Set("cursor", cursor)
-		}
-		var page api.ReadMetadataResponse
-		var resp *http.Response
-		err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
-			var callErr error
-			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
-			retry, callErr := shouldRetry(ctx, resp, callErr)
-			if callErr != nil {
-				callErr = &lookupError{cause: callErr}
-			}
-			return retry, callErr
-		})
+		files, more, err := pages.next(ctx)
 		if err != nil {
 			return nil, err
 		}
-		for _, file := range page.Files {
+		for _, file := range files {
 			if file.Name == encodedLeaf {
 				return []api.FileInfo{file}, nil
 			}
 		}
-		if page.NextCursor == "" {
+		if !more {
 			return nil, nil
 		}
-		cursor = page.NextCursor
 	}
 }
 
@@ -1721,11 +1711,11 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		return err
 	}
 	if check {
-		info, err := f.readMetaDataForID(ctx, directoryID, &api.MetadataRequestOptions{Limit: 1})
+		files, _, err := f.listPages(directoryID, 1).next(ctx)
 		if err != nil {
 			return err
 		}
-		if len(info.Files) > 0 {
+		if len(files) > 0 {
 			return fs.ErrorDirectoryNotEmpty
 		}
 	}
