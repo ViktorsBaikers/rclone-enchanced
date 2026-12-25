@@ -1126,6 +1126,7 @@ func (c *Server) handleRequest(ctx context.Context, node Node, snode *serveNode,
 		if err := c.saveLookup(ctx, &s.LookupResponse, snode, r.NewName, n2); err != nil {
 			return err
 		}
+		s.EntryValid = s.Attr.Valid // the node cannot set it, and a minute hides a rename by others
 		done(s)
 		r.Respond(s)
 		return nil
@@ -1233,6 +1234,7 @@ func (c *Server) handleRequest(ctx context.Context, node Node, snode *serveNode,
 		if err := c.saveLookup(ctx, &s.LookupResponse, snode, r.Name, n2); err != nil {
 			return err
 		}
+		s.EntryValid = s.Attr.Valid // the node cannot set it, and a minute hides a rename by others
 		done(s)
 		r.Respond(s)
 		return nil
