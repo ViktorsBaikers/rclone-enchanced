@@ -960,3 +960,28 @@ func TestDirRenameOverDir(t *testing.T) {
 	from.Path = "empty/file"
 	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{from, to}, []string{"empty", "to"}, r.Fremote.Precision())
 }
+
+// The files that wait for their upload stay visible in a directory that is
+// moved into another one, whatever happens to that one.
+func TestDirRenameKeepsUnsentFiles(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(time.Hour)
+	_, vfs := newTestVFSOpt(t, &opt)
+	require.NoError(t, vfs.Mkdir("a", 0o700))
+	require.NoError(t, vfs.Mkdir("b", 0o700))
+	require.NoError(t, vfs.WriteFile("a/film", []byte("data"), 0o600))
+	require.NoError(t, vfs.Rename("a", "b/a"))
+	_, err := vfs.ReadDir("b")
+	require.NoError(t, err)
+	require.NoError(t, vfs.Rename("b", "c"))
+	_, err = vfs.Stat("c/a/film")
+	require.NoError(t, err)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	assert.True(t, root.hasVirtual())
+	require.NoError(t, vfs.Remove("c/a/film"))
+	_, err = vfs.ReadDir("c/a")
+	require.NoError(t, err)
+	root.ForgetAll()
+	assert.False(t, root.hasVirtual())
+}

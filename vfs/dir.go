@@ -427,6 +427,9 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	d.mu.Lock()
 	oldPath := d.path
 	d._forgetListing()
+	virtuals := d._virtuals.Load() // a parent that does not count them would forget their files
+	d.parent.addVirtual(-virtuals)
+	newParent.addVirtual(virtuals)
 	d.parent = newParent
 	d.entry = fsDir
 	d.path = fsDir.Remote()
