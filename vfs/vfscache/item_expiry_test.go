@@ -22,6 +22,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/lib/ranges"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -655,6 +656,11 @@ func TestCutOffFileIsReleased(t *testing.T) {
 					require.NoError(t, item.Close(nil))
 				})
 			}
+			withImage(t, c, image, func(c *Cache) {
+				queue := c.Queue()["queue"].([]writeback.QueueInfo) // before the upload is due
+				require.Len(t, queue, 1)
+				assert.Equal(t, test.sent == "", queue[0].Held != "", queue[0].Held)
+			})
 			released := log.count("but a program has written it again, so it is uploaded")
 			if test.sent == "" {
 				assert.Zero(t, released)

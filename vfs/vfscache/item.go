@@ -444,6 +444,16 @@ func (item *Item) _isCutOff() bool {
 	return item.info.CutOff || item.info.Unclosed && !item.modified && !item.guardActive
 }
 
+// cutOffReason returns why the file is held if it was cut off, or "".
+func (item *Item) cutOffReason() string {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if !item._isCutOff() {
+		return ""
+	}
+	return errCutOff.Error()
+}
+
 // _rewritten reports whether a program has written a file with CutOff again: the
 // parts that were missing are there, or it is longer than it was. A cut to nothing
 // takes CutAt back. Other writes, as of a tag, do not make it complete.

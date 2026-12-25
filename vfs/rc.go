@@ -484,6 +484,7 @@ the |--vfs-cache-mode| is off, it will return an empty result.
                 "tries":     1,        // integer: number of times we have tried to upload
                 "delay":     5.0,      // float: seconds between upload attempts
                 "uploading": false,    // boolean: true if item is being uploaded
+                "held":      "reason", // string: why the item is not uploaded, not set if it will be
             },
        ],
     }

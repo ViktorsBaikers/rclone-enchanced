@@ -295,7 +295,13 @@ func (c *Cache) Stats() (out rc.Params) {
 // Queue returns info about the Cache
 func (c *Cache) Queue() (out rc.Params) {
 	out = make(rc.Params)
-	out["queue"] = c.writeback.Queue()
+	queue := c.writeback.Queue()
+	for i := range queue {
+		if item := c.DirtyItem(queue[i].Name); item != nil && queue[i].Held == "" {
+			queue[i].Held = item.cutOffReason() // or it is only known once the upload is due
+		}
+	}
+	out["queue"] = queue
 	return out
 }
 
