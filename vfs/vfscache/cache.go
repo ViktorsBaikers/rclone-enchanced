@@ -235,13 +235,13 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cache: %w", err)
 	}
-	files, size := c.unsent()
-	if due, next := c.writeback.Resume(); files > 0 {
+	unsent := c.unsent()
+	if due, next := c.writeback.Resume(); unsent != "" {
 		then := ""
 		if next > 0 {
 			then = fmt.Sprintf(", the next one in %v", next.Round(time.Second))
 		}
-		fs.Logf(fremote, "vfs cache: %d files (%v) are not uploaded yet, %d of them are due now%s", files, size, due, then)
+		fs.Logf(fremote, "vfs cache: %s, %d of them are due now%s", unsent, due, then)
 	}
 
 	// Remove any empty directories
@@ -876,13 +876,14 @@ func (c *Cache) Wait() {
 		item.endGrace()
 		item.saveRead()
 	}
-	if files, size := c.unsent(); files > 0 {
-		fs.Logf(c.fremote, "vfs cache: %d files (%v) are not uploaded yet, they stay in the cache and are uploaded after the next start", files, size)
+	if unsent := c.unsent(); unsent != "" {
+		fs.Logf(c.fremote, "vfs cache: %s, they stay in the cache and are uploaded after the next start", unsent)
 	}
 }
 
-// unsent returns how many files have changes that are not uploaded yet.
-func (c *Cache) unsent() (files int, size fs.SizeSuffix) {
+// unsent says how many files have changes that are not uploaded yet, if any.
+func (c *Cache) unsent() (text string) {
+	files, cutOff, size := 0, 0, fs.SizeSuffix(0)
 	c.mu.Lock()
 	items := slices.Collect(maps.Values(c.item))
 	c.mu.Unlock()
@@ -891,10 +892,19 @@ func (c *Cache) unsent() (files int, size fs.SizeSuffix) {
 		if item.info.Dirty && !item.unlinked {
 			files++
 			size += fs.SizeSuffix(item.info.Size)
+			if item.info.CutOff {
+				cutOff++
+			}
 		}
 		item.mu.Unlock()
 	}
-	return files, size
+	if files > 0 {
+		text = fmt.Sprintf("%d files (%v) are not uploaded yet", files, size)
+	}
+	if cutOff > 0 {
+		text += fmt.Sprintf(" (%d of them are not complete and wait for a new copy)", cutOff)
+	}
+	return text
 }
 
 // guardReconcileMaxDelay caps the background reconciliation backoff.

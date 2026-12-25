@@ -405,7 +405,7 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 				require.NoError(t, err)
 				return string(body)
 			}
-			before, log := remote(), captureLog(t, slog.LevelError)
+			before, log := remote(), captureLog(t, fs.SlogLevelNotice)
 			for i := range 2 {
 				withImage(t, c, image, func(c *Cache) {
 					require.Eventually(t, func() bool {
@@ -442,6 +442,8 @@ func TestCutOffFileIsNotSent(t *testing.T) {
 			if test.sent {
 				return
 			}
+			assert.Positive(t, log.count("1 of them are not complete and wait for a new copy"))
+			assert.Zero(t, log.count("its remote source is missing"))
 			withImage(t, c, image, func(c *Cache) {
 				item, _ := c.get("file")
 				require.NoError(t, item.Open(nil))

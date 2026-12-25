@@ -1891,7 +1891,7 @@ func (item *Item) reload(ctx context.Context) error {
 	}
 	if errors.Is(lookupErr, fs.ErrorObjectNotFound) {
 		item.mu.Lock()
-		if !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
+		if !item.info.CutOff && !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
 			item._logIncomplete(ErrIncompleteSource) // the upload can be a day away
 		}
 		item.mu.Unlock()
