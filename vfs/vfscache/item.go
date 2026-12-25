@@ -2110,7 +2110,7 @@ func (item *Item) _checkNewer(o fs.Object, sent bool) {
 		item.info.Conflict = true
 	}
 	if item.info.Conflict {
-		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and then restart rclone",
+		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and it is uploaded within 5 minutes",
 			fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
 	}
 }

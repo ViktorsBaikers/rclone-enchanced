@@ -144,8 +144,9 @@ type writeBackItem struct {
 	putFn     PutFn              // To write the object data
 	tries     int                // number of times we have tried to upload
 	delay     time.Duration      // delay between upload attempts
-	held      string             // non-empty means non-runnable, never retried
+	held      string             // non-empty means non-runnable, only retried by lookAgain
 	conflicts int                // consecutive upload conflicts
+	again     *time.Timer        // runs lookAgain
 	lastErr   string             // text of the last logged failure
 }
 
@@ -490,18 +491,28 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			wbItem.conflicts++
 			if wbItem.conflicts >= maxUploadConflicts {
 				err = &HeldError{Reason: conflictHoldReason}
-				advice = "; the remote has another file with this name; this one is not sent before rclone restarts, so rename it or delete the other one on the remote, and then restart rclone; writing it again replaces the other one"
+				advice = "; the remote has another file with this name; this one is not sent before you rename it or delete the other one on the remote, and then within 5 minutes; writing it again replaces the other one"
 			}
 		} else {
-			wbItem.conflicts = 0
+			wbItem.conflicts, wbItem.held = 0, ""
 		}
 		if errors.Is(err, ErrHeld) {
 			wbItem.lastErr = ""
 			// A held generation is a durable disposition, not a transient
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
+			log := fs.Errorf
+			if wbItem.conflicts >= maxUploadConflicts {
+				if wbItem.conflicts > maxUploadConflicts {
+					log = fs.Debugf
+				}
+				if wbItem.again != nil {
+					wbItem.again.Stop()
+				}
+				wbItem.again = time.AfterFunc(maxUploadDelay, func() { wb.lookAgain(wbItem) })
+			}
 			subject, _ := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: upload held: %v%s", err, advice)
+			log(subject, "vfs cache: upload held: %v%s", err, advice)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -549,6 +560,18 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	}
 	wb._resetTimer()
 	close(wbItem.done)
+}
+
+// lookAgain tries an item once more which conflicts hold, as they can be solved on
+// the remote or by a rename.
+func (wb *WriteBack) lookAgain(wbItem *writeBackItem) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wb.ctx.Err() == nil && wb.lookup[wbItem.id] == wbItem && wbItem.held != "" && wbItem.conflicts >= maxUploadConflicts && !wbItem.uploading {
+		wb._requeue(wbItem)
+		wb.items._update(wbItem, time.Now())
+		wb._resetTimer()
+	}
 }
 
 // IsConflict reports whether the remote has another file than the uploaded one.
