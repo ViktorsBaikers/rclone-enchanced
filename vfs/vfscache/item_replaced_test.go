@@ -119,3 +119,25 @@ func TestReplacedDuringFirstWrite(t *testing.T) {
 		})
 	}
 }
+
+// Two handles have looked at the item, which nobody has open, and then open it
+// with different versions of the file. Each reads its own one, and a change of
+// the older one is not lost without a word.
+func TestOpenTwoVersionsAtOnce(t *testing.T) {
+	const size = 1 << 20
+	_, c := newItemTestCacheHandleCaching(t, time.Minute)
+	older, newer := newVersion(c, 'a', size), newVersion(c, 'b', size)
+	writer, reader := c.HandleItem("film", 1, false), c.HandleItem("film", 1, false)
+	writer = openVersion(t, c, writer, older)
+	assert.Equal(t, "a", readLetters(t, writer, 4096))
+	if err := reader.openUnlessUploaded(newer, 0); err != nil { // OpenHandle was this far
+		require.ErrorIs(t, err, errUploaded)
+		reader = openVersion(t, c, reader, newer)
+	}
+	assert.Equal(t, "b", readLetters(t, reader, size))
+	assert.Equal(t, "a", readLetters(t, writer, size))
+	_, err := writer.WriteAt([]byte("mine"), 0)
+	assert.ErrorIs(t, err, errStale)
+	closeHandle(t, c, writer)
+	closeHandle(t, c, reader)
+}

@@ -1026,7 +1026,8 @@ func (item *Item) Open(o fs.Object) (err error) {
 }
 
 // openUnlessUploaded is Open, but returns errUploaded if there were not that
-// many uploads yet, as o may be from before the last one. -1 is for any number.
+// many uploads yet, as o may be from before the last one, or if other handles
+// have another version than o open. -1 is for any number and any version.
 func (item *Item) openUnlessUploaded(o fs.Object, uploads int) (err error) {
 	for range fs.GetConfig(item.c.ctx).LowLevelRetries {
 		item.preAccess()
@@ -1066,6 +1067,9 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 	}
 	if item.unlinked {
 		return item._openUnlinked(o)
+	}
+	if uploads >= 0 && item._hasOther(o) {
+		return errUploaded // another handle was faster, see freshItem
 	}
 	if errors.Is(item.admissionErr, errMoveUnknown) {
 		return item.admissionErr

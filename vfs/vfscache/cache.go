@@ -1095,8 +1095,9 @@ func (c *Cache) HasHandle(name string) bool {
 	return item.handles > 0
 }
 
-// errUploaded says that an upload ended after the object of the file was read.
-var errUploaded = errors.New("vfs cache: the file was uploaded meanwhile")
+// errUploaded says that an upload ended after the object of the file was read, or
+// that another version of it was opened. Then OpenHandle has to look again.
+var errUploaded = errors.New("vfs cache: the file was uploaded or replaced meanwhile")
 
 // OpenHandle opens the item for a file handle that has got item. object returns
 // the object of the file, which may be nil. As the end of an upload changes it,
@@ -1125,10 +1126,7 @@ func (c *Cache) OpenHandle(item *Item, object func() fs.Object) (*Item, error) {
 // replaced on the remote. They go on reading that version and can not write.
 func (c *Cache) freshItem(item *Item, o fs.Object, uploads int) *Item {
 	item.mu.Lock()
-	inUse := func() bool {
-		return item.uploads == uploads && item.opens > 0 && !item.unlinked && !item.info.Dirty && item.info.Fingerprint != ""
-	}
-	stale := inUse() && (o == nil || item.info.Fingerprint != fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint))
+	stale := item.uploads == uploads && item._hasOther(o)
 	item.mu.Unlock()
 	if !stale {
 		return item
@@ -1136,7 +1134,7 @@ func (c *Cache) freshItem(item *Item, o fs.Object, uploads int) *Item {
 	c.mu.Lock()
 	item.mu.Lock()
 	name, owner := item.name, item.owner
-	if !inUse() || c.item[name] != item {
+	if item.uploads != uploads || !item._hasOther(o) || c.item[name] != item {
 		item.mu.Unlock()
 		c.mu.Unlock()
 		return item
@@ -1148,6 +1146,15 @@ func (c *Cache) freshItem(item *Item, o fs.Object, uploads int) *Item {
 	item.mu.Unlock()
 	c.ReleaseHandle(item)
 	return c.HandleItem(name, owner, false)
+}
+
+// _hasOther reports whether handles have another version of the file than o open.
+// One with changes is the file, whatever the remote has.
+//
+// Call with the lock held.
+func (item *Item) _hasOther(o fs.Object) bool {
+	return item.opens > 0 && !item.unlinked && !item.info.Dirty && item.info.Fingerprint != "" &&
+		(o == nil || item.info.Fingerprint != fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint))
 }
 
 // RemoveCreated removes the item of a file which could not be created. It does
