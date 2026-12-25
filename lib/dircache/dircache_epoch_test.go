@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/stretchr/testify/assert"
@@ -247,4 +251,124 @@ func TestForgetPath(t *testing.T) {
 		_, ok = dc.Get("a")
 		assert.False(t, ok)
 	})
+}
+
+// slowDirs holds up the lookup of the folder slow.
+type slowDirs struct {
+	mu      sync.Mutex
+	dirs    fixedDirs
+	slow    string
+	entered chan struct{}
+	release chan struct{}
+	lookups atomic.Int32
+	created atomic.Int32
+}
+
+func (d *slowDirs) FindLeaf(ctx context.Context, pathID, leaf string) (string, bool, error) {
+	d.lookups.Add(1)
+	d.mu.Lock()
+	id, found, err := d.dirs.FindLeaf(ctx, pathID, leaf)
+	d.mu.Unlock()
+	if leaf == d.slow {
+		d.entered <- struct{}{}
+		<-d.release
+	}
+	return id, found, err
+}
+
+func (d *slowDirs) CreateDir(_ context.Context, pathID, leaf string) (string, error) {
+	d.created.Add(1)
+	return pathID + "+" + leaf, nil
+}
+
+// One slow lookup holds up only those that need it. They share it, and a
+// missing folder is created once.
+func TestSlowLookupHoldsUpNobody(t *testing.T) {
+	d := &slowDirs{dirs: fixedDirs{"root/a": "A", "root/b": "B", "B/c": "C"}, slow: "slow", entered: make(chan struct{}, 9), release: make(chan struct{})}
+	dc := NewPinned("", "root", d)
+	_, err := dc.FindDir(t.Context(), "a", false)
+	require.NoError(t, err)
+	results := make(chan string, 5)
+	for i := range cap(results) {
+		go func() {
+			p := "a/slow"
+			if i > 2 {
+				p = fmt.Sprint("a/slow/", i)
+			}
+			id, err := dc.FindDir(t.Context(), p, true)
+			assert.NoError(t, err)
+			results <- id
+		}()
+	}
+	<-d.entered
+	free := make(chan error, 1)
+	go func() {
+		_, err := dc.FindDir(t.Context(), "a", false) // known
+		if err == nil {
+			_, err = dc.FindDir(t.Context(), "b/c", false) // looked up
+		}
+		if err == nil {
+			_, err = dc.FindDir(t.Context(), "a/new", true)
+		}
+		if err == nil {
+			_, err = dc.RootID(t.Context(), false)
+		}
+		free <- err
+	}()
+	select {
+	case err := <-free:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		close(d.release)
+		t.Fatal("every lookup waits for the slow one")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = dc.FindDir(ctx, "a/slow", false)
+	require.ErrorIs(t, err, context.Canceled)
+	close(d.release)
+	var ids []string
+	for range cap(results) {
+		ids = append(ids, <-results)
+	}
+	slices.Sort(ids)
+	require.Equal(t, []string{"A+slow", "A+slow", "A+slow", "A+slow+3", "A+slow+4"}, ids)
+	require.EqualValues(t, 4, d.created.Load(), "new, slow and two in it")
+	require.EqualValues(t, 7, d.lookups.Load(), "a, b, c, new, slow and two in it")
+	require.Empty(t, dc.finding)
+}
+
+// The answer of a slow lookup does not undo a change made meanwhile.
+func TestSlowLookupCrossedByChange(t *testing.T) {
+	for name, change := range map[string]func(*DirCache){
+		"everything": func(dc *DirCache) { dc.InvalidateNamespace(nil) },
+		"flush":      func(dc *DirCache) { dc.FlushDir("a") },
+		"root":       func(dc *DirCache) { dc.ForgetPath("r") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &slowDirs{dirs: fixedDirs{"root/r": "R", "R/a": "A", "A/slow": "OLD"}, slow: "slow", entered: make(chan struct{}, 9), release: make(chan struct{})}
+			dc := NewPinned("r", "root", d)
+			result := make(chan error, 1)
+			go func() {
+				_, err := dc.FindDir(t.Context(), "a/slow", false)
+				result <- err
+			}()
+			<-d.entered
+			d.mu.Lock()
+			d.dirs = fixedDirs{"root/r": "R", "R/a": "A2", "A2/slow": "NEW"}
+			d.mu.Unlock()
+			crossed := make(chan struct{})
+			go func() { change(dc); close(crossed) }()
+			select {
+			case <-crossed:
+			case <-time.After(5 * time.Second):
+				t.Error("the change waits for the slow lookup")
+			}
+			close(d.release)
+			require.ErrorIs(t, <-result, ErrNamespaceChanged)
+			id, err := dc.FindDir(t.Context(), "a/slow", false)
+			require.NoError(t, err)
+			require.Equal(t, "NEW", id)
+		})
+	}
 }
