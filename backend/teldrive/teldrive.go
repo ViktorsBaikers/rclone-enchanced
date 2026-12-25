@@ -275,6 +275,7 @@ type Fs struct {
 	openPacer *fs.Pacer // Split for each content open: only connections and the rate of repeats are shared
 	partPacer *fs.Pacer // Rate limiter for upload part bodies and their origin probe
 	partSlots *partSlots
+	outage    *outage
 }
 
 // Object represents an teldrive object
@@ -504,6 +505,47 @@ func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, err
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
 }
 
+// outageNotice is how long the server must be away before the log tells of it.
+const outageNotice = 3 * time.Second
+
+// outage is a time in which the server answers no listing.
+type outage struct {
+	mu          sync.Mutex
+	since, last time.Time // first and last error, zero while the server answers
+	logged      bool
+}
+
+// noteOutage logs the begin and the end of an outage, given the error of each
+// try to list a folder. Tries and not listings, as with many waiting folders it
+// takes minutes until the first listing fails.
+func (f *Fs) noteOutage(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	away := fserrors.ShouldRetry(err)
+	if status, ok := errors.AsType[*apiError](err); ok {
+		away = status.ServerIsAway()
+	}
+	now, o := time.Now(), f.outage
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !away {
+		if o.logged {
+			fs.Logf(f, "TelDrive answers again, %v after the first error", now.Sub(o.since).Round(time.Second))
+		}
+		o.since, o.logged = time.Time{}, false
+		return
+	}
+	if o.since.IsZero() || !o.logged && now.Sub(o.last) > time.Minute {
+		o.since = now
+	}
+	o.last = now
+	if !o.logged && now.Sub(o.since) >= outageNotice {
+		o.logged = true
+		fs.Logf(f, "TelDrive cannot be reached, listings of a mount wait for it for up to 2 minutes: %s", logCause(err))
+	}
+}
+
 // deleteOnce sends a request that removes an entry. After an attempt that may
 // have reached the server, a missing entry means that the attempt worked.
 func (f *Fs) deleteOnce(ctx context.Context, opts *rest.Opts) error {
@@ -620,6 +662,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
 		moves:     new(sync.Map),
 		partSlots: new(partSlots),
+		outage:    new(outage),
 	}
 
 	f.root = strings.Trim(root, "/")
@@ -734,6 +777,7 @@ func (f *Fs) readMetaDataForID(ctx context.Context, directoryID string, options 
 	var info api.ReadMetadataResponse
 	err := f.pacer.Split(directoryID).CallRetryAfter(ctx, func() (bool, error) {
 		resp, err := f.srv.CallJSON(ctx, &opts, nil, &info)
+		f.noteOutage(ctx, err)
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {

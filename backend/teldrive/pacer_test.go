@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,6 +109,7 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 	ctx := context.Background()
 	f := &Fs{
 		partSlots: new(partSlots),
+		outage:    new(outage),
 		opt:       Options{HashEnabled: true, ChunkSize: defaultChunkSize, PageSize: 100},
 		pacer:     fs.NewPacer(ctx, newNamespaceCalculator()),
 		openPacer: fs.NewPacer(ctx, pacer.NewDefault()),
@@ -450,4 +453,58 @@ func TestFailingFolderDoesNotSlowOthers(t *testing.T) {
 		require.Less(t, took, time.Minute)
 		require.LessOrEqual(t, x.bads.Load(), int32(5+took/(100*time.Millisecond)+1), "retries are limited together")
 	})
+}
+
+// The log tells of an outage once, however many folders wait for the server.
+func TestOutageLoggedOnce(t *testing.T) {
+	const folders = 300
+	for name, tc := range map[string]struct {
+		status, folders int
+		body            string
+		away            time.Duration
+		lines           int
+	}{
+		"away":            {http.StatusServiceUnavailable, folders, "", time.Minute, 2},
+		"proxy":           {http.StatusNotFound, folders, "404 page not found", time.Minute, 2},
+		"one folder":      {http.StatusBadGateway, 1, "", time.Minute, 2},
+		"blip":            {http.StatusServiceUnavailable, folders, "", time.Second, 0},
+		"TelDrive itself": {http.StatusInternalServerError, folders, "", time.Minute, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sink := &b4LogCapture{}
+			previous := slog.Default().Handler()
+			fs.SetLogger(sink)
+			t.Cleanup(func() { fs.SetLogger(previous) })
+			synctest.Test(t, func(t *testing.T) {
+				x := newPacerFixture(t, throttle{})
+				f, start := x.o.fs, time.Now()
+				f.srv = rest.NewClient(&http.Client{Transport: uploadTestTransport(func(r *http.Request) (*http.Response, error) {
+					status, body := tc.status, tc.body
+					if time.Since(start) >= tc.away {
+						status, body = http.StatusOK, `{"items":[]}`
+					}
+					return &http.Response{StatusCode: status, Request: r, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}).SetRoot("http://teldrive.invalid").SetErrorHandler(errorHandler)
+				var waiting sync.WaitGroup
+				for i := range tc.folders {
+					waiting.Go(func() {
+						for {
+							if _, err := f.readMetaDataForID(x.ctx, strconv.Itoa(i), &api.MetadataRequestOptions{Limit: 100}); err == nil {
+								return
+							}
+							time.Sleep(time.Second)
+						}
+					})
+				}
+				waiting.Wait()
+			})
+			lines := sink.messages()
+			require.Len(t, lines, tc.lines)
+			if tc.lines == 2 {
+				assert.Contains(t, lines[0], "cannot be reached")
+				assert.Contains(t, lines[0], strconv.Itoa(tc.status))
+				assert.Contains(t, lines[1], "answers again, 1m")
+			}
+		})
+	}
 }
