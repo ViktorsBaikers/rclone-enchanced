@@ -411,6 +411,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		})
 	}
 
+	defer destDir.expect(newName)()
 	return renameCall(ctx)
 }
 

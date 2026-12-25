@@ -52,7 +52,8 @@ type Dir struct {
 	forgot  time.Time            // a listing which started before is not used, as what tells its age was forgotten
 	expired time.Time            // when somebody last asked to read again; an older listing is not fresh
 
-	dropped map[string]weak.Pointer[File] // files which left items but may be in use - may be nil, protected by mu
+	arriving map[string]struct{}           // names which a rename under way will give to an entry - may be nil, protected by mu
+	dropped  map[string]weak.Pointer[File] // files which left items but may be in use - may be nil, protected by mu
 
 	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime       time.Time
@@ -1030,8 +1031,9 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 			mv[name] = struct{}{}
 			continue
 		}
-		if _, changed := d.own[name]; changed {
-			// The listing may be older than the change.
+		_, changed := d.own[name]       // the listing may be older than the change
+		_, arriving := d.arriving[name] // a second node for it would get changes which the first one does not know
+		if changed || arriving {
 			mv[name] = struct{}{}
 			continue
 		}
@@ -1580,6 +1582,27 @@ func (d *Dir) RemoveName(name string, isDir bool) error {
 //
 // It returns EINVAL if newName isn't a single safe path element.
 func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
+// expect keeps leaf, which a rename will give to an entry, out of listings until
+// done is called. Without an entry then, as the rename failed, the next reader
+// lists the directory again.
+func (d *Dir) expect(leaf string) (done func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.arriving == nil {
+		d.arriving = make(map[string]struct{})
+	}
+	d.arriving[leaf] = struct{}{}
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		delete(d.arriving, leaf)
+		if d.items[leaf] == nil {
+			d._expire()
+			d.forgot = time.Now()
+		}
+	}
+}
+
 	// fs.Debugf(d, "BEFORE\n%s", d.dump())
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
@@ -1653,6 +1676,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		dstRemote := newPath
 		var pause *vfscache.Pause
 		if d.vfs.cache != nil {
+		defer destDir.expect(newName)()
 			pause = d.vfs.cache.PauseDirUploads(oldPath)
 			defer pause.Resume()
 			if err = pause.RecordDirMove(oldPath, newPath); err != nil {

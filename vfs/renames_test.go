@@ -184,6 +184,36 @@ func TestRenameWaitsOnlyForItsPaths(t *testing.T) {
 	assert.Equal(t, view, remote)
 }
 
+// Somebody who looks for the new name of a directory during its rename, as rc can
+// do, doesn't get a second node, whose changes would be lost.
+func TestLookupOfNewNameDuringRename(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "a/s/f", "0123456789")
+	_, err := v.Stat("a/s/f")
+	require.NoError(t, err)
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "dirmoved" {
+			v.root.ForgetAll()
+			_, err := v.Stat(remote + "/s/f")
+			assert.ErrorIs(t, err, ENOENT)
+			if remote == "d" {
+				return fs.ErrorPermissionDenied
+			}
+		}
+		return nil
+	}
+	require.NoError(t, v.Rename("a", "b"))
+	node, err := v.Stat("b/s/f")
+	require.NoError(t, err)
+	assert.Equal(t, "b/s/f", node.Path())
+	// The remote moved it and said that it did not.
+	putRemote(t, r, "c/s/f", "0123456789")
+	v.root.ForgetAll()
+	require.Error(t, v.Rename("c", "d"))
+	_, err = v.Stat("d/s/f")
+	require.NoError(t, err)
+}
+
 // A file that is still written gets its new name on the remote when that ends. By
 // then its directory can have another one.
 func TestDelayedRenameAfterDirRename(t *testing.T) {
