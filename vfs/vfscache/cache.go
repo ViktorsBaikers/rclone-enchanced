@@ -223,9 +223,6 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	if guard, ok := fremote.(fs.GuardedWriteFs); ok && guard.GuardedWriteEnabled() {
 		c.writeback.SetTerminalStops(true)
 	}
-	if s, ok := fremote.(interface{ SanitizeWriteBackLogs() bool }); ok && s.SanitizeWriteBackLogs() {
-		c.writeback.SetSanitizedLogs(true)
-	}
 
 	if err = c.finishSaves(); err != nil {
 		return nil, fmt.Errorf("failed to clear metadata temporary directory: %w", err)

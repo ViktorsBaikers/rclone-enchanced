@@ -2326,14 +2326,6 @@ func TestExpiredSessionIsNotUploadConflict(t *testing.T) {
 	}
 }
 
-// The teldrive remote asks the VFS write-back for sanitized logs.
-func TestFsSanitizesWriteBackLogs(t *testing.T) {
-	var f any = &Fs{}
-	s, ok := f.(interface{ SanitizeWriteBackLogs() bool })
-	require.True(t, ok)
-	assert.True(t, s.SanitizeWriteBackLogs())
-}
-
 // A new file whose name holds another file after completion is a committed
 // conflict: the write-back holds it after three tries and lists it as held.
 func TestPutUncheckedForeignResultHeld(t *testing.T) {

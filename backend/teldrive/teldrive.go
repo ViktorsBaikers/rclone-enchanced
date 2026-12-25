@@ -472,6 +472,10 @@ const retryAfterCap = 30 * time.Second
 // shouldRetry returns a boolean as to whether this resp and err
 // deserve to be retried.  It returns the err as a convenience
 func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, error) {
+	// The query can have a channel id, or the token of a sign-in page that a proxy redirects to.
+	if urlErr := (*url.Error)(nil); errors.As(err, &urlErr) {
+		urlErr.URL, _, _ = strings.Cut(urlErr.URL, "?")
+	}
 	if fserrors.ContextError(ctx, &err) {
 		return false, err
 	}
@@ -1522,10 +1526,6 @@ func (f *Fs) lookupAcknowledgedUpload(ctx context.Context, remote string) (fs.Ob
 	}
 	return nil, dircache.ErrNamespaceChanged
 }
-
-// SanitizeWriteBackLogs asks the VFS write-back to log queue ids and neutral
-// causes, never file names or server messages.
-func (f *Fs) SanitizeWriteBackLogs() bool { return true }
 
 // GuardedWriteResult returns the exact guarded publication of this object.
 func (o *Object) GuardedWriteResult() (fs.GuardedWriteResult, bool) {

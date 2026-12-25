@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -402,6 +405,47 @@ func TestWriteBackRootGone(t *testing.T) {
 			s.mu.Unlock()
 			restart()
 			s.eventually("root/"+file, []byte("changed"))
+		})
+	}
+}
+
+// The log of a mount names the file that was not sent and the reason, but no
+// key, no channel and no query of an address.
+func TestWriteBackErrorNamesFile(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	for reason, answer := range map[string]http.HandlerFunc{
+		`/parts/1\": EOF`: func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "4711", r.URL.Query().Get("channelId"))
+			panic(http.ErrAbortHandler)
+		},
+		`/login\": dial tcp`: func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, closed.URL+"/login?token=planted", http.StatusTemporaryRedirect)
+		},
+		"503 (busy): busy": func(w http.ResponseWriter, r *http.Request) {
+			apiErrorReply(w, http.StatusServiceUnavailable, "busy")
+		},
+	} {
+		t.Run(reason, func(t *testing.T) {
+			s := newWrapServer(t)
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut || strings.HasPrefix(reason, "/login") && strings.HasSuffix(r.URL.Path, "/uploads") {
+					answer(w, r)
+					return
+				}
+				s.ServeHTTP(w, r)
+			}))
+			t.Cleanup(front.Close)
+			s.url = front.URL
+			v, _ := mountOf(t, s, "")
+			v.Fs().(*Fs).opt.ChannelID = 4711
+			require.NoError(t, v.WriteFile("film", []byte("own data"), 0o600))
+			eventuallyQueued(t, v, func(q writeback.QueueInfo) bool { return q.Tries > 0 && !q.Uploading })
+			log := b3LogSink.String()
+			assert.Regexp(t, `level=ERROR msg="vfs cache: failed to upload try #1, [^\n]*`+regexp.QuoteMeta(reason)+`[^\n]* object=film`, log)
+			for _, secret := range []string{s.key, "4711", "planted"} {
+				assert.NotContains(t, log, secret)
+			}
 		})
 	}
 }

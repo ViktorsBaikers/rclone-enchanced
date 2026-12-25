@@ -6,13 +6,9 @@ import (
 	"container/heap"
 	"context"
 	"errors"
-	"fmt"
-	iofs "io/fs"
-	"net"
 	"sort"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -71,26 +67,6 @@ type WriteBack struct {
 	suspended bool // no upload starts, see Suspend
 
 	terminalStops bool // fatal and backend cancellations stop an item; only with guarded upload
-	sanitizeLogs  bool // log queue ids and logCause instead of names and raw errors
-}
-
-// SetSanitizedLogs makes failure logs name the queue item and a neutral
-// cause instead of the file name and the raw error. Only a remote that asks
-// for it sets this; otherwise logs are upstream's.
-func (wb *WriteBack) SetSanitizedLogs(on bool) {
-	wb.mu.Lock()
-	wb.sanitizeLogs = on
-	wb.mu.Unlock()
-}
-
-// _logArgs returns the subject and cause to log for a failure of wbItem.
-//
-// call with lock held
-func (wb *WriteBack) _logArgs(wbItem *writeBackItem, err error) (subject any, cause any) {
-	if wb.sanitizeLogs {
-		return fmt.Sprintf("queue item %d", wbItem.id), logCause(err)
-	}
-	return wbItem.name, err
 }
 
 // SetTerminalStops makes a fatal error or a backend-returned cancellation
@@ -500,8 +476,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			// A held generation is a durable disposition, not a transient
 			// failure: keep it out of the retry heap and never report success.
 			wbItem.held = err.Error()
-			subject, _ := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: upload held: %v%s", err, advice)
+			fs.Errorf(wbItem.name, "vfs cache: upload held: %v%s", err, advice)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -517,8 +492,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			terminal = true
 		}
 		if terminal {
-			subject, cause := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: upload aborted terminally: %v", cause)
+			fs.Errorf(wbItem.name, "vfs cache: upload aborted terminally: %v", err)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -532,11 +506,9 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 			wbItem.lastErr = ""
 		} else if msg := err.Error(); msg != wbItem.lastErr {
 			wbItem.lastErr = msg
-			subject, cause := wb._logArgs(wbItem, err)
-			fs.Errorf(subject, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, cause)
+			fs.Errorf(wbItem.name, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, err)
 		} else {
-			subject, _ := wb._logArgs(wbItem, err)
-			fs.Debugf(subject, "vfs cache: upload failed again try #%d, will retry in %v", wbItem.tries, wbItem.delay)
+			fs.Debugf(wbItem.name, "vfs cache: upload failed again try #%d, will retry in %v", wbItem.tries, wbItem.delay)
 		}
 		// push the item back on the queue for retry, never sooner than
 		// minRetryDelay so --vfs-write-back 0 cannot spin
@@ -555,33 +527,6 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 func IsConflict(err error) bool {
 	var conflict interface{ UploadConflict() bool }
 	return errors.As(err, &conflict) && conflict.UploadConflict()
-}
-
-// logCause names an upload failure without file names or server messages.
-func logCause(err error) string {
-	var netErr net.Error
-	var pathErr *iofs.PathError
-	var errno syscall.Errno
-	switch {
-	case IsConflict(err):
-		return conflictHoldReason
-	case errors.Is(err, context.Canceled):
-		return "context canceled"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "context deadline exceeded"
-	case fserrors.IsFatalError(err):
-		return "fatal error"
-	case errors.As(err, &netErr) && netErr.Timeout():
-		return "timeout"
-	case errors.As(err, &pathErr):
-		return pathErr.Op + ": " + logCause(pathErr.Err)
-	case errors.As(err, &errno):
-		return errno.Error()
-	}
-	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(err) {
-		err = inner
-	}
-	return fmt.Sprintf("%T", err)
 }
 
 // Held returns the held reason of the queued item id, or "".

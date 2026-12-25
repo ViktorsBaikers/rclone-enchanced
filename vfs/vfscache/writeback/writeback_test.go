@@ -1214,7 +1214,6 @@ func TestWritebackRetryFloor(t *testing.T) {
 	opt := vfscommon.Opt
 	opt.WriteBack = 0
 	wb := New(ctx, &opt)
-	wb.SetSanitizedLogs(true)
 
 	var mu sync.Mutex
 	calls := 0
@@ -1238,16 +1237,14 @@ func TestWritebackRetryFloor(t *testing.T) {
 		switch {
 		case r.Level == slog.LevelError && strings.Contains(r.Message, "failed to upload"):
 			errorsLogged++
+			assert.Contains(t, r.Message, "permanent failure")
+			assert.Contains(t, r.Message, "floor")
 		case r.Level == slog.LevelDebug && strings.Contains(r.Message, "failed again"):
 			debugLogged++
 		}
 	}
 	assert.Equal(t, 1, errorsLogged)
 	assert.Equal(t, got-1, debugLogged)
-	for _, r := range sink.records {
-		assert.NotContains(t, r.Message, "floor", "no file name in logs")
-		assert.NotContains(t, r.Message, "permanent failure", "no raw error text in logs")
-	}
 	queue := wb.Queue()
 	require.Len(t, queue, 1)
 	assert.Empty(t, queue[0].Held, "a non-conflict error is never held")
