@@ -823,7 +823,7 @@ func TestB2RCAdmissionCompletionRaces(t *testing.T) {
 			cache.JobIsRunning = func(id int64) bool {
 				probe := probes.Add(1)
 				if mode == "ready_waiter" && probe == 2 {
-					close(waiterProbed)
+					defer close(waiterProbed) // after isRunning has answered, as probe 4 ends the job
 				}
 				if (mode == "new_final_probe" && probe == 3) ||
 					(mode == "existing_final_probe" && probe == 2) ||

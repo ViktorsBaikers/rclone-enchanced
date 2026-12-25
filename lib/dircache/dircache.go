@@ -28,6 +28,8 @@ type DirCache struct {
 	dirEpochs   map[string]uint64 // per-directory content fences, bounded
 	dirSeq      uint64            // moves on every directory or global bump
 	dirFloor    uint64            // fence of every directory absent from dirEpochs
+	whole       bool              // every directory below the pinned root has an alias
+	outside     map[string]bool   // IDs taken for outside of the root since whole was set
 
 	findMu  sync.Mutex               // protects finding - leaf lock
 	finding map[string]chan struct{} // paths being looked up with pinRoot, closed afterwards
@@ -257,6 +259,47 @@ func (v NamespaceView) InRootLineage(id string) bool {
 	return id == v.dc.mountRootID || v.dc.rootLineage[id]
 }
 
+// Outside reports whether the directory id certainly is not at or below the
+// mount root.
+func (v NamespaceView) Outside(id string) bool {
+	dc := v.dc
+	if id == dc.mountRootID || dc.mountRootID == dc.trueRootID {
+		return false
+	}
+	if id == dc.trueRootID || dc.rootLineage[id] {
+		return true
+	}
+	if _, inside := dc.invCache[id]; inside || !dc.whole {
+		return false
+	}
+	if len(dc.outside) >= dirEpochLimit {
+		dc.whole = false
+		return false
+	}
+	dc.outside[id] = true
+	return true
+}
+
+// NotWhole notes that directories may have come below the mount root of which
+// there is no alias.
+func (v NamespaceView) NotWhole() { v.dc.whole = false }
+
+// SetWhole notes that a listing begun at epoch gave an alias to every directory
+// below the root. Until one is lost, a directory without alias is outside.
+func (dc *DirCache) SetWhole(epoch uint64) {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	if !dc.pinRoot || dc.epoch != epoch {
+		return
+	}
+	for id := range dc.invCache {
+		if id != strings.ToLower(id) { // events have them in lower case
+			return
+		}
+	}
+	dc.whole, dc.outside = true, make(map[string]bool)
+}
+
 // Path looks up an ID in the mount's current aliases.
 func (v NamespaceView) Path(id string) (string, bool) {
 	p, ok := v.dc.invCache[id]
@@ -284,7 +327,13 @@ func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeSco
 	if contentOnly {
 		return scope
 	}
+	for _, id := range added {
+		if dc.whole && dc.outside[id] { // a change in it was ignored
+			scope = fs.ChangeScope{All: true}
+		}
+	}
 	if scope.All {
+		dc.whole = false
 		dc.bumpGlobalLocked()
 		id := dc.mountRootID
 		if id == "" {
@@ -394,6 +443,7 @@ func (dc *DirCache) Flush() {
 	dc.cacheMu.Lock()
 	dc.cache = make(map[string]string)
 	dc.invCache = make(map[string]string)
+	dc.whole = false
 	if dc.pinRoot {
 		dc.dropDirEpochsLocked()
 	}
@@ -484,7 +534,7 @@ func (dc *DirCache) ForgetPath(p string) {
 	}
 	dc.foundRoot = false
 	dc.rootID, dc.rootParentID = dc.trueRootID, ""
-	dc.mountRootID, dc.rootLineage = "", nil
+	dc.mountRootID, dc.rootLineage, dc.whole = "", nil, false
 	dc.cache = map[string]string{"": dc.trueRootID}
 	dc.invCache = map[string]string{dc.trueRootID: ""}
 }
@@ -494,6 +544,7 @@ func (dc *DirCache) flushDirLocked(dir string) {
 	// Delete the root dir
 	ID, ok := dc.cache[dir]
 	if ok {
+		dc.whole = false
 		delete(dc.cache, dir)
 		delete(dc.invCache, ID)
 	}
@@ -502,6 +553,7 @@ func (dc *DirCache) flushDirLocked(dir string) {
 	dir += "/"
 	for key, ID := range dc.cache {
 		if strings.HasPrefix(key, dir) {
+			dc.whole = false
 			delete(dc.cache, key)
 			delete(dc.invCache, ID)
 		}

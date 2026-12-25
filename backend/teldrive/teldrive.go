@@ -1195,6 +1195,9 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) e
 	if err := flush(true); err != nil {
 		return err
 	}
+	if dir == "" && orphans == 0 {
+		f.dirCache.SetWhole(epoch)
+	}
 	if orphans > 0 {
 		fs.Logf(nil, "teldrive: recursive listing skipped %d items whose parent folder is not in the result", orphans)
 	}

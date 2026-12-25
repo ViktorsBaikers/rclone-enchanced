@@ -123,7 +123,7 @@ func TestDirMethods(t *testing.T) {
 }
 
 func TestDirForgetAll(t *testing.T) {
-	_, vfs, dir, file1 := dirCreate(t)
+	r, vfs, dir, file1 := dirCreate(t)
 
 	// Make sure / and dir are in cache
 	_, err := vfs.Stat(file1.Path)
@@ -144,9 +144,35 @@ func TestDirForgetAll(t *testing.T) {
 	assert.True(t, dir.read.IsZero())
 
 	root.ForgetAll()
-	assert.Equal(t, 0, len(root.items))
+	assert.Equal(t, 1, len(root.items)) // the folder stays, as somebody may hold it
 	assert.Equal(t, 0, len(dir.items))
 	assert.True(t, root.read.IsZero())
+	assert.True(t, dir.read.IsZero())
+
+	// The next access reads each folder again, also with an unsent file
+	ctx := context.Background()
+	r.WriteObject(ctx, "dir/gone", "gone", t1)
+	r.WriteObject(ctx, "gonedir/file", "file", t1)
+	checkListing(t, dir, []string{"file1,14,false", "gone,4,false"})
+	checkListing(t, root, []string{"dir,0,true", "gonedir,0,true"})
+	fd, err := vfs.Create("dir/unsent")
+	require.NoError(t, err)
+	_, err = fd.Write([]byte("unsent"))
+	require.NoError(t, err)
+
+	require.NoError(t, operations.Purge(ctx, r.Fremote, "gonedir"))
+	gone, err := r.Fremote.NewObject(ctx, "dir/gone")
+	require.NoError(t, err)
+	require.NoError(t, gone.Remove(ctx))
+	r.WriteObject(ctx, "dir/new", "new", t1)
+	r.WriteObject(ctx, "newdir/file", "file", t1)
+	checkListing(t, root, []string{"dir,0,true", "gonedir,0,true"})
+	assert.True(t, root.ForgetAll())
+	assert.True(t, root.read.IsZero())
+	assert.True(t, dir.read.IsZero())
+	checkListing(t, root, []string{"dir,0,true", "newdir,0,true"})
+	checkListing(t, dir, []string{"file1,14,false", "new,3,false", "unsent,6,false"})
+	require.NoError(t, fd.Close())
 }
 
 func TestDirForgetPath(t *testing.T) {

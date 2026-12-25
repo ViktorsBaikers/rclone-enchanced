@@ -622,8 +622,7 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 			if !slices.Contains(dirs, loc.parent) {
 				dirs = append(dirs, loc.parent)
 			}
-			// The account root itself cannot be a descendant of a mounted folder.
-			if loc.parent == rootID && mountRoot != rootID {
+			if view.Outside(loc.parent) {
 				continue
 			}
 			parent, ok := view.Path(loc.parent)
@@ -650,6 +649,9 @@ func (f *Fs) orderedEventChange(eventName string, event api.EventEnvelope) order
 		}
 		if change.kind == fs.EntryDirectory {
 			scope.Subtrees = change.paths
+			if created != "" && eventName != "file.created" {
+				view.NotWhole() // it may have come with folders below it
+			}
 		}
 		if eventName == "file.trashed" && !scope.All && len(scope.Parents) == 1 && len(change.paths) == 1 {
 			scope.RemovedID, scope.RemovedPath = resource, change.paths[0]
