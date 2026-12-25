@@ -42,6 +42,10 @@ func (fh *RWFileHandle) Unlock() error {
 
 func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	defer log.Trace(f.Path(), "")("err=%v", &err)
+	if flags&accessModeMask != os.O_RDONLY {
+		f.nwriters.Add(1) // until it has the writer, see _onlyRead
+		defer f.nwriters.Add(-1)
+	}
 	if err := f.findObject(); err != nil && (err != ENOENT || flags&os.O_CREATE == 0) {
 		return nil, err
 	}
@@ -112,7 +116,7 @@ func (f *File) handleItem(flags int) (item *vfscache.Item, exists bool, err erro
 	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {
 		return nil, true, EEXIST
 	}
-	return cache.HandleItem(name, f, flags&os.O_CREATE != 0 && !exists), exists, nil
+	return cache.HandleItem(name, f, f.replaces || flags&os.O_CREATE != 0 && !exists), exists, nil
 }
 
 // readOnly returns whether flags say fh is read only

@@ -1058,20 +1058,20 @@ func (c *Cache) Item(name string) (item *Item) {
 // must call ReleaseHandle. Until then the item stays in the cache, so that a
 // change of the name reaches handles which have not opened the item yet.
 //
-// created says that the handle creates the file. Then an item which is still
-// held by handles of another file belongs to a file that is gone.
+// other says that the file is not the one which had this name before. Then an
+// item which is still held by handles of another file belongs to that one.
 //
 // name should be a remote path not an osPath
-func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
+func (c *Cache) HandleItem(name string, owner any, other bool) *Item {
 	name = clean(name)
 	c.mu.Lock()
 	item, _ := c._get(name)
 	item.mu.Lock()
-	if created && item.handles > 0 && item.owner != owner && !item.info.Dirty {
+	if other && item.handles > 0 && item.owner != owner && !item.info.Dirty {
 		item.mu.Unlock()
 		c.mu.Unlock()
-		c.remove(name, item, "file was deleted on the remote")
-		return c.HandleItem(name, owner, created)
+		c.remove(name, item, "file was deleted or replaced on the remote")
+		return c.HandleItem(name, owner, other)
 	}
 	defer c.mu.Unlock()
 	defer item.mu.Unlock()
@@ -1080,6 +1080,19 @@ func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
 	}
 	item.handles++
 	return item
+}
+
+// HasHandle reports whether a file handle has the item of name.
+func (c *Cache) HasHandle(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item := c.item[clean(name)]
+	if item == nil {
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.handles > 0
 }
 
 // errUploaded says that an upload ended after the object of the file was read.

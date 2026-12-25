@@ -377,3 +377,75 @@ func TestFileReplacedOnRemoteWhileOpen(t *testing.T) {
 	uploadNow(t, v)
 	assert.Equal(t, want, getRemote(t, r, "f"))
 }
+
+// Another client replaces a file: a handle which is open to read keeps the old
+// version, and the new one is a file of its own. All else keeps its node.
+func TestReplacedOnRemoteWhileOpen(t *testing.T) {
+	const older, newer = "old content of the remote file", "NEW user data"
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeFull} {
+		for _, how := range []string{"read", "pending", "closed", "same", "writer", "unsent"} {
+			t.Run(mode.String()+"/"+how, func(t *testing.T) {
+				if mode == vfscommon.CacheModeOff && (how == "writer" || how == "unsent") {
+					t.Skip("needs the cache")
+				}
+				r, v := newWriteBackVFS(t, func(opt *vfscommon.Options) { opt.CacheMode = mode })
+				putRemote(t, r, "f", older)
+				before, err := v.Stat("f")
+				require.NoError(t, err)
+				h, err := v.OpenFile("f", map[bool]int{true: os.O_RDWR}[how == "writer" || how == "unsent"], 0)
+				require.NoError(t, err)
+				buf := make([]byte, len(older))
+				if how == "unsent" {
+					_, err = h.WriteAt([]byte("mine"), 0)
+				} else if how != "pending" {
+					_, err = h.ReadAt(buf, 0)
+				}
+				require.NoError(t, err)
+				if how == "closed" || how == "unsent" {
+					require.NoError(t, h.Close())
+				}
+				if how != "same" {
+					r.WriteObject(context.Background(), "f", newer, time.Now())
+				}
+				root, err := v.Root()
+				require.NoError(t, err)
+				require.NoError(t, root.readDir())
+				after, err := v.Stat("f")
+				require.NoError(t, err)
+
+				if how != "read" && how != "pending" {
+					assert.Same(t, before, after)
+					_ = h.Close()
+					if how == "unsent" {
+						uploadNow(t, v)
+						assert.Equal(t, "mine"+older[4:], getRemote(t, r, "f"))
+					}
+					return
+				}
+				assert.NotEqual(t, before.Inode(), after.Inode())
+				assert.Equal(t, int64(len(older)), before.Size())
+				_, err = before.Open(os.O_RDONLY)
+				assert.Equal(t, ESTALE, err)
+				got, err := v.ReadFile("f")
+				require.NoError(t, err)
+				assert.Equal(t, newer, string(got))
+				clear(buf)
+				n, err := h.ReadAt(buf, 0)
+				if how == "read" && mode == vfscommon.CacheModeFull {
+					require.NoError(t, err)
+				}
+				if err == nil {
+					assert.Equal(t, older, string(buf[:n]))
+				}
+				_ = h.Close()
+				got, err = v.ReadFile("f")
+				require.NoError(t, err)
+				assert.Equal(t, newer, string(got))
+				require.NoError(t, v.Rename("f", "g"))
+				renamed, err := v.Stat("g")
+				require.NoError(t, err)
+				assert.Same(t, after, renamed)
+			})
+		}
+	}
+}

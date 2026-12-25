@@ -45,6 +45,12 @@ func sameVersion(a, b string) bool {
 	return sizeA == sizeB && modTimeA == modTimeB
 }
 
+// SameVersion reports whether a and b have the same content, as far as their
+// remotes can tell without extra requests.
+func SameVersion(ctx context.Context, a, b fs.Object) bool {
+	return sameVersion(fs.Fingerprint(ctx, a, true), fs.Fingerprint(ctx, b, true))
+}
+
 // source is the object an item downloads from. The missing parts of a changed
 // item must come from the version it was changed from, or the upload would be a
 // mix of two versions.
