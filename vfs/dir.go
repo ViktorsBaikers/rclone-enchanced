@@ -1077,6 +1077,13 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		}
 		d.items[name] = node
 	}
+	if d.isMoving() { // the local backend leaves out what it doesn't find any more
+		for name, node := range d.items {
+			if node.IsDir() {
+				mv[name] = struct{}{}
+			}
+		}
+	}
 	mv.end(d)
 	// The others stay as long as somebody has them: a remote that moves a
 	// directory file by file does not list all of them meanwhile.

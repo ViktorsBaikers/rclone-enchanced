@@ -54,11 +54,11 @@ func TestForgetWhileFileIsBusy(t *testing.T) {
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }
 
-// A listing during the move of a directory doesn't find it. What is in it still
-// goes with it.
+// A listing during the move of a directory doesn't find it, or finds it
+// empty. What is in it still goes with it.
 func TestListingDuringDirRename(t *testing.T) {
-	for _, forget := range []bool{false, true} {
-		t.Run(fmt.Sprintf("forget=%v", forget), func(t *testing.T) {
+	for _, test := range []struct{ forget, empty bool }{{}, {forget: true}, {empty: true}, {true, true}} {
+		t.Run(fmt.Sprintf("%+v", test), func(t *testing.T) {
 			r, f, v := newHookVFS(t)
 			putRemote(t, r, "a/f", "0123456789")
 			putRemote(t, r, "a/sub/f", "0123456789")
@@ -70,10 +70,16 @@ func TestListingDuringDirRename(t *testing.T) {
 			}
 			f.hook = func(ctx context.Context, op, remote string) error {
 				if op == "dirmoved" {
-					if forget {
+					if test.forget {
 						v.root.ForgetAll()
 					}
-					_ = nodes[0].(*Dir).readDir()
+					dir := nodes[0].(*Dir)
+					if test.empty {
+						dir.mu.Lock()
+						defer dir.mu.Unlock()
+						return dir._readDirFromEntries(nil, nil, time.Now(), 0)
+					}
+					_ = dir.readDir()
 				}
 				return nil
 			}
