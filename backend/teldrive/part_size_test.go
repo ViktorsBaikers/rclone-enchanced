@@ -94,7 +94,7 @@ func (s *wrapServer) partSizes(t *testing.T) (sizes []int64) {
 	session := s.sessions[s.order[len(s.order)-1]]
 	assert.Equal(t, "completed", session.State)
 	for part := 1; part <= len(session.parts); part++ {
-		sizes = append(sizes, int64(len(session.parts[part]))/mib)
+		sizes = append(sizes, session.sizes[part]/mib)
 	}
 	return sizes
 }

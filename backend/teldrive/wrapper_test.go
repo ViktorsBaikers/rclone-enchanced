@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -38,8 +39,27 @@ import (
 type wrapSession struct {
 	api.UploadSession
 	parts map[int][]byte
+	sizes map[int]int64               // if not nil, parts has only the hashes of the blocks, see preferred
 	guard *api.GuardedSlotExpectation // nil for an ordinary upload
 	key   string
+}
+
+// sum returns the tree hash of parts that follow each other.
+func (s *wrapSession) sum(kept []byte) string {
+	if s.sizes == nil {
+		return tdhash.SumString(kept)
+	}
+	return hex.EncodeToString(tdhash.SumBlockHashes(kept))
+}
+
+// stored describes a part to the client.
+func (s *wrapSession) stored(part int) api.UploadPart {
+	kept := s.parts[part]
+	size := int64(len(kept))
+	if s.sizes != nil {
+		size = s.sizes[part]
+	}
+	return api.UploadPart{UploadId: s.ID, PartNo: part, State: "stored", PlainSize: size, Checksum: s.sum(kept)}
 }
 
 // refuse answers a request that needs a session which has not ended.
@@ -89,7 +109,7 @@ type wrapServer struct {
 	afterDelete  func()                       // runs before the answer to a session that ended, without the lock
 	onMissing    func(http.ResponseWriter)    // answers a read of a session without a file instead of 404 not_found
 	failGet      string                       // 503 for a read of "session" or its "parts", 404 for "parts missing"
-	preferred    bool                         // sessions get the part size that the client asks for
+	preferred    bool                         // sessions get the part size that the client asks for, and as such parts are large, only their hashes are kept
 	requests     []string                     // method and path of each request
 }
 
@@ -172,7 +192,15 @@ func (s *wrapServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	source, isCopy := strings.CutSuffix(strings.TrimPrefix(p, "/api/v1/files/"), "/copy")
 	if r.Method == http.MethodPut {
 		// A copy within the remote reads the body from this server.
-		body, err := io.ReadAll(r.Body)
+		var body []byte
+		var err error
+		if s.preferred {
+			hasher := tdhash.New()
+			r.ContentLength, err = io.Copy(hasher, r.Body)
+			body = hasher.(interface{ BlockHashes() []byte }).BlockHashes()
+		} else {
+			body, err = io.ReadAll(r.Body)
+		}
 		if err != nil {
 			return // the client cancelled the part, so nothing is stored
 		}
@@ -327,7 +355,7 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			PartSize: tdhash.BlockSize, RequiresCompletionManifest: true, ExpiresAt: time.Now().Add(time.Hour),
 		}}
 		if s.preferred {
-			session.PartSize = body.PreferredPartSize
+			session.PartSize, session.sizes = body.PreferredPartSize, map[int]int64{}
 		}
 		s.sessions[session.ID] = session
 		s.order = append(s.order, session.ID)
@@ -388,8 +416,8 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		}
 		s.resumed++
 		page := api.UploadPartPage{Items: []api.UploadPart{}}
-		for part, data := range session.parts {
-			page.Items = append(page.Items, api.UploadPart{UploadId: session.ID, PartNo: part, State: "stored", PlainSize: int64(len(data)), Checksum: tdhash.SumString(data)})
+		for part := range session.parts {
+			page.Items = append(page.Items, session.stored(part))
 		}
 		_ = json.NewEncoder(w).Encode(page)
 	case r.Method == http.MethodPut:
@@ -415,7 +443,10 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			return
 		}
 		session.parts[part] = data
-		_ = json.NewEncoder(w).Encode(api.UploadPart{UploadId: session.ID, PartNo: part, State: "stored", PlainSize: int64(len(data)), Checksum: tdhash.SumString(data)})
+		if session.sizes != nil {
+			session.sizes[part] = r.ContentLength
+		}
+		_ = json.NewEncoder(w).Encode(session.stored(part))
 	case r.Method == http.MethodPost:
 		var body api.UploadCompleteRequest
 		assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
@@ -433,10 +464,12 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			return
 		}
 		var data []byte
+		size := int64(0)
 		for part := 1; part <= len(session.parts); part++ {
 			data = append(data, session.parts[part]...)
+			size += session.stored(part).PlainSize
 		}
-		if body.Hash == nil || body.Size != int64(len(data)) || body.Hash.Value != tdhash.SumString(data) {
+		if body.Hash == nil || body.Size != size || body.Hash.Value != session.sum(data) {
 			apiErrorReply(w, http.StatusConflict, "hash_mismatch")
 			return
 		}
@@ -452,6 +485,7 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 				}
 			}
 			session.State, session.FileId = "completed", s.store(session.ParentId, session.Name, session.ModTime, data).Id
+			s.files[session.FileId].Size, s.files[session.FileId].Hash.Value = size, body.Hash.Value
 			if session.guard != nil {
 				session.CompletedReceipt = &api.GuardedCompletedReceipt{
 					AdmissionKey: session.key, UploadId: session.ID, Size: body.Size, Hash: *body.Hash,
