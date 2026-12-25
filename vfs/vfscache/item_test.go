@@ -340,6 +340,7 @@ func TestItemReload(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 14, n)
 	assert.True(t, item.IsDirty())
+	item.Flush() // the program closes it, or it would be held as cut off
 
 	// Close the file to pacify Windows, but don't call item.Close()
 	item.mu.Lock()
@@ -496,6 +497,7 @@ func TestItemReloadDirtyBeyondRemote(t *testing.T) {
 	size, err := item.GetSize()
 	require.NoError(t, err)
 	assert.Equal(t, int64(200), size)
+	item.Flush() // the program closes it, or it would be held as cut off
 
 	// Simulate an unclean shutdown: the cache file on disk is fully grown
 	// but the final range-metadata update was never persisted, so Rs
