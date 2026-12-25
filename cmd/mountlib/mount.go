@@ -404,6 +404,14 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 
 	m.VFS = vfs.New(m.Ctx, m.Fs, &m.VFSOpt)
 
+	// Several that start at once would mount on top of each other, and take the
+	// mount of another one for their own
+	unlock, err := lockFolder(m.MountPoint)
+	if err != nil {
+		fs.Debugf(m.MountPoint, "Mounting without a lock: %v", err)
+	}
+	defer unlock()
+
 	var actualMountpoint string
 	m.ErrChan, m.UnmountFn, actualMountpoint, err = m.MountFn(m.VFS, m.MountPoint, &m.MountOpt)
 	if err != nil {

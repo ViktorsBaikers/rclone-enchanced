@@ -14,3 +14,5 @@ func isMounted(mountpoint string, id int, ended bool) bool { return true }
 func detachMount(mountpoint string, id int) error {
 	return errors.New("a lazy unmount is not supported here")
 }
+
+func lockFolder(mountpoint string) (unlock func(), err error) { return func() {}, nil }

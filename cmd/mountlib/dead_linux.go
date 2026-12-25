@@ -17,8 +17,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// deadTimeout is how long to wait for a mount to say that it is dead. One that
-// hangs says nothing, and is not dead.
+// deadTimeout is how long to wait for a mount to say that it is dead, one that
+// hangs says nothing and is not dead, and for the lock of the folder above it.
 const deadTimeout = 5 * time.Second
 
 // topMount is the mount on top of a mount point. Until close its ID is not
@@ -82,8 +82,10 @@ func (m *topMount) isDead() bool {
 	}
 	answer := make(chan error, 1)
 	go func() {
-		var stat unix.Statfs_t
-		err := unix.Fstatfs(fd, &stat)
+		// Not statfs: for that a living rclone asks its remote, and if that is
+		// away this process could not even be killed before the answer comes.
+		var stat unix.Statx_t
+		err := unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_FORCE_SYNC, unix.STATX_INO, &stat)
 		_ = unix.Close(fd)
 		answer <- err
 	}()
@@ -120,6 +122,35 @@ func (m *topMount) detach() error {
 	return err
 }
 
+// lockFolder waits for the lock of the folder above mountpoint. With it one rclone
+// after the other looks at what is mounted there and changes it.
+func lockFolder(mountpoint string) (unlock func(), err error) {
+	unlock = func() {}
+	fd, err := unix.Open(mountpoint, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return unlock, err
+	}
+	path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	_ = unix.Close(fd)
+	if err != nil {
+		return unlock, err
+	}
+	folder, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return unlock, err
+	}
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		err = unix.Flock(int(folder.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return func() { _ = folder.Close() }, nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) || time.Since(start) > deadTimeout {
+			_ = folder.Close()
+			return unlock, fmt.Errorf("cannot lock the folder above: %w", err)
+		}
+	}
+}
+
 // removeDeadMounts unmounts what an rclone that crashed or was killed left at
 // mountpoint. It leaves everything else as it is.
 func removeDeadMounts(mountpoint string) error {
@@ -144,14 +175,11 @@ func removeDeadMount(mountpoint string) (removed bool, err error) {
 		return false, nil
 	}
 	// Another rclone that starts now must not lose its new mount to this one
-	parent, err := os.Open(filepath.Dir(dead.Mountpoint))
+	unlock, err := lockFolder(dead.Mountpoint)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = parent.Close() }()
-	if err := unix.Flock(int(parent.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return false, fmt.Errorf("another program holds the lock of the folder above: %w", err)
-	}
+	defer unlock()
 	now := openTopMount(mountpoint)
 	if now == nil {
 		return false, nil

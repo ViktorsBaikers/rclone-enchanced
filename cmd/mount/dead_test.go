@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,4 +134,82 @@ func TestMountInUseAtEnd(t *testing.T) {
 	requireFilm(t, dir)
 	require.NoError(t, next.Unmount())
 	require.NoError(t, next.Wait())
+}
+
+// A living rclone answers for statfs only when its remote has answered, and a
+// process that waits for that cannot be ended.
+func TestMountOnLivingMountAsksNoRemote(t *testing.T) {
+	skipWithoutFUSE(t)
+	dir := t.TempDir()
+	conn, err := fuse.Mount(dir, fuse.Subtype("rclone"))
+	require.NoError(t, err)
+	asked := make(chan bool)
+	go func() {
+		remote := false
+		for {
+			req, err := conn.ReadRequest()
+			if err != nil {
+				asked <- remote
+				return
+			}
+			switch req := req.(type) {
+			case *fuse.GetattrRequest:
+				req.Respond(&fuse.GetattrResponse{Attr: fuse.Attr{Mode: os.ModeDir | 0o700}})
+			case *fuse.StatfsRequest:
+				remote = true
+				req.Respond(&fuse.StatfsResponse{})
+			default:
+				req.RespondError(fuse.ENOSYS)
+			}
+		}
+	}()
+	_, err = newMount(t, dir).Mount()
+	require.ErrorContains(t, err, "already mounted")
+	require.NoError(t, fuse.Unmount(dir))
+	require.False(t, <-asked)
+	require.NoError(t, conn.Close())
+}
+
+func TestMountSeveralAtOnce(t *testing.T) {
+	skipWithoutFUSE(t)
+	start := func(dirs ...string) (mounted []*mountlib.MountPoint) {
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, dir := range dirs {
+			mnt := newMount(t, dir)
+			wg.Go(func() {
+				if _, err := mnt.Mount(); err == nil {
+					mu.Lock()
+					mounted = append(mounted, mnt)
+					mu.Unlock()
+				} else {
+					t.Logf("%s: %v", filepath.Base(dir), err)
+				}
+			})
+		}
+		wg.Wait()
+		return mounted
+	}
+	end := func(mounted []*mountlib.MountPoint) {
+		for _, mnt := range mounted {
+			require.NoError(t, mnt.Unmount())
+			require.NoError(t, mnt.Wait())
+		}
+	}
+	for range 10 {
+		above := t.TempDir()
+		dirs := []string{filepath.Join(above, "a"), filepath.Join(above, "b"), filepath.Join(above, "c")}
+		for _, dir := range dirs {
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			deadMount(t, dir, "rclone")
+		}
+		mounted := start(dirs...)
+		end(mounted)
+		require.Len(t, mounted, len(dirs), "below one folder")
+
+		dir := t.TempDir()
+		mounted = start(dir, dir, dir, dir, dir, dir)
+		end(mounted)
+		require.Len(t, mounted, 1, "at one place")
+	}
 }
