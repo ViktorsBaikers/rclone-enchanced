@@ -74,6 +74,7 @@ type syncCopyMove struct {
 	errorMu                sync.Mutex             // Mutex covering the errors variables
 	err                    error                  // normal error from copy process
 	noRetryErr             error                  // error with NoRetry set
+	notDeletingErr         error                  // set if files or directories weren't deleted because of another error
 	fatalErr               error                  // fatal error
 	commonHash             hash.Type              // common hash type between src and dst
 	modifyWindow           time.Duration          // modify window between fsrc, fdst
@@ -320,6 +321,9 @@ func (s *syncCopyMove) processError(err error) {
 		s.fatalErr = err
 	case fserrors.IsNoRetryError(err):
 		s.noRetryErr = err
+	case err == fs.ErrorNotDeleting || err == fs.ErrorNotDeletingDirs:
+		// Follows from another error, which must decide the exit code
+		s.notDeletingErr = err
 	case errors.Is(err, context.Canceled) && fs.IsUploadAdmissionError(s.err):
 		// Keep the error that names the file and caused the cancel
 	default:
@@ -332,6 +336,7 @@ func (s *syncCopyMove) processError(err error) {
 //	fatalErr
 //	normal error
 //	noRetryErr
+//	notDeletingErr
 func (s *syncCopyMove) currentError() error {
 	s.errorMu.Lock()
 	defer s.errorMu.Unlock()
@@ -341,7 +346,10 @@ func (s *syncCopyMove) currentError() error {
 	if s.err != nil {
 		return s.err
 	}
-	return s.noRetryErr
+	if s.noRetryErr != nil {
+		return s.noRetryErr
+	}
+	return s.notDeletingErr
 }
 
 // deletesEarly reports that files are deleted before all transfers have ended,

@@ -3398,3 +3398,38 @@ func TestSyncMissingDestinationIsWrapped(t *testing.T) {
 	require.NoError(t, CopyDir(ctx, newUnlistableFs(r.Fremote, "", missing), r.Flocal, false))
 	r.CheckRemoteItems(t, file)
 }
+
+// The first cause decides the exit code and if there is a retry, not the note
+// that nothing was deleted because of it
+func TestSyncKeepsErrorWhenNotDeleting(t *testing.T) {
+	for name, mode := range map[string]fs.DeleteMode{"During": fs.DeleteModeDuring, "Before": fs.DeleteModeBefore, "After": fs.DeleteModeAfter} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ctx = accounting.WithStatsGroup(ctx, t.Name())
+			ci.DeleteMode = mode
+			r := fstest.NewRun(t)
+			s, err := newSyncCopyMove(ctx, r.Fremote, r.Flocal, mode, false, false, false, false)
+			require.NoError(t, err)
+			defer s.inCancel()
+			s.processError(fs.ErrorNotDeleting)
+			require.ErrorIs(t, s.currentError(), fs.ErrorNotDeleting)
+			s.processError(fserrors.NoRetryError(fs.ErrorImmutableModified))
+			s.processError(fs.ErrorNotDeleting)
+			s.processError(fs.ErrorNotDeletingDirs)
+			require.ErrorIs(t, s.currentError(), fs.ErrorImmutableModified)
+			require.True(t, fserrors.IsNoRetryError(s.currentError()))
+		})
+	}
+	ctx, ci := fs.AddConfig(context.Background())
+	ctx = accounting.WithStatsGroup(ctx, t.Name())
+	ci.DeleteMode = fs.DeleteModeDuring
+	ci.Immutable = true
+	ci.Checkers = 1
+	r := fstest.NewRun(t)
+	r.WriteFile("a.txt", "changed", t2)
+	r.WriteObject(ctx, "a.txt", "good", t1)
+	for i := range 200 {
+		r.WriteObject(ctx, fmt.Sprintf("z/%03d.txt", i), "only here", t1)
+	}
+	require.ErrorIs(t, Sync(ctx, r.Fremote, r.Flocal, false), fs.ErrorImmutableModified)
+}
