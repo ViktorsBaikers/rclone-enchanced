@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -533,4 +534,27 @@ func TestFileRename(t *testing.T) {
 
 func TestFileStructSize(t *testing.T) {
 	t.Logf("File struct has size %d bytes", unsafe.Sizeof(File{}))
+}
+
+func TestFileModTimeDuringMove(t *testing.T) {
+	_, v, file, _ := fileCreate(t, vfscommon.CacheModeOff)
+	require.NoError(t, v.Mkdir("other", 0o700))
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	wg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = file.ModTime()
+			}
+		}
+	})
+	for range 10 {
+		require.NoError(t, v.Rename("dir/file1", "other/file1"))
+		require.NoError(t, v.Rename("other/file1", "dir/file1"))
+	}
+	close(done)
+	wg.Wait()
 }

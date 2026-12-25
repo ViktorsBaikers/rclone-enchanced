@@ -565,12 +565,10 @@ func (f *File) activeWriters() int {
 	return int(f.nwriters.Load())
 }
 
-// _roundModTime rounds the time passed in to the Precision of the
+// roundModTime rounds the time passed in to the Precision of the
 // underlying Fs
-//
-// It should be called with the lock held
-func (f *File) _roundModTime(modTime time.Time) time.Time {
-	precision := f.d.f.Precision()
+func (d *Dir) roundModTime(modTime time.Time) time.Time {
+	precision := d.f.Precision()
 	if precision == fs.ModTimeNotSupported {
 		return modTime
 	}
@@ -595,9 +593,9 @@ func (f *File) ModTime() (modTime time.Time) {
 	// Note that we only cache modtime values that we have returned to the OS
 	// if we haven't returned a value to the OS then we can change it
 	defer func() {
-		if f.d.f.Precision() == fs.ModTimeNotSupported && (virtualModTime == nil || !virtualModTime.Equal(modTime)) {
+		if d.f.Precision() == fs.ModTimeNotSupported && (virtualModTime == nil || !virtualModTime.Equal(modTime)) {
 			f.virtualModTime = &modTime
-			fs.Debugf(f._path(), "Set virtual modtime to %v", f.virtualModTime)
+			fs.Debugf(f.Path(), "Set virtual modtime to %v", f.virtualModTime)
 		}
 	}()
 
@@ -608,17 +606,17 @@ func (f *File) ModTime() (modTime time.Time) {
 	if dirty != nil {
 		modTime, err := dirty.GetModTime()
 		if err != nil {
-			fs.Errorf(f._path(), "ModTime: Item GetModTime failed: %v", err)
+			fs.Errorf(f.Path(), "ModTime: Item GetModTime failed: %v", err)
 		} else {
-			return f._roundModTime(modTime)
+			return d.roundModTime(modTime)
 		}
 	}
 	if !pendingModTime.IsZero() {
-		return f._roundModTime(pendingModTime)
+		return d.roundModTime(pendingModTime)
 	}
 	if virtualModTime != nil && !virtualModTime.IsZero() {
-		fs.Debugf(f._path(), "Returning virtual modtime %v", f.virtualModTime)
-		return f._roundModTime(*virtualModTime)
+		fs.Debugf(f.Path(), "Returning virtual modtime %v", f.virtualModTime)
+		return d.roundModTime(*virtualModTime)
 	}
 	if o == nil {
 		return time.Now()
