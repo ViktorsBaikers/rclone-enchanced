@@ -660,41 +660,59 @@ error is:
 ERROR : dir/file.mkv: vfs cache: rclone or the machine stopped before this file was written in full, so it is not uploaded (45Mi, the remote keeps the version before it): copy it again, or if you know that it is complete, copy it to another name and move that over it; deleting it here also deletes the version on the remote
 ```
 
-It is uploaded once a program has completed it, and the log says so:
+A new copy of the file from its source always works, and so does a complete file
+that is moved over it. The rest depends on how the file was written:
 
-- the file is copied again, or saved by a program that first cuts it to nothing;
-- it is longer than when it was found, as after a download that was resumed;
-- the parts that were missing are written, as by a torrent client. If the
-  program had reserved them with zeros, it takes at least 1 MiB of them.
+| Held file | Uploaded by itself once | If you know that it is complete |
+|---|---|---|
+| New, or cut to nothing and written again, as by `cp` | it is longer than when it was found, as after a download that was resumed | way 1 |
+| Its size was set first, or it lost data in a power cut: parts are missing | all missing parts are written, as by a torrent client | way 2, as the error names the parts and a path |
+| Its program first wrote zeros where the data will be, as `aria2c` can do | at least 1 MiB of the zeros is replaced | way 1 |
+| Changed in place, as by `rsync --inplace` or a torrent client over an older file; the rest comes from the remote | it is longer than when it was found | way 1 |
 
-Other writes, such as a new tag, or a cut to nothing alone, stay in the cache,
-and the file stays held. The log says that too.
-The same is true for a file that a program was changing in place, where the rest
-comes from the remote: nothing shows which of its changes are missing.
+The log says when a file is uploaded after all, and when a write was not enough.
+These leave a file held:
+
+- a new tag or another small change inside of it, a new time or a new name;
+- a cut, also to nothing, without data written after it;
+- a larger size without the data for it. The added part then counts as missing;
+- for a file changed in place, all writes that do not make it longer, as nothing
+  shows which changes are missing. So a second `rsync --inplace` completes the
+  file but leaves it held: use way 1.
+
+Longer counts as completed, also if a program only added a tag to the end or
+was stopped again. Copy the file again before a program does that.
 
 A held file can be complete, for example if its program had not closed it yet.
-Compare its size with the source, or play its end. If it is complete, run in its
-folder in the mount:
+Compare its size with the source, or play its end. If it is not complete, copy it
+again from its source.
+
+Way 1: run in its folder in the mount:
 
 ```sh
 cp X X.new && mv X.new X
 ```
 
-If parts are missing, the error names them and the path of the file in the cache
-directory, and `cp` in the mount can say "Input/output error". A program can
-leave empty parts in a complete file, but they can also be what a power cut has
-cost. If you know that the file is complete, copy it from that path to a place
-outside of the mount, and that copy over the file in the mount:
+Way 2, only if the error names a path in the cache directory: `cp` in the mount
+can say "Input/output error" here. A program can leave empty parts in a complete
+file, but they can also be what a power cut has cost. Copy the file from that path
+to a place outside of the mount, and that copy over the file in the mount:
 
 ```sh
-cp <path in the cache directory> <other folder>/X && cp <other folder>/X X
+cp '<path in the cache directory>' <other folder>/X && cp <other folder>/X X
 ```
 
-Do that only if the error names the path. Of other files the cache can have a
-part only. If the file is not complete, copy it again from its source.
+Never do that with a file for which the error names no path: the cache can have
+only a part of it.
 
-Do not delete a held file in the mount to get rid of it: that also deletes the
-version on the remote.
+Do not delete a held file in the mount to get rid of it: if the remote has a
+file with this name, that is deleted too.
+
+Two other kinds of files also wait in the cache. Their errors name the way out:
+
+- the remote has another file with this name: rename this one or delete the
+  other one on the remote, and then restart rclone;
+- data whose metadata can not be read, see above.
 
 ## Limitations
 
