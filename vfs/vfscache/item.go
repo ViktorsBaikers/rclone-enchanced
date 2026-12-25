@@ -1556,8 +1556,11 @@ func (nameTakenError) UploadConflict() bool { return true }
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) error {
 	for { // or it goes to the old name of the directory
 		pause := item.c.pausedDir(item.name)
-		if pause == nil || item.admissionChanging && item.pause != pause {
-			break // the pause may wait for whoever has the item, and that one for the caller
+		if item.admissionChanging {
+			pause = item.pause // on its way to the new name
+		}
+		if pause == nil || pause.dir == "" {
+			break // whoever has the item without a directory may wait for the caller
 		}
 		unlockMutexForCall(&item.mu, func() {
 			select {
@@ -3383,7 +3386,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		item.mu.Unlock()
 		return commit(func() error { return nil })
 	}
-	item.admissionChanging = true
+	item.admissionChanging, item.pause = true, pause
 	item.renames++
 	for item.closing != nil {
 		closing := item.closing
@@ -3446,7 +3449,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		item.admissionErr, item.admissionFrozen, item.mayReplace = oldAdmissionErr, oldFrozen, oldMayReplace
 	}
 	item.waited = item.waited && err != nil // a program chose the new name
-	item.admissionChanging = false
+	item.admissionChanging, item.pause = false, nil
 	item.cond.Broadcast()
 	item.mu.Unlock()
 	if err == nil {
