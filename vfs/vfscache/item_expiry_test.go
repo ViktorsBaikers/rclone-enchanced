@@ -673,10 +673,6 @@ func TestHardStopWithWaitingFile(t *testing.T) {
 							continue
 						}
 						require.True(t, old == string(got), "the remote has %d bytes", len(got))
-						if base && test.name == "metadata missing" {
-							assert.Equal(t, 1, log.count("removing the cached data"))
-							continue // as the remote has the file
-						}
 						assert.Greater(t, log.count("vfs cache: "), i, "start %d", i+1)
 						found := test.kept == ""
 						require.NoError(t, filepath.WalkDir(filepath.Join(image, "vfs"), func(path string, d iofs.DirEntry, err error) error {

@@ -68,23 +68,39 @@ func TestPreservedFilesNeverExpire(t *testing.T) {
 	}
 }
 
-// A data file whose metadata is missing is only dropped if the remote has the
-// file.
+// A data file whose metadata is missing can hold changes that were not uploaded. It
+// is only dropped if the remote has a file of the same size and time.
 func TestDataWithoutMetadata(t *testing.T) {
 	r, c, f := newOutageCache(t)
 	f.restore()
 	ctx := context.Background()
-	r.WriteObject(ctx, "remote.txt", "remote bytes", time.Now())
+	now := time.Now()
+	r.WriteObject(ctx, "size.txt", "remote bytes", now)
+	r.WriteObject(ctx, "time.txt", "other bytes", now.Add(-time.Hour))
+	r.WriteObject(ctx, "copy.txt", "local bytes", now)
 	require.NoError(t, os.MkdirAll(c.root, 0o700))
-	for _, name := range []string{"remote.txt", "only.txt"} {
+	for _, name := range []string{"size.txt", "time.txt", "copy.txt", "only.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(c.root, name), []byte("local bytes"), 0o600))
+		require.NoError(t, os.Chtimes(filepath.Join(c.root, name), now, now))
 	}
+	logs := captureErrors(t)
 	require.NoError(t, c.reload(ctx))
-	assert.Empty(t, keptUnreadable(t, c, "remote.txt"))
-	assert.NoFileExists(t, filepath.Join(c.root, "remote.txt"))
-	kept := keptUnreadable(t, c, "only.txt")
-	require.Len(t, kept, 1)
-	assert.Equal(t, int64(11), c.updateUsed())
+	assert.Empty(t, keptUnreadable(t, c, "copy.txt"))
+	for _, name := range []string{"size.txt", "time.txt", "only.txt"} {
+		kept := keptUnreadable(t, c, name)
+		require.Len(t, kept, 1, name)
+		body, err := os.ReadFile(filepath.Join(c.root, filepath.Base(kept[0])))
+		require.NoError(t, err)
+		assert.Equal(t, "local bytes", string(body))
+		assert.Equal(t, 1, logs.count(filepath.Base(kept[0])))
+	}
+	for _, name := range []string{"size.txt", "time.txt", "copy.txt", "only.txt"} {
+		assert.NoFileExists(t, filepath.Join(c.root, name))
+		assert.False(t, c.InUse(name))
+	}
+	assert.Equal(t, int64(33), c.updateUsed())
+	checkObject(t, r, "size.txt", "remote bytes")
+	checkObject(t, r, "time.txt", "other bytes")
 	useName(t, c, func() *Item { item, _ := c.get("only.txt"); return item }())
 	checkObject(t, r, "only.txt", "again")
 }
