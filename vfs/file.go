@@ -316,7 +316,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 				return err
 			}
 		} else if o == nil && pause != nil {
-			if o, err = f.replacedObject(ctx, oldPath); err != nil {
+			if o, err = d.vfs.replacedObject(ctx, oldPath); err != nil {
 				fs.Errorf(f.Path(), "File.Rename error: %v", err)
 				return err
 			}
@@ -423,11 +423,11 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 // replacedObject returns the file on the remote that the changes at cachePath
 // will replace, if they are of another file which was moved over it. It would
 // stay behind, or come back, when that goes.
-func (f *File) replacedObject(ctx context.Context, cachePath string) (fs.Object, error) {
-	if !f.d.vfs.cache.ReplacesUnknown(cachePath) {
+func (vfs *VFS) replacedObject(ctx context.Context, cachePath string) (fs.Object, error) {
+	if !vfs.cache.ReplacesUnknown(cachePath) {
 		return nil, nil
 	}
-	o, err := f.d.vfs.f.NewObject(ctx, cachePath)
+	o, err := vfs.f.NewObject(ctx, cachePath)
 	if errors.Is(err, fs.ErrorObjectNotFound) {
 		return nil, nil
 	} else if err != nil {
@@ -443,7 +443,7 @@ func (f *File) findObject() error {
 	for {
 		// With the lock held the path does not change, so no other file has the item
 		f.mu.RLock()
-		cache, name := f.d.vfs.cache, f._cachePath()
+		cache, remote, name := f.d.vfs.cache, f.d.vfs.f, f._cachePath()
 		find := false
 		if f.o == nil && !f.gone {
 			item := cache.Item(name)
@@ -453,7 +453,7 @@ func (f *File) findObject() error {
 		if !find {
 			return nil
 		}
-		o, err := f.d.vfs.f.NewObject(f.ctx, name)
+		o, err := remote.NewObject(f.ctx, name)
 		if f.CachePath() != name || f.getObject() != nil {
 			continue // it was renamed or uploaded meanwhile
 		}
@@ -1084,7 +1084,7 @@ func (f *File) Remove() (err error) {
 	stay := f._leave()
 	o := f.o
 	if o == nil && d.vfs.cache != nil {
-		o, err = f.replacedObject(f.ctx, f._cachePath())
+		o, err = d.vfs.replacedObject(f.ctx, f._cachePath())
 	}
 	removed := d.vfs.namespace.removes(f.d, f._path(), o)
 	// The changes are the only copy, so they go last.

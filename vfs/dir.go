@@ -1407,7 +1407,7 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 	if err := d.checkName(name); err != nil {
 		return nil, err
 	}
-	path := path.Join(d.path, name)
+	path := path.Join(d.Path(), name)
 	node, err := d.stat(name)
 	switch err {
 	case ENOENT:
@@ -1445,7 +1445,10 @@ func (d *Dir) Remove() error {
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
 	}
-	if d.vfs.cache != nil && d.vfs.cache.GuardHeldInTree(d.path) {
+	d.mu.RLock()
+	parent, dirPath := d.parent, d.path
+	d.mu.RUnlock()
+	if d.vfs.cache != nil && d.vfs.cache.GuardHeldInTree(dirPath) {
 		fs.Errorf(d, "Dir.Remove refused: protected held local ancestry")
 		return EPERM
 	}
@@ -1460,8 +1463,8 @@ func (d *Dir) Remove() error {
 		return ENOTEMPTY
 	}
 	// remove directory
-	removed := d.vfs.namespace.removes(d.parent, d.path, d.DirEntry())
-	err = d.f.Rmdir(d.vfs.ctx, d.path)
+	removed := d.vfs.namespace.removes(parent, dirPath, d.DirEntry())
+	err = d.f.Rmdir(d.vfs.ctx, dirPath)
 	if err != nil {
 		removed(false)
 		fs.Errorf(d, "Dir.Remove failed to remove directory: %v", err)
@@ -1481,8 +1484,8 @@ func (d *Dir) Remove() error {
 	d.seen = false
 	d.mu.Unlock()
 	// Remove the item from the parent directory listing
-	if d.parent != nil {
-		d.parent.delObject(d.Name())
+	if parent != nil {
+		parent.delObject(d.Name())
 	}
 	removed(true)
 	return nil
@@ -1639,7 +1642,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		}
 	default:
 		err = fmt.Errorf("unknown type %T", oldNode)
-		fs.Errorf(d.path, "Dir.Rename error: %v", err)
+		fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 		return err
 	}
 
