@@ -554,6 +554,33 @@ func TestMkdirDuringDirRename(t *testing.T) {
 	}
 }
 
+// A new file is not in its directory before it is open. A rename of the directory
+// before that takes it along, or its data stays under the old name.
+func TestCreateBeforeDirRename(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	putRemote(t, r, "a/other", "other")
+	node, err := v.Stat("a")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	file, err := dir.Create("f", os.O_WRONLY|os.O_CREATE)
+	require.NoError(t, err)
+	require.NoError(t, v.Rename("a", "b"))
+	h, err := file.Open(os.O_WRONLY | os.O_CREATE)
+	require.NoError(t, err)
+	_, err = h.Write([]byte("new"))
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	assert.Equal(t, "b/f", file.CachePath())
+	require.NoError(t, v.Rename("b/f", "f"))
+	want := map[string]string{"b/other": "other", "f": "new"}
+	view, _ := everyFile(t, v)
+	assert.Equal(t, want, view)
+	uploadNow(t, v)
+	view, remote := everyFile(t, v)
+	assert.Equal(t, want, view)
+	assert.Equal(t, want, remote)
+}
+
 // Directories change their names while files move between them, get changes and
 // are uploaded. Like a kernel this keeps the nodes of the directories.
 func TestRenameStress(t *testing.T) {

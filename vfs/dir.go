@@ -54,7 +54,7 @@ type Dir struct {
 	expired time.Time            // when somebody last asked to read again; an older listing is not fresh
 
 	arriving map[string]bool               // names which a rename under way will give to an entry, and whether a listing had them - may be nil, protected by mu
-	dropped  map[string]weak.Pointer[File] // files which left items but may be in use - may be nil, protected by mu
+	dropped  map[string]weak.Pointer[File] // files which are not in items but may be in use - may be nil, protected by mu
 
 	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime       time.Time
@@ -322,7 +322,7 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	return hasVirtual
 }
 
-// _drop notes f, which leaves items but may still be in use. Call with d.mu
+// _drop notes f, which is not in items but may be in use. Call with d.mu
 // held.
 func (d *Dir) _drop(leaf string, f *File) {
 	if d.dropped == nil {
@@ -1431,7 +1431,11 @@ func (d *Dir) Create(name string, flags int) (*File, error) {
 		return nil, err
 	}
 	// This gets added to the directory when the file is opened for write
-	return newFile(d, d.Path(), nil, name), nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	f := newFile(d, d.path, nil, name)
+	d._drop(name, f) // until then a rename of d takes it along
+	return f, nil
 }
 
 // Mkdir creates a new directory
