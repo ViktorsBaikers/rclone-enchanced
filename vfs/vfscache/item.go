@@ -156,6 +156,7 @@ type Info struct {
 	MutationMarker   string          `json:",omitempty"` // generation of in-flight local mutation
 	GuardHold        string          `json:",omitempty"` // sticky non-runnable reason
 	Conflict         bool            `json:",omitempty"` // the remote refused the changes, as it has another file with this name
+	MovedTo          string          `json:",omitempty"` // name of the remote file with the parts that are missing here, if a rename took only that along
 	MoveFrom         string          `json:",omitempty"` // in a record of a move only: names of the file
 	MoveTo           string          `json:",omitempty"`
 	MoveDir          bool            `json:",omitempty"` // the record is of a directory
@@ -1791,7 +1792,7 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 
 	// Persist success before StoreFn, but keep the item ineligible for removal
 	// until the VFS callback returns.
-	item.info.Dirty, item.info.Distrusted, item.info.Conflict = false, nil, false
+	item.info.Dirty, item.info.Distrusted, item.info.Conflict, item.info.MovedTo = false, nil, false, ""
 	err = item._save()
 	diskFull := fserrors.IsErrNoSpace(err) && !item.guardActive
 	if diskFull {
@@ -2953,7 +2954,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		// See: https://github.com/rclone/rclone/issues/6235
 		if item.o == nil {
 			var o fs.Object
-			name, renames := item.name, item.renames
+			name, renames := cmp.Or(item.info.MovedTo, item.name), item.renames
 			unlockMutexForCall(&item.mu, func() {
 				o, err = item.c.fremote.NewObject(item.c.ctx, name)
 			})
@@ -3430,6 +3431,9 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		err = item._saveSynced(false)
 	}
 	mayTake := overwrites
+	if newObj != nil || item.info.MovedTo == newName {
+		item.info.MovedTo = ""
+	}
 	overwrites = overwrites || newObj == nil && item._replacesRemote() // moved with its folder
 	item._setObject(newObj, true)
 	if item.info.Dirty {
@@ -3455,13 +3459,27 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 
 	item.mu.Lock()
 	if err != nil {
-		if newObj == nil { // else what is not cached can only be read from that
+		item.info.MovedTo = oldInfo.MovedTo
+		if newObj == nil {
 			item.o = oldObject
+		}
+		if item.info.Dirty && !item.guardActive {
+			// What is not cached can only be read from the file that has moved.
+			if newObj != nil {
+				item.info.MovedTo = newObj.Remote()
+			} else if !mayTake { // with the folder above
+				item.o, item.info.MovedTo = nil, cmp.Or(oldInfo.MovedTo, newName)
+			}
 		}
 		item.guardJournal, item.info.Fingerprint = oldJournal, oldInfo.Fingerprint
 		item.info.UploadGeneration, item.info.UploadAdmission, item.info.UploadGuard = oldInfo.UploadGeneration, oldInfo.UploadAdmission, oldInfo.UploadGuard
 		item.info.Unclosed = oldInfo.Unclosed
 		item.admissionErr, item.admissionFrozen, item.mayReplace = oldAdmissionErr, oldFrozen, oldMayReplace
+	}
+	if err != nil && item.info.MovedTo != oldInfo.MovedTo {
+		if saveErr := item._save(); saveErr != nil {
+			fs.Errorf(name, "vfs cache: failed to save where the remote file is after a failed rename: %v", saveErr)
+		}
 	}
 	item.waited = item.waited && err != nil // a program chose the new name
 	item.admissionChanging, item.pause = false, nil
