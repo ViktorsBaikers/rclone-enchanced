@@ -11,15 +11,36 @@
 [Installation](https://rclone.org/install/) |
 [Forum](https://forum.rclone.org/)
 
-[![Build Status](https://github.com/rclone/rclone/workflows/build/badge.svg)](https://github.com/rclone/rclone/actions?query=workflow%3Abuild)
-[![Go Report Card](https://goreportcard.com/badge/github.com/rclone/rclone)](https://goreportcard.com/report/github.com/rclone/rclone)
-[![GoDoc](https://godoc.org/github.com/rclone/rclone?status.svg)](https://godoc.org/github.com/rclone/rclone)
-[![Docker Pulls](https://img.shields.io/docker/pulls/rclone/rclone)](https://hub.docker.com/r/rclone/rclone)
+[![CI](https://github.com/ViktorsBaikers/rclone-enchanced/actions/workflows/ci.yml/badge.svg)](https://github.com/ViktorsBaikers/rclone-enchanced/actions/workflows/ci.yml)
 
 # Rclone
 
 Rclone *("rsync for cloud storage")* is a command-line program to sync files and
 directories to and from different cloud storage providers.
+
+## This fork
+
+This is a fork of [rclone](https://github.com/rclone/rclone) with the backend
+`teldrive` and a safer VFS cache. It belongs together with
+[teldrive-enchanced](https://github.com/ViktorsBaikers/teldrive-enchanced):
+install both, the server first. The links above lead to the original rclone,
+whose downloads do not contain the backend.
+
+The fork counts its own versions, starting with 1.0.0, which contains rclone
+1.76.1 and later changes from its branch `master`. Install a
+[release](https://github.com/ViktorsBaikers/rclone-enchanced/releases):
+
+- **Debian and Ubuntu:** download the `.deb`, then `sudo dpkg -i rclone-*.deb`.
+- **Other systems:** unpack the `.zip` and put `rclone` on your `PATH`.
+- **Docker:** `ghcr.io/viktorsbaikers/rclone-enchanced:latest`.
+
+The image tag `:main` is the current state of the branch `main`. To publish a
+version, create a release with a new tag such as `v1.0.0` on the branch `main`;
+the files and the image follow after the tests.
+
+`rclone version --check` shows whether this fork has a newer release.
+`rclone selfupdate` does not install anything here, because it would replace
+the fork with the original rclone.
 
 ## Storage providers
 
