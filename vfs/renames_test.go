@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -606,6 +607,44 @@ func TestCreateBeforeDirRename(t *testing.T) {
 	view, remote := everyFile(t, v)
 	assert.Equal(t, want, view)
 	assert.Equal(t, want, remote)
+}
+
+// A new file that was not opened, or could not be, is not in its directory. One that
+// was removed before stays so.
+func TestCreateWithoutOpen(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	putRemote(t, r, "a/other", "other")
+	node, err := v.Stat("a")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	alone := func() {
+		t.Helper()
+		for range 2 {
+			nodes, err := dir.ReadDirAll()
+			require.NoError(t, err)
+			require.Len(t, nodes, 1)
+			_, err = dir.Stat("f")
+			require.ErrorIs(t, err, ENOENT)
+			v.root.ForgetAll()
+		}
+	}
+	file, err := dir.Create("f", os.O_WRONLY|os.O_CREATE)
+	require.NoError(t, err)
+	alone()
+	inTheWay := filepath.Join(v.cache.Stats()["path"].(string), "a")
+	require.NoError(t, os.WriteFile(inTheWay, nil, 0600))
+	_, err = file.Open(os.O_WRONLY | os.O_CREATE)
+	require.Error(t, err)
+	require.NoError(t, os.Remove(inTheWay))
+	alone()
+	file, err = dir.Create("f", os.O_WRONLY|os.O_CREATE)
+	require.NoError(t, err)
+	require.NoError(t, file.Remove())
+	_, err = file.Open(os.O_WRONLY | os.O_CREATE)
+	require.ErrorIs(t, err, ESTALE)
+	alone()
+	_, remote := everyFile(t, v)
+	assert.Equal(t, map[string]string{"a/other": "other"}, remote)
 }
 
 // Directories change their names while files move between them, get changes and
