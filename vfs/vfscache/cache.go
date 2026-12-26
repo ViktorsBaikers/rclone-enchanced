@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,11 +35,15 @@ import (
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
-// NB as Cache and Item are tightly linked it is necessary to have a
-// total lock ordering between them. So Cache.mu must always be
-// taken before Item.mu to avoid deadlocks.
+// The order of the locks, for all of vfs and vfscache:
 //
-// Cache may call into Item but care is needed if Item calls Cache
+//	Dir.mu, File.mu, Cache.mu, Item.mu
+//	downloaders.mu, Item.mu
+//	writeback.mu, Item.mu
+//
+// Only who holds Cache.mu may hold the locks of two items. So nobody who holds an
+// Item.mu waits for another Item.mu or for Cache.mu, and with Cache.mu held it is
+// safe to wait for any Item.mu. preservedMu, pausedMu and syncMu come last.
 
 // FIXME need to purge cache nodes which don't have backing files and aren't dirty
 // these may get created by the VFS layer or may be orphans from reload()
@@ -804,10 +807,32 @@ func (c *Cache) DirtyItem(name string) (item *Item) {
 
 // items returns all items. Their locks can then be taken without the one of the
 // cache.
-func (c *Cache) items() Items {
+func (c *Cache) items() []*Item {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Collect(maps.Values(c.item))
+}
+
+// oldestFirst returns the items that keep does not hold back, by their time of
+// access. It calls keep with the item mutex locked.
+func (c *Cache) oldestFirst(keep func(item *Item) bool) (items []*Item) {
+	type accessed struct {
+		item  *Item
+		atime time.Time
+	}
+	var found []accessed
+	for _, item := range c.items() {
+		item.mu.Lock()
+		if !keep(item) {
+			found = append(found, accessed{item, item.info.ATime})
+		}
+		item.mu.Unlock()
+	}
+	slices.SortFunc(found, func(a, b accessed) int { return a.atime.Compare(b.atime) })
+	for _, f := range found {
+		items = append(items, f.item)
+	}
+	return items
 }
 
 // _tryLock locks an item for the cleaner, unless it is busy or not in the cache
@@ -2039,16 +2064,7 @@ func (c *Cache) purgeClean() {
 		return
 	}
 
-	var items Items
-
-	// Make a slice of clean cache files
-	for _, item := range c.items() {
-		if !item.IsDirty() {
-			items = append(items, item)
-		}
-	}
-
-	sort.Sort(items)
+	items := c.oldestFirst(func(item *Item) bool { return item.info.Dirty })
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2164,16 +2180,7 @@ func (c *Cache) purgeOverQuota() {
 		return
 	}
 
-	var items Items
-
-	// Make a slice of unused files
-	for _, item := range c.items() {
-		if !item.inUse() {
-			items = append(items, item)
-		}
-	}
-
-	sort.Sort(items)
+	items := c.oldestFirst(func(item *Item) bool { return item.opens != 0 || item.info.Dirty })
 
 	c.mu.Lock()
 	defer c.mu.Unlock()

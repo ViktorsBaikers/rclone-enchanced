@@ -30,11 +30,8 @@ import (
 	"github.com/shirou/gopsutil/v4/host"
 )
 
-// NB as Cache and Item are tightly linked it is necessary to have a
-// total lock ordering between them. So Cache.mu must always be
-// taken before Item.mu to avoid deadlocks.
-//
-// Cache may call into Item but care is needed if Item calls Cache
+// NB the order of the locks is at the top of cache.go. Care is needed if Item
+// calls Cache.
 //
 // A lot of the Cache methods do not require locking, these include
 //
@@ -177,9 +174,6 @@ type savedState struct {
 	Dirty   bool
 }
 
-// Items are a slice of *Item ordered by ATime
-type Items []*Item
-
 // ResetResult reports the actual action taken in the Reset function and reason
 type ResetResult int
 
@@ -197,22 +191,6 @@ const (
 func (rr ResetResult) String() string {
 	return [...]string{"Dirty item skipped", "In-access item skipped", "Empty item skipped",
 		"Grace period item skipped", "Not-in-use item removed", "Item reset failed", "Item reset completed"}[rr]
-}
-
-func (v Items) Len() int      { return len(v) }
-func (v Items) Swap(i, j int) { v[i], v[j] = v[j], v[i] }
-func (v Items) Less(i, j int) bool {
-	if i == j {
-		return false
-	}
-	iItem := v[i]
-	jItem := v[j]
-	iItem.mu.Lock()
-	defer iItem.mu.Unlock()
-	jItem.mu.Lock()
-	defer jItem.mu.Unlock()
-
-	return iItem.info.ATime.Before(jItem.info.ATime)
 }
 
 // clean the item after its cache file has been deleted
