@@ -922,3 +922,24 @@ func TestChangeAfterUploadWithLostAnswer(t *testing.T) {
 		})
 	}
 }
+
+// A remote that is away at the start does not hide the files that wait for their upload.
+func TestPendingFileIsListedAfterAnOutageAtTheStart(t *testing.T) {
+	_, f, v := newHookVFS(t)
+	require.NoError(t, v.MkdirAll("folder", 0o777))
+	mustWrite(t, v, "folder/file", os.O_CREATE|os.O_WRONLY, "not uploaded")
+	var back atomic.Bool
+	f.hook = func(context.Context, string, string) error {
+		if back.Load() {
+			return nil
+		}
+		return awayError(true)
+	}
+	v = restartVFS(t, v)
+	back.Store(true)
+	require.Eventually(t, func() bool {
+		_, err := v.Stat("folder/file")
+		return err == nil
+	}, 20*time.Second, 50*time.Millisecond)
+	require.Equal(t, "not uploaded", mustRead(t, v, "folder/file"))
+}
