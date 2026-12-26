@@ -2633,7 +2633,11 @@ func (item *Item) _unlink() (wasWriting bool) {
 func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed bool, spaceFreed int64) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
+	return item._removeNotInUse(maxAge, emptyOnly)
+}
 
+// _removeNotInUse is RemoveNotInUse with the lock held.
+func (item *Item) _removeNotInUse(maxAge time.Duration, emptyOnly bool) (removed bool, spaceFreed int64) {
 	spaceFreed = 0
 	removed = false
 
@@ -2671,7 +2675,11 @@ func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed 
 func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
+	return item._reset()
+}
 
+// _reset is Reset with the lock held. It is released meanwhile.
+func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 	if item.unlinked || item.admissionChanging {
 		return SkippedEmpty, 0, nil // the path belongs to another item or is about to
 	}
