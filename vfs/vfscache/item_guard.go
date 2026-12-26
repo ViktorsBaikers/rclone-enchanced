@@ -879,12 +879,12 @@ func (item *Item) _beginWrite() (bool, error) {
 		return false, nil
 	}
 	item.admissionChanging = true
-	done := item.storeDone
+	done, id := item.storeDone, item.writeBackID
 	if item.storeCancel != nil {
 		item.storeCancel()
 	}
 	item.mu.Unlock()
-	item.c.writeback.Remove(item.writeBackID)
+	item.c.writeback.Remove(id)
 	if done != nil {
 		<-done
 	}
