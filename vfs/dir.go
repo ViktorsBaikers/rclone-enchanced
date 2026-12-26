@@ -766,7 +766,7 @@ func (d *Dir) list(read *dirRead) {
 
 // _mergeRead merges the answer to read into d.items. Call with d.mu held.
 func (d *Dir) _mergeRead(read *dirRead, entries fs.DirEntries, err error) error {
-	if errors.Is(err, fs.ErrorDirNotFound) && d.isMoving() {
+	if (errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, os.ErrNotExist)) && d.isMoving() || err != nil && d.path != read.path {
 		return errDirReadInvalidated // it has another name there already
 	} else if errors.Is(err, fs.ErrorDirNotFound) && !d.seen {
 		// We treat directory not found as empty because we
@@ -1083,10 +1083,8 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		d.items[name] = node
 	}
 	if d.isMoving() { // the local backend leaves out what it doesn't find any more
-		for name, node := range d.items {
-			if node.IsDir() {
-				mv[name] = struct{}{}
-			}
+		for name := range d.items {
+			mv[name] = struct{}{}
 		}
 	}
 	mv.end(d)

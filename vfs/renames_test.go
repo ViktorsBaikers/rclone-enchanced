@@ -312,6 +312,32 @@ func TestOpenBeforeCacheRename(t *testing.T) {
 	assert.Equal(t, want, remote)
 }
 
+// A listing during the rename of a directory finds only some of the files, or the
+// directory can't be read any more. The files are still found.
+func TestStatDuringDirRename(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	node, err := v.Stat("a")
+	require.NoError(t, err)
+	a := node.(*Dir)
+	_, err = a.Stat("f")
+	require.NoError(t, err)
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "dirmoved" {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			assert.NoError(t, a._readDirFromEntries(nil, nil, time.Now(), 0))
+			assert.Contains(t, a.items, "f")
+			read := &dirRead{path: a.path, done: make(chan struct{})}
+			assert.ErrorIs(t, a._mergeRead(read, nil, fmt.Errorf("failed to open directory: %w", os.ErrNotExist)), errDirReadInvalidated)
+		}
+		return nil
+	}
+	require.NoError(t, v.Rename("a", "b"))
+	_, err = v.Stat("b/f")
+	require.NoError(t, err)
+}
+
 // A file that is still written gets its new name on the remote when that ends. By
 // then its directory can have another one.
 func TestDelayedRenameAfterDirRename(t *testing.T) {
