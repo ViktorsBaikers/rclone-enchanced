@@ -5,6 +5,7 @@
 package log
 
 import (
+	"fmt"
 	"log/slog"
 
 	"github.com/coreos/go-systemd/v22/journal"
@@ -16,9 +17,13 @@ func startSystemdLog(handler *OutputHandler) bool {
 	handler.clearFormatFlags(logFormatDate | logFormatTime | logFormatMicroseconds | logFormatUTC | logFormatLongFile | logFormatShortFile | logFormatPid)
 	handler.setFormatFlags(logFormatNoLevel)
 	handler.SetOutput(func(level slog.Level, text string) {
-		_ = journal.Print(slogLevelToSystemdPriority(level), "%-6s: %s", level, text)
+		_ = journal.Send(systemdMessage(level, text), slogLevelToSystemdPriority(level), nil)
 	})
 	return true
+}
+
+func systemdMessage(level slog.Level, text string) string {
+	return fmt.Sprintf("%-6s: %s", slogLevelToString(level), text)
 }
 
 var slogLevelToSystemdPrefix = map[slog.Level]journal.Priority{

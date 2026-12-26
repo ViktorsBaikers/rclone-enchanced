@@ -51,13 +51,17 @@ TelDrive backend, on one Linux machine. The fork was tested with builds from 24 
 | Files damaged when others open them while they are written | 20 of 25 | 0 of 25 |
 | Upload delay of 30 s, with a restart every 10 s | not sent in 12 starts | sent after 30 s in total |
 | Another film starts while 16 lost files are being read | 0 of 6 runs | 6 of 6 runs |
-| One reader at full speed over Telegram, 16 bots, median | 65 and 74 MB/s | 191 MB/s |
+| One reader at full speed over Telegram, 16 bots, median | 65 and 74 MB/s | 157 MB/s with teldrive-enchanced 1.0.1 [^speed] |
 
 The fork did better in eight of the ten tests and tgdrive's version in one. The
 100 KB test shows no clear difference. The last two rows also depend on the
 server: the first column used TelDrive 2.0.20, the second teldrive-enchanced.
 
 A lost file is one whose message no longer exists in Telegram.
+
+[^speed]: One minute, with rclone-enchanced 1.0.0. Server 1.0.1 sends fewer requests
+    through each bot than 1.0.0, so that Telegram refuses none. With server 1.0.0 the
+    same read reached 191 MB/s in an earlier test and 118 MB/s on the day of this one.
 
 ### Differences in behaviour
 
