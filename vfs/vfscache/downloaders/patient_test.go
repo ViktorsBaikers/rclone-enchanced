@@ -41,7 +41,7 @@ func TestReadWaitsForAWorkingServer(t *testing.T) {
 		here     time.Duration // the server has the bytes from then on
 		first    bool          // only the first connections are silent
 		half     bool          // some bytes come before that
-		refuse   bool          // the server answers with an error every 5 s
+		refuse   bool          // the server answers with an error every 10 s, too seldom for the limit of errors
 		works    func(ctx context.Context, err error) bool
 		min, max time.Duration
 		ok       bool
@@ -77,8 +77,12 @@ func TestReadWaitsForAWorkingServer(t *testing.T) {
 					src.open = func(ctx context.Context, start int64, in io.Reader) (io.ReadCloser, error) {
 						opened := time.Now()
 						if test.refuse {
-							time.Sleep(5 * time.Second)
-							return nil, refused
+							select {
+							case <-time.After(10 * time.Second):
+								return nil, refused
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
 						}
 						late := readerFunc(func(p []byte) (int, error) {
 							wait := time.Until(began.Add(test.here))
