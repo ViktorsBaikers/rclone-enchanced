@@ -105,6 +105,28 @@ func TestSyncStoreCompletesAndReportsObject(t *testing.T) {
 	checkObject(t, r, "part.txt", "ABCDE56789")
 }
 
+// An upload first gets the rest of the file from the remote. A pause that begins
+// meanwhile, as for a rename of the directory, stops it all the same.
+func TestPauseWhileStoreCompletes(t *testing.T) {
+	r, c, f := newGatedCache(t)
+	ctx := context.Background()
+	r.WriteObject(ctx, "part.txt", "0123456789", time.Now())
+	obj, err := f.NewObject(ctx, "part.txt")
+	require.NoError(t, err)
+	writeDirtyEntry(t, c, "part.txt", "ABCDE", 10, 5, fs.Fingerprint(ctx, obj, vfscommon.Opt.FastFingerprint))
+	item, _ := c.get("part.txt")
+	stored := make(chan error, 1)
+	go func() { stored <- item.store(ctx, nil) }()
+	<-f.opening
+	pause := c.PauseUploads("part.txt")
+	close(f.gate)
+	require.Error(t, <-stored)
+	checkObject(t, r, "part.txt", "0123456789")
+	pause.Resume()
+	require.NoError(t, item.store(ctx, nil))
+	checkObject(t, r, "part.txt", "ABCDE56789")
+}
+
 type committedConflict struct{}
 
 func (committedConflict) Error() string        { return "committed conflict" }

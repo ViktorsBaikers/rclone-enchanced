@@ -1612,6 +1612,8 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 	if err := item._completeFromRemote(ctx); err != nil {
 		return err
+	} else if err := current(); err != nil { // a rename that began meanwhile found no upload to stop
+		return err
 	}
 	if item.guardActive {
 		if !item.mutationUncertain && item.guardHeld != "" && item.info.GuardHold == "" {
