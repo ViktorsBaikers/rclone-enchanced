@@ -32,6 +32,7 @@ The fork counts its own versions, starting with 1.0.0, which contains rclone
 
 - **Debian and Ubuntu:** download the `.deb`, then `sudo dpkg -i rclone-*.deb`.
 - **Other systems:** unpack the `.zip` and put `rclone` on your `PATH`.
+  The macOS files are built without `rclone mount`; use `rclone nfsmount` there.
 - **Docker:** `ghcr.io/viktorsbaikers/rclone-enchanced:latest`.
 
 The image tag `:main` is the current state of the branch `main`. To publish a

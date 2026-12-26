@@ -48,24 +48,19 @@ jobs:
   build:
     name: Build ${{ matrix.name }}
     needs: version
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux
-            os: ubuntu-latest
             flags: -include ^(linux/amd64|linux/arm64|linux/arm-v7)$
           - name: windows
-            os: ubuntu-latest
             flags: -include ^windows/(amd64|arm64)$ -buildmode exe
-          - name: mac_amd64
-            os: macos-latest
-            flags: -include ^darwin/amd64$ -cgo -macos-arch x86_64 -cgo-cflags=-I/usr/local/include -cgo-ldflags=-L/usr/local/lib
-          - name: mac_arm64
-            os: macos-latest
-            flags: -include ^darwin/arm64$ -cgo -macos-arch arm64 -cgo-cflags=-I/usr/local/include -cgo-ldflags=-L/usr/local/lib
+          # Built here without cgo, because a macOS runner is often not to be had. rclone mount needs cgo there.
+          - name: macos
+            flags: -include ^darwin/
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,10 +72,6 @@ jobs:
         with:
           go-version: '1.27.5'
           cache: false
-
-      - name: Install macFUSE
-        if: runner.os == 'macOS'
-        run: brew install --cask macfuse
 
       - name: Install the packager for deb and rpm
         if: matrix.name == 'linux'
