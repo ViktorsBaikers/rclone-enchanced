@@ -1583,8 +1583,8 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) error {
 func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
 
-	if item.unlinked {
-		return nil // the changes went with the name
+	if item.unlinked || !item.info.Dirty {
+		return nil // the changes went with the name, or another upload that waited too has sent them
 	}
 	generation := item.info.UploadGeneration
 	var epoch uint64
@@ -1600,9 +1600,6 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 	if err := current(); err != nil {
 		return err
 	}
-	if item.storeCancel != nil {
-		return errors.New("vfs cache: writeback already active")
-	}
 	found, err := item._compareWithRemote(ctx)
 	if err == nil {
 		err = current()
@@ -1614,6 +1611,11 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		return err
 	} else if err := current(); err != nil { // a rename that began meanwhile found no upload to stop
 		return err
+	}
+	if item.storeCancel != nil {
+		return errors.New("vfs cache: writeback already active")
+	} else if !item.info.Dirty {
+		return nil
 	}
 	if item.guardActive {
 		if !item.mutationUncertain && item.guardHeld != "" && item.info.GuardHold == "" {
@@ -2138,7 +2140,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 			storeErr = item._store(item.c.ctx, storeFn)
 			checkErr(storeErr)
 		}
-		if !syncWriteBack || storeErr != nil && !item.unlinked { // or nobody would send it before the next change
+		if !syncWriteBack || storeErr != nil && !item.unlinked && item.opens == 0 { // or nobody would send it before the next close
 			// asynchronous writeback
 			item.c.writeback.SetID(&item.writeBackID)
 			id, name, size, modified := item.writeBackID, item.name, item.info.Size, item.modified

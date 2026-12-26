@@ -127,6 +127,23 @@ func TestPauseWhileStoreCompletes(t *testing.T) {
 	checkObject(t, r, "part.txt", "ABCDE56789")
 }
 
+// The queue and a close can both wait for the end of the same rename. The second
+// upload would be of a clean file, which the next rename does not stop.
+func TestStoreSendsChangesOnce(t *testing.T) {
+	f := &lookupOutageFs{}
+	_, c := newWrappedCache(t, func(inner fs.Fs) fs.Fs { f.Fs = inner; return f }, time.Hour)
+	item, _ := c.get("file")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("new"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	for range 2 {
+		require.NoError(t, item.store(context.Background(), nil))
+	}
+	_, puts := f.counts()
+	assert.Equal(t, 1, puts)
+}
+
 type committedConflict struct{}
 
 func (committedConflict) Error() string        { return "committed conflict" }
