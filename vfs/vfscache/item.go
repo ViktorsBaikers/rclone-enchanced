@@ -2132,10 +2132,13 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 			delay = fs.Duration(max(time.Until(item._writeBackExpiry()), 0).Round(time.Second))
 		}
 		fs.Infof(item.name, "vfs cache: queuing for upload in %v", delay)
+		var storeErr error
 		if syncWriteBack {
 			// do synchronous writeback
-			checkErr(item._store(item.c.ctx, storeFn))
-		} else {
+			storeErr = item._store(item.c.ctx, storeFn)
+			checkErr(storeErr)
+		}
+		if !syncWriteBack || storeErr != nil && !item.unlinked { // or nobody would send it before the next change
 			// asynchronous writeback
 			item.c.writeback.SetID(&item.writeBackID)
 			id, name, size, modified := item.writeBackID, item.name, item.info.Size, item.modified

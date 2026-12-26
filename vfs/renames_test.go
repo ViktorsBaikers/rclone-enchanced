@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,6 +337,30 @@ func TestStatDuringDirRename(t *testing.T) {
 	require.NoError(t, v.Rename("a", "b"))
 	_, err = v.Stat("b/f")
 	require.NoError(t, err)
+}
+
+// A close that can't upload the changes at once reports that. They are sent later.
+func TestCloseQueuesFailedUpload(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	v.Opt.WriteBack = 0 // the cache has these options too
+	putRemote(t, r, "a/f", "0123456789")
+	refused := errors.New("refused")
+	var puts atomic.Int32
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "put" && puts.Add(1) == 1 {
+			return refused
+		}
+		return nil
+	}
+	h, err := v.OpenFile("a/f", os.O_WRONLY|os.O_TRUNC, 0o600)
+	require.NoError(t, err)
+	_, err = h.Write([]byte("new"))
+	require.NoError(t, err)
+	require.ErrorIs(t, h.Close(), refused)
+	uploadNow(t, v)
+	b, err := os.ReadFile(path.Join(r.FremoteName, "a/f")) // a close of the file would send it too
+	require.NoError(t, err)
+	assert.Equal(t, "new", string(b))
 }
 
 // A file that is still written gets its new name on the remote when that ends. By
