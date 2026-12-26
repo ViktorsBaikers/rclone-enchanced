@@ -719,7 +719,7 @@ func (f *File) SetModTime(modTime time.Time) error {
 	} else if opt.ReadOnly {
 		return EROFS
 	}
-	defer f.VFS().keepPath(f.CachePath)()
+	defer f.VFS().keepPath(f.Path)()
 	if err := f.refresh(); err != nil {
 		return err
 	}
@@ -829,7 +829,7 @@ func (f *File) applyPendingModTime(opened bool) error {
 	if !pending {
 		return nil
 	}
-	defer f.VFS().keepPath(f.CachePath)()
+	defer f.VFS().keepPath(f.Path)()
 	if err := f.refresh(); err != nil {
 		return err
 	}
@@ -1061,7 +1061,16 @@ func (f *File) Remove() (err error) {
 		return EROFS
 	}
 
-	defer d.vfs.keepPath(f.CachePath)()
+	defer d.vfs.keepPath(f.Path)()
+	return f.remove()
+}
+
+// remove is Remove. Call while its path is kept.
+func (f *File) remove() (err error) {
+	f.mu.RLock()
+	d := f.d
+	f.mu.RUnlock()
+
 	if err := f.refresh(); err != nil {
 		return err
 	}

@@ -1582,6 +1582,7 @@ func (d *Dir) RemoveName(name string, isDir bool) error {
 		return EROFS
 	}
 	// fs.Debugf(path, "Dir.Remove")
+	defer d.vfs.keepPath(func() string { return path.Join(d.Path(), name) })()
 	node, err := d.stat(name)
 	if err != nil {
 		fs.Errorf(d, "Dir.Remove error: %v", err)
@@ -1597,7 +1598,10 @@ func (d *Dir) RemoveName(name string, isDir bool) error {
 		fs.Errorf(d, "Dir.Remove failed to set modtime on parent dir: %v", err)
 		return err
 	}
-	return node.Remove()
+	if dir, ok := node.(*Dir); ok {
+		return dir.remove()
+	}
+	return node.(*File).remove()
 }
 
 // expect keeps leaf, which a rename will give to an entry, out of listings until

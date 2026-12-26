@@ -554,6 +554,33 @@ func TestMkdirDuringDirRename(t *testing.T) {
 	}
 }
 
+// A remove by name finds the file also if its directory was never listed before and
+// one above moves.
+func TestRemoveNameDuringDirRename(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "t/s/f", "f")
+	putRemote(t, r, "t/s/other", "other")
+	node, err := v.Stat("t/s")
+	require.NoError(t, err)
+	removed := make(chan error, 1)
+	f.hook = func(ctx context.Context, op, remote string) error {
+		switch {
+		case op == "dirmoved":
+			go func() { removed <- node.(*Dir).RemoveName("f", false) }()
+			time.Sleep(20 * time.Millisecond)
+		case op == "list" && remote == "t/s":
+			// The local backend leaves out what moves while it lists.
+			return r.Fremote.Mkdir(ctx, remote)
+		}
+		return nil
+	}
+	require.NoError(t, v.Rename("t", "d"))
+	require.NoError(t, <-removed)
+	view, remote := everyFile(t, v)
+	assert.Equal(t, map[string]string{"d/s/other": "other"}, remote)
+	assert.Equal(t, remote, view)
+}
+
 // A new file is not in its directory before it is open. A rename of the directory
 // before that takes it along, or its data stays under the old name.
 func TestCreateBeforeDirRename(t *testing.T) {
