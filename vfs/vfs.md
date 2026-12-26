@@ -115,6 +115,22 @@ it, and each start logs an error which says how to get it uploaded: copy it
 again, or if it is complete, copy it to another name and move that over it.
 Deleting it in the mount also deletes the file with this name on the remote.
 
+A file or folder with changes that are not uploaded yet moves on the remote first
+and then in the cache. Rclone checks before whether the cache can follow. If it
+cannot, for example because its disk is full, the program gets an error and
+nothing has moved. If the cache fails after the move all the same, the program
+gets an error too, but then the rename is half done:
+
+- The files with changes are still there under the old name, with all their
+  contents, and are uploaded with that name. For a folder rclone makes the old
+  folder again for them.
+- The new name has what was on the remote before the changes. A file that had the
+  new name before is already replaced.
+
+To finish it, move the files with the old name over those with the new name. Do
+not delete those before: a changed file can still need parts of them that are not
+in the cache.
+
 If using `--vfs-cache-max-size` or `--vfs-cache-min-free-space` note
 that the cache may exceed these quotas for two reasons. Firstly
 because it is only checked every `--vfs-cache-poll-interval`. Secondly
