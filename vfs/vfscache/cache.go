@@ -653,9 +653,11 @@ func (c *Cache) _makeRoom(name string) (released bool) {
 			item.endGrace()
 			c.mu.Lock()
 		}
-		if c.item[item.GetName()] == item {
-			c.removeNotInUse(item, 0, false)
+		item.mu.Lock() // nobody looks again later, so this waits for a busy item
+		if c.item[item.name] == item {
+			c._removeNotInUse(item, 0, false)
 		}
+		item.mu.Unlock()
 	}
 	if err == nil && fi.IsDir() {
 		c.purgeEmptyDirs(name, false)
@@ -1984,6 +1986,13 @@ func (c *Cache) removeNotInUse(item *Item, maxAge time.Duration, emptyOnly bool)
 		return // the next run looks again
 	}
 	defer item.mu.Unlock()
+	c._removeNotInUse(item, maxAge, emptyOnly)
+}
+
+// _removeNotInUse is removeNotInUse for an item that is in the cache.
+//
+// call with cache mutex and item mutex locked
+func (c *Cache) _removeNotInUse(item *Item, maxAge time.Duration, emptyOnly bool) {
 	removed, spaceFreed := item._removeNotInUse(maxAge, emptyOnly)
 	// The item space might be freed even if we get an error after the cache file is removed
 	// The item will not be removed or reset the cache data is dirty (DataDirty)
