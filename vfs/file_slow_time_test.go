@@ -3,6 +3,7 @@ package vfs
 import (
 	"context"
 	"errors"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -136,4 +137,28 @@ func TestDirEntryDuringListing(t *testing.T) {
 		}
 		<-done
 	})
+}
+
+// The upload takes the time from the cache. One that was set before the last write is
+// not set at the end, which cancelled the upload that was done and queued it again.
+func TestSetModTimeBeforeWriteAndUpload(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	writeString(t, v, "f", "old")
+	node, err := v.Stat("f")
+	require.NoError(t, err)
+	require.NoError(t, node.SetModTime(t1))
+	h, err := node.Open(os.O_WRONLY | os.O_TRUNC)
+	require.NoError(t, err)
+	_, err = h.Write([]byte("new"))
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	uploadNow(t, v)
+	o, err := r.Fremote.NewObject(t.Context(), "f")
+	require.NoError(t, err)
+	require.False(t, o.ModTime(t.Context()).Equal(t1))
+	require.True(t, node.ModTime().Equal(o.ModTime(t.Context())))
+	require.NoError(t, node.SetModTime(t1))
+	o, err = r.Fremote.NewObject(t.Context(), "f")
+	require.NoError(t, err)
+	require.True(t, o.ModTime(t.Context()).Equal(t1))
 }

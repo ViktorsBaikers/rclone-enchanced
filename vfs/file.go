@@ -861,6 +861,9 @@ func (f *File) setObject(o fs.Object) {
 	defer f.mu.Unlock()
 	f.o = o
 	f._setIsLink()
+	if cache := f.d.vfs.cache; cache != nil && cache.DirtyItem(f._cachePath()) != nil {
+		f.pendingModTime = time.Time{} // the upload had the time of the cache, which can be that of a later write
+	}
 	_ = f._applyPendingModTime()
 }
 
