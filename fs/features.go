@@ -630,8 +630,9 @@ type ScopedChangeNotifier interface {
 
 // CacheStatus says what waits for its upload in the VFS cache of a remote.
 type CacheStatus struct {
-	TotalBytes, FreeBytes int64 // of the disk with the cache, 0 if not known
-	UsedBytes             int64 // by the cache
+	Dir                   string // with the data of this cache, only to tell it from others
+	TotalBytes, FreeBytes int64  // of the disk with the cache, 0 if not known
+	UsedBytes             int64  // by the cache
 	WaitingFiles          int
 	WaitingBytes          int64
 	Files                 []WaitingFile // uploading first, then the next one due first; can be fewer than WaitingFiles

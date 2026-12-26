@@ -858,6 +858,7 @@ func TestCacheStatus(t *testing.T) {
 		}
 	}
 	status := c.Status(500)
+	assert.Equal(t, c.root, status.Dir)
 	assert.Equal(t, 600, status.WaitingFiles)
 	assert.Equal(t, int64(600*599/2), status.WaitingBytes)
 	require.Len(t, status.Files, 500)

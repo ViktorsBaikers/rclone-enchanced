@@ -318,7 +318,7 @@ func (c *Cache) Changed() <-chan struct{} {
 // with at most maxFiles of its files.
 func (c *Cache) Status(maxFiles int) fs.CacheStatus {
 	queue := c.writeback.Queue()
-	status := fs.CacheStatus{WaitingFiles: len(queue)}
+	status := fs.CacheStatus{Dir: c.root, WaitingFiles: len(queue)}
 	for i := range queue {
 		status.WaitingBytes += queue[i].Size
 	}

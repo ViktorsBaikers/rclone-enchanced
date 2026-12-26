@@ -19,6 +19,7 @@ import (
 	"github.com/rclone/rclone/backend/crypt"
 	"github.com/rclone/rclone/backend/teldrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/lib/encoder"
@@ -132,8 +133,38 @@ func TestCacheStatusOfMount(t *testing.T) {
 		method, path, _ := strings.Cut(p, " ")
 		assert.Equal(t, http.MethodPut, method)
 		assert.Regexp(t, cacheStatusPath, path)
-		assert.Equal(t, s.paths[0], p, "one ID for each start")
+		assert.Equal(t, s.paths[0], p, "one ID for each mount")
 	}
+}
+
+// The page shows one entry for each ID.
+func TestCacheStatusClient(t *testing.T) {
+	logs := b3CaptureLogs(t)
+	s := newReportServer(t)
+	s.put("films", 0, nil)
+	client := func(root string) string {
+		s.mu.Lock()
+		s.paths, s.bodies = nil, nil
+		s.mu.Unlock()
+		v := reportMount(t, s.plain(wrapContext(t), root, false), time.Hour)
+		body := s.waitReport(t, func(api.CacheStatus) bool { return true })
+		v.Shutdown()
+		assert.NotContains(t, body, config.GetCacheDir())
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.paths[0]
+	}
+	old := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { _ = config.SetCacheDir(old) })
+	first := client("")
+	assert.Equal(t, first, client(""), "after a restart")
+	assert.NotEqual(t, first, client("films"), "another mount")
+	assert.NotContains(t, logs.String(), config.GetCacheDir())
+
+	assert.Equal(t, "bf785fcba70f36ae76bea3b96c2535de", cacheStatusClient("host", "/cache/vfs/teldrive"))
+	assert.NotEqual(t, cacheStatusClient("host", "/cache"), cacheStatusClient("other", "/cache"))
+	assert.NotEqual(t, cacheStatusClient("", "/cache"), cacheStatusClient("", "/cache"), "it can be another computer")
 }
 
 func TestCacheStatusOldServer(t *testing.T) {

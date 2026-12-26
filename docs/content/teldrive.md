@@ -140,6 +140,12 @@ goes only to `api_host`, every 15 seconds while files wait, soon after a change
 of the queue, and otherwise each minute. rclone asks a server that does not know
 these reports again after an hour. `--disable ReportCacheStatus` turns them off.
 
+Each mount has an ID there, a checksum of the name of the computer and the cache
+directory of the mount, which itself is not sent. So after a restart the web
+interface goes on with the same entry. If the computer has no name, or a new one
+as a container can, each start makes a new entry, and the old one ends after a
+short time.
+
 A remote that wraps TelDrive, such as crypt, does not report: the server would
 get names that it must not know or cannot find.
 
@@ -678,7 +684,9 @@ file with this name, that is deleted too.
 Two other kinds of files also wait in the cache. Their errors name the way out:
 
 - the remote has another file with this name: rename this one or delete the
-  other one on the remote, and then restart rclone;
+  other one on the remote. rclone looks again every 5 minutes and then uploads
+  this one, without a restart. If a program writes this one again, it replaces
+  the other one;
 - data whose metadata can not be read, see above.
 
 ## Limitations

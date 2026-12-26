@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -35,16 +36,17 @@ func (f *Fs) ReportCacheStatus(ctx context.Context, status func(maxFiles int) fs
 }
 
 func (f *Fs) reportCacheStatus(ctx context.Context, status func(maxFiles int) fs.CacheStatus, changed <-chan struct{}) {
-	id := make([]byte, 16)
-	_, _ = rand.Read(id) // never fails
-	client := hex.EncodeToString(id)
-	accepted := false
+	client, accepted := "", false
 	for ctx.Err() == nil {
 		select {
 		case <-changed: // this report has it
 		default:
 		}
 		current := status(cacheStatusFiles)
+		if client == "" {
+			host, _ := os.Hostname()
+			client = cacheStatusClient(host, current.Dir)
+		}
 		code := f.sendCacheStatus(ctx, client, current)
 		sent := time.Now()
 		pause, wake := cacheStatusIdle, changed
@@ -77,6 +79,17 @@ func (f *Fs) reportCacheStatus(ctx context.Context, status func(maxFiles int) fs
 		}
 		timer.Stop()
 	}
+}
+
+// cacheStatusClient returns the ID of the cache in dir. It is the same after a
+// restart, so that the new report replaces the old one. Without the name of the
+// host another computer can have the same dir, so then it is a random one.
+func cacheStatusClient(host, dir string) string {
+	id := sha256.Sum256([]byte(host + "\x00" + dir))
+	if host == "" {
+		_, _ = rand.Read(id[:]) // never fails
+	}
+	return hex.EncodeToString(id[:16])
 }
 
 // sendCacheStatus returns the HTTP status of the answer, or 0 without one.
