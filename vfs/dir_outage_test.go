@@ -107,6 +107,61 @@ func TestListingOutlastsOutage(t *testing.T) {
 	}
 }
 
+// A program that opens, makes or renames a file gets an error from the lookup, so
+// with TelDrive that waits too, but only for a server that is away.
+func TestLookupOutlastsOutage(t *testing.T) {
+	stat := func(ctx context.Context, dir *Dir) (time.Duration, error) {
+		start := time.Now()
+		_, err := dir.StatContext(ctx, "film")
+		return time.Since(start), err
+	}
+	for _, away := range []error{awayError(true), syscall.ECONNREFUSED} {
+		inOutage(t, away, func(t *testing.T, f *awayFs, v *VFS, dir *Dir) {
+			v.lookupOutage = lookupOutage
+			var programs sync.WaitGroup
+			for i := range 20 {
+				time.Sleep(100 * time.Millisecond)
+				programs.Go(func() {
+					waited, err := stat(t.Context(), dir)
+					assert.NoError(t, err)
+					assert.InDelta(t, 42, waited.Seconds(), 5, i)
+				})
+			}
+			time.Sleep(38 * time.Second)
+			_, err := v.Stat("near/film")
+			require.NoError(t, err)
+			require.LessOrEqual(t, f.lists.Load(), int32(10), "programs share a request")
+			f.err.Store(nil)
+			programs.Wait()
+
+			dir.ForgetAll()
+			f.err.Store(&away)
+			waited, err := stat(t.Context(), dir)
+			require.ErrorIs(t, err, away)
+			require.InDelta(t, lookupOutage.Seconds(), waited.Seconds(), 5)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			waited, err = stat(ctx, dir)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, 30*time.Second, waited)
+
+			time.AfterFunc(20*time.Second, v.cancel)
+			waited, err = stat(t.Context(), dir)
+			require.Error(t, err)
+			require.Equal(t, 20*time.Second, waited, "end of the mount")
+		})
+	}
+	for _, answer := range []error{awayError(false), fs.ErrorPermissionDenied, errors.New("bad")} {
+		inOutage(t, answer, func(t *testing.T, f *awayFs, v *VFS, dir *Dir) {
+			v.lookupOutage = lookupOutage
+			waited, err := stat(t.Context(), dir)
+			require.ErrorIs(t, err, answer)
+			require.Equal(t, 4*time.Second, waited)
+		})
+	}
+}
+
 func TestListingWaitEnds(t *testing.T) {
 	t.Run("long outage", func(t *testing.T) {
 		inOutage(t, awayError(true), func(t *testing.T, f *awayFs, v *VFS, dir *Dir) {
@@ -199,6 +254,7 @@ func TestB3VFSListingProxy404(t *testing.T) {
 	require.NoError(t, err)
 	dir := node.(*Dir)
 
+	v.lookupOutage = 0 // for the error without a wait of a minute
 	proxy.Store(true)
 	_, err = v.Stat("a/b")
 	require.Error(t, err)
@@ -230,7 +286,11 @@ func TestB3VFSListingOutage(t *testing.T) {
 			c.fail(b3A, status)
 			back := time.AfterFunc(4*time.Second, func() { c.fail("", 0) })
 			defer back.Stop()
+			lookup := make(chan error, 1)
+			go func() { _, err := v.Stat("a/b"); lookup <- err }()
 			nodes, err := dir.(*Dir).ReadDirAll()
+			looked := <-lookup
+			require.Equal(t, waits, looked == nil, "lookup: %v", looked)
 			if waits {
 				require.NoError(t, err)
 				require.NotEmpty(t, nodes)

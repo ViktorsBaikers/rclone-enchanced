@@ -703,6 +703,7 @@ func TestB3VFSRereadFailure(t *testing.T) {
 			c.replace(b3VFSNestedRows(false)...)
 			f, streams := b3VFSBackend(t, "", c.serve)
 			v := b3VFSNew(t, f, vfscommon.CacheModeOff)
+			v.lookupOutage = 0 // for the error without a wait of a minute
 			s := b3VFSStart(t, streams)
 			s.send(t, b3VFSReady("replay", 10))
 			b3VFSID(t, v, "a/old-a", b3OldA)

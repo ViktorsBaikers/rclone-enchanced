@@ -198,6 +198,8 @@ type VFS struct {
 	renames          renames      // renames under way
 
 	dirReadWait func(time.Duration) // nil sleeps for real
+
+	lookupOutage time.Duration // how long a lookup waits for a server that is away
 }
 
 // Keep track of active VFS keyed on fs.ConfigString(f)
@@ -260,6 +262,7 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	features := vfs.f.Features()
 	if do := features.ScopedChangeNotify; do != nil {
 		vfs.namespace = &dirNamespace{listed: make(map[string]uint64), resets: make(chan struct{}, 1)}
+		vfs.lookupOutage = lookupOutage
 		vfs.pollChan = make(chan time.Duration)
 		do(vfs.ctx, vfs.namespace.invalidate, vfs.pollChan)
 		vfs.pollChan <- time.Duration(vfs.Opt.PollInterval)

@@ -1334,10 +1334,25 @@ func (d *Dir) cachedNode(relativePath string) Node {
 //
 // Stat need not to handle the names "." and "..".
 func (d *Dir) Stat(name string) (node Node, err error) {
+	return d.StatContext(d.vfs.ctx, name)
+}
+
+// StatContext is Stat for a caller that no longer waits for a server that is
+// away when ctx ends. The callers of stat do not wait, as they can hold up others.
+func (d *Dir) StatContext(ctx context.Context, name string) (node Node, err error) {
 	// fs.Debugf(path, "Dir.Stat")
+	start := time.Now()
 	node, err = d.stat(name)
+	if err != nil && d.vfs.lookupOutage > 0 && serverIsAway(err) {
+		d.mu.Lock()
+		err = d._outlast(ctx, err, start, d.vfs.lookupOutage)
+		d.mu.Unlock()
+		if err == nil {
+			node, err = d.stat(name)
+		}
+	}
 	if err != nil {
-		if err != ENOENT {
+		if err != ENOENT && ctx.Err() == nil {
 			fs.Errorf(d, "Dir.Stat error: %v", err)
 		}
 		return nil, err

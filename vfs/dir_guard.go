@@ -213,16 +213,25 @@ func (vfs *VFS) retryDirRead(attempt int, start time.Time, err error) bool {
 // the library.
 const listOutage = 2 * time.Minute
 
+// lookupOutage is the same for the lookup of a name. The kernel repeats one that
+// failed if it knew the name, so a program waits as long as for a listing.
+const lookupOutage = listOutage / 2
+
 // _readDirWait is _readDirRetry, which outlasts an outage of the server. The end
 // of ctx counts only after the first failure: a mount ends ctx for every signal
 // that the reader gets, and a reader may take that for the end of the folder.
 // Call with d.mu held; it is released while it waits.
 func (d *Dir) _readDirWait(ctx context.Context) error {
 	start := time.Now()
-	err := d._readDirRetry(d.vfs.ctx)
+	return d._outlast(ctx, d._readDirRetry(d.vfs.ctx), start, listOutage)
+}
+
+// _outlast repeats a read of the directory, which failed with err, until limit
+// after start if the server is away. Call with d.mu held, as _readDirWait.
+func (d *Dir) _outlast(ctx context.Context, err error, start time.Time, limit time.Duration) error {
 	away := err != nil && serverIsAway(err)
 	// After an outage the events of that time can cross several listings.
-	for away && err != nil && (serverIsAway(err) || dirReadInvalidated(err)) && time.Since(start) < listOutage {
+	for away && err != nil && (serverIsAway(err) || dirReadInvalidated(err)) && time.Since(start) < limit {
 		fs.Debugf(d.path, "Server is or was away, waiting to list the folder: %v", err)
 		d.mu.Unlock()
 		select {
