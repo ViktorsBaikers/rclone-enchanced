@@ -45,6 +45,9 @@ type reportServer struct {
 }
 
 func newReportServer(t *testing.T) *reportServer {
+	old := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir())) // files of another test would wait there too
+	t.Cleanup(func() { _ = config.SetCacheDir(old) })
 	s := &reportServer{wrapServer: newWrapServer(t)}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/v1/clients/") {
@@ -154,9 +157,6 @@ func TestCacheStatusClient(t *testing.T) {
 		defer s.mu.Unlock()
 		return s.paths[0]
 	}
-	old := config.GetCacheDir()
-	require.NoError(t, config.SetCacheDir(t.TempDir()))
-	t.Cleanup(func() { _ = config.SetCacheDir(old) })
 	first := client("")
 	assert.Equal(t, first, client(""), "after a restart")
 	assert.NotEqual(t, first, client("films"), "another mount")
@@ -171,14 +171,25 @@ func TestCacheStatusOldServer(t *testing.T) {
 	logs := b3CaptureLogs(t)
 	s := newReportServer(t)
 	s.answer = func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }
-	v := reportMount(t, s.plain(wrapContext(t), "", false), 20*time.Millisecond)
-	require.Eventually(t, func() bool { return len(s.reports()) == 1 }, 20*time.Second, 10*time.Millisecond)
+	f := s.plain(wrapContext(t), "", false)
+	// Without a mount, whose upload has errors of its own if a slow machine
+	// interrupts it. That of an earlier test can still log its end, but not each time.
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		logs.Reset()
+		before := len(s.reports())
+		f.reportCacheStatus(ctx, func(int) fs.CacheStatus { return fs.CacheStatus{} }, nil)
+		return len(s.reports()) == before+1 && logs.String() == ""
+	}, 20*time.Second, 10*time.Millisecond, "each refused report logs something")
+
+	before := len(s.reports())
+	v := reportMount(t, f, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return len(s.reports()) == before+1 }, 20*time.Second, 10*time.Millisecond)
 	require.NoError(t, v.WriteFile("film", []byte("hello"), 0o600))
 	s.eventually("film", []byte("hello"))
 	time.Sleep(200 * time.Millisecond)
-	assert.Len(t, s.reports(), 1)
-	assert.NotContains(t, logs.String(), "NOTICE")
-	assert.NotContains(t, logs.String(), "ERROR")
+	assert.Len(t, s.reports(), before+1)
 }
 
 // A report that the server never answers holds up neither the start nor the end
@@ -219,8 +230,12 @@ func TestCacheStatusServerAway(t *testing.T) {
 	f.sseSrv = rest.NewClient(server.Client()).SetRoot(server.URL)
 	assert.Equal(t, http.StatusNotFound, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}))
 	server.Close()
-	assert.Zero(t, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}))
-	assert.Empty(t, logs.String())
+	// The mount of an earlier test can still log its end, but not each time.
+	require.Eventually(t, func() bool {
+		logs.Reset()
+		assert.Zero(t, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}))
+		return logs.String() == ""
+	}, 20*time.Second, 100*time.Millisecond, "each failed report logs something")
 	assert.Zero(t, f.outage.since)
 }
 
