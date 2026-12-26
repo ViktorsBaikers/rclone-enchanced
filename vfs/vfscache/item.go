@@ -2250,7 +2250,7 @@ func (item *Item) reload(ctx context.Context) error {
 	}
 	if errors.Is(lookupErr, fs.ErrorObjectNotFound) {
 		item.mu.Lock()
-		if !item._isCutOff() && !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
+		if !item._isCutOff() && item.info.MovedTo == "" && !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
 			item._logIncomplete(ErrIncompleteSource) // the upload can be a day away
 		}
 		item.mu.Unlock()
@@ -2431,6 +2431,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 		}
 	}
 	item.o = o
+	if o != nil && item.info.MovedTo != "" && o.Remote() != item.info.MovedTo {
+		item.o = nil // another file has the old name now, and the missing parts are not from that
+	}
 
 	var err error
 	if o != nil && o.Size() >= 0 && !item.info.Dirty && item.opens == 0 {
@@ -2954,7 +2957,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		// See: https://github.com/rclone/rclone/issues/6235
 		if item.o == nil {
 			var o fs.Object
-			name, renames := cmp.Or(item.info.MovedTo, item.name), item.renames
+			name, renames := item._remoteName(), item.renames
 			unlockMutexForCall(&item.mu, func() {
 				o, err = item.c.fremote.NewObject(item.c.ctx, name)
 			})

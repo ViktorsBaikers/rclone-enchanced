@@ -2,11 +2,14 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -200,7 +203,7 @@ func TestDirRenameSecondTryInCache(t *testing.T) {
 // failed rename, also by those who open it then.
 func TestRenameFailsForPartlyCachedFile(t *testing.T) {
 	for _, dir := range []bool{false, true} {
-		for _, then := range []string{"write", "restart", "again", "elsewhere"} {
+		for _, then := range []string{"write", "restart", "upload", "restart upload", "taken upload", "again", "elsewhere"} {
 			t.Run(map[bool]string{false: "file ", true: "folder "}[dir]+then, func(t *testing.T) {
 				r, f, v := newHookVFS(t)
 				content := make([]byte, 1<<20)
@@ -230,7 +233,12 @@ func TestRenameFailsForPartlyCachedFile(t *testing.T) {
 					return nil
 				}
 				require.Error(t, v.Rename(from, to))
-				f.hook = nil
+				f.hook = func(ctx context.Context, op, remote string) error {
+					if op == "open" && strings.HasSuffix(then, "upload") {
+						return fserrors.FatalError(errors.New("the close can't read the rest"))
+					}
+					return nil
+				}
 				unblock()
 				name, moved := "d/f", "e"
 				if dir {
@@ -239,8 +247,15 @@ func TestRenameFailsForPartlyCachedFile(t *testing.T) {
 				if then != "write" {
 					require.NoError(t, h.Close())
 				}
+				f.hook = nil
 				switch then {
-				case "restart":
+				case "restart", "restart upload":
+					v = restartVFS(t, v)
+				case "taken upload": // an older file on the remote has the name now
+					v.Shutdown()
+					require.NoError(t, r.Fremote.Mkdir(context.Background(), "d"))
+					o := r.WriteObject(context.Background(), name, "x", time.Now().Add(-time.Hour))
+					require.Equal(t, int64(1), o.Size)
 					v = restartVFS(t, v)
 				case "again":
 					require.NoError(t, v.Rename(name, moved))
@@ -249,7 +264,7 @@ func TestRenameFailsForPartlyCachedFile(t *testing.T) {
 					require.NoError(t, v.Rename(name, "x"))
 					name = "x"
 				}
-				if dir || then == "write" || then == "restart" { // else the upload is the first to read
+				if then == "write" || then == "restart" { // else the upload is the first to read
 					got, err := v.ReadFile(name)
 					require.NoError(t, err)
 					assert.True(t, string(want) == string(got), "second reader")

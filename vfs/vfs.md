@@ -128,8 +128,9 @@ gets an error too, but then the rename is half done:
   new name before is already replaced.
 
 To finish it, move the files with the old name over those with the new name. Do
-not delete those before: a changed file can still need parts of them that are not
-in the cache.
+not delete, overwrite or rename those with the new name before that or before the
+upload, neither in the mount nor on the remote: a changed file can still need parts
+of them that are not in the cache. If they were renamed, give them that name again.
 
 If using `--vfs-cache-max-size` or `--vfs-cache-min-free-space` note
 that the cache may exceed these quotas for two reasons. Firstly

@@ -554,7 +554,7 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	for _, name := range left {
 		oldParent.putBack(d, name, nodes[newPath+name[len(oldPath):]])
 	}
-	return fmt.Errorf("the folder on the remote was renamed to %q, but %d files with changes that are not uploaded are still in %q: %w", newPath, len(left), oldPath, err)
+	return fmt.Errorf("the folder on the remote was renamed to %q, but %d files with changes are still in %q, so keep both versions of them as they are until the upload: %w", newPath, len(left), oldPath, err)
 }
 
 // putBack shows a file with changes under name, which it has in the cache, after
