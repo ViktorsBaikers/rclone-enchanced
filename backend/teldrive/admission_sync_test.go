@@ -150,7 +150,7 @@ func newB2SyncOracle(t *testing.T, ctx context.Context) *b2SyncOracle {
 			w.WriteHeader(502)
 			return
 		}
-		defer response.Body.Close()
+		defer func() { _ = response.Body.Close() }()
 		for name, values := range response.Header {
 			w.Header()[name] = values
 		}

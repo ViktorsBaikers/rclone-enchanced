@@ -2,8 +2,9 @@ package tdhash
 
 import (
 	"bytes"
-	"github.com/zeebo/blake3"
 	"testing"
+
+	"github.com/zeebo/blake3"
 )
 
 func TestBlockHashesComposeTreeHash(t *testing.T) {

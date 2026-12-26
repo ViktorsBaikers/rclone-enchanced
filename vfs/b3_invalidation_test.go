@@ -824,7 +824,7 @@ func TestB3VFSOpenIdentity(t *testing.T) {
 			s.send(t, b3VFSReady("replay", 10))
 			h, err := v.Open(slot)
 			require.NoError(t, err)
-			defer h.Release()
+			defer func() { _ = h.Release() }()
 			require.IsType(t, &ReadFileHandle{}, h)
 			require.Empty(t, content.observed(), "allocating a direct handle must remain lazy")
 			var head []byte

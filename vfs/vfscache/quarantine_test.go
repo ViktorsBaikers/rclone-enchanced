@@ -293,7 +293,7 @@ func TestB3QuarantineRefusesCrossDevice(t *testing.T) {
 	if err != nil {
 		t.Skipf("no second filesystem: %v", err)
 	}
-	defer os.RemoveAll(otherParent)
+	defer func() { _ = os.RemoveAll(otherParent) }()
 	otherInfo, err := os.Stat(otherParent)
 	if err != nil {
 		t.Fatal(err)

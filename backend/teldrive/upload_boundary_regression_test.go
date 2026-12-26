@@ -235,7 +235,7 @@ func TestB2SourceTerminalRetryStop(t *testing.T) {
 			source := b2BoundaryObject{Object: base, open: func() (io.ReadCloser, error) { opens++; return io.NopCloser(b2ResponseReadError{cause}), nil }}
 			reader, err := operations.NewReOpen(context.Background(), source, 3)
 			require.NoError(t, err)
-			defer reader.Close()
+			defer func() { _ = reader.Close() }()
 			_, err = reader.Read(make([]byte, 4))
 			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 			assert.Equal(t, 1, opens)

@@ -297,7 +297,7 @@ func TestUploadPartEarlyResponse(t *testing.T) {
 			o := newUploadTestObject(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTP request") })
 			o.fs.opt.HashEnabled = enabled
 			o.fs.srv = rest.NewClient(&http.Client{Transport: uploadTestTransport(func(r *http.Request) (*http.Response, error) {
-				defer r.Body.Close()
+				defer func() { _ = r.Body.Close() }()
 				_, err := io.CopyN(io.Discard, r.Body, 1)
 				if err != nil {
 					return nil, err
@@ -349,7 +349,7 @@ func TestUploadPartRetryAndShortSource(t *testing.T) {
 			attempts := 0
 			o := newUploadTestObject(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTP request") })
 			o.fs.srv = rest.NewClient(&http.Client{Transport: uploadTestTransport(func(r *http.Request) (*http.Response, error) {
-				defer r.Body.Close()
+				defer func() { _ = r.Body.Close() }()
 				attempts++
 				status := http.StatusOK
 				if !short && attempts == 1 {
@@ -834,8 +834,8 @@ func TestB2ParentFailurePropagation(t *testing.T) {
 			assert.Equal(t, "upload_parent_unavailable", decoded.Code)
 			assert.Equal(t, 1, calls)
 			stats := accounting.Stats(ctx)
-			stats.Error(fserrors.RetryError(errors.New("other file")))
-			stats.Error(fmt.Errorf("transfer failed: %w", err))
+			_ = stats.Error(fserrors.RetryError(errors.New("other file")))
+			_ = stats.Error(fmt.Errorf("transfer failed: %w", err))
 			assert.True(t, stats.HadRetryError())
 			assert.True(t, stats.HadFatalError())
 		})

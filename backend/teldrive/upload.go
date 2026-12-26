@@ -1040,23 +1040,21 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		}
 		// An existing part can be acknowledged without consuming the request body.
 		// lib/rest waits for the transport to close tracked before returning.
+		var remaining int64
+		remaining, callErr = io.Copy(io.Discard, body)
+		if callErr == nil && tracked.n+remaining != size {
+			callErr = fmt.Errorf("upload part %d: read %d bytes, expected %d: %w", partNo, tracked.n+remaining, size, io.ErrUnexpectedEOF)
+		}
 		if callErr == nil {
-			var remaining int64
-			remaining, callErr = io.Copy(io.Discard, body)
-			if callErr == nil && tracked.n+remaining != size {
-				callErr = fmt.Errorf("upload part %d: read %d bytes, expected %d: %w", partNo, tracked.n+remaining, size, io.ErrUnexpectedEOF)
-			}
-			if callErr == nil {
-				var response uploadPartResponse
-				if resp == nil || (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated) {
-					callErr = errors.New("missing upload part acknowledgement")
-				} else {
-					callErr = decodeUploadResponse(resp, &response)
-					resp.Body = nil // decodeUploadResponse owns the body; retain retry status.
-					ack := response.UploadPart
-					if callErr == nil && (ack.UploadId != info.uploadID || ack.PartNo != partNo || ack.State != "stored" || ack.PlainSize != size || !validPartChecksum(ack.Checksum) || !strings.EqualFold(ack.Checksum, hex.EncodeToString(tdhash.SumBlockHashes(hasher.BlockHashes())))) {
-						callErr = errors.New("upload part acknowledgement does not match current bytes")
-					}
+			var response uploadPartResponse
+			if resp == nil || (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated) {
+				callErr = errors.New("missing upload part acknowledgement")
+			} else {
+				callErr = decodeUploadResponse(resp, &response)
+				resp.Body = nil // decodeUploadResponse owns the body; retain retry status.
+				ack := response.UploadPart
+				if callErr == nil && (ack.UploadId != info.uploadID || ack.PartNo != partNo || ack.State != "stored" || ack.PlainSize != size || !validPartChecksum(ack.Checksum) || !strings.EqualFold(ack.Checksum, hex.EncodeToString(tdhash.SumBlockHashes(hasher.BlockHashes())))) {
+					callErr = errors.New("upload part acknowledgement does not match current bytes")
 				}
 			}
 		}

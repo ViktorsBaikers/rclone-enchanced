@@ -275,7 +275,7 @@ func TestB2CommandAdmission(t *testing.T) {
 			}
 			if mode == "mixed_retry_before_fatal" {
 				ctx = accounting.WithStatsGroup(ctx, t.Name())
-				accounting.Stats(ctx).Error(fserrors.RetryError(errors.New("independent file")))
+				_ = accounting.Stats(ctx).Error(fserrors.RetryError(errors.New("independent file")))
 			}
 			if mode == "fingerprint_mismatch" {
 				source = object.NewStaticObjectInfo("source.txt", source.ModTime(ctx), 5, true, nil, nil).WithMimeType("text/plain")
@@ -297,7 +297,7 @@ func TestB2CommandAdmission(t *testing.T) {
 			_, err = fresh.prepareUpload(ctx, "file.txt", source)
 			require.Error(t, err)
 			if mode == "mixed_retry_before_fatal" {
-				accounting.Stats(ctx).Error(err)
+				_ = accounting.Stats(ctx).Error(err)
 				assert.True(t, accounting.Stats(ctx).HadFatalError())
 			}
 			if mode == "lost_create_ack_low_level" {

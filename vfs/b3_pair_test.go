@@ -74,7 +74,7 @@ func TestB3PairedMountChild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("paired child control connect: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	decoder := json.NewDecoder(conn)
 	encoder := json.NewEncoder(conn)
 
