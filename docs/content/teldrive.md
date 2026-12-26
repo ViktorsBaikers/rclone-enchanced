@@ -129,6 +129,20 @@ changed file is uploaded after it has been closed and not used for
 - Do not start an older rclone version while files wait in the cache. It does
   not know the record of their uploads.
 
+### Report to the server
+
+A mount or `rclone serve` with a VFS cache tells the TelDrive server what waits
+in the cache, so that the web interface can show it: the version of rclone, the
+name of the computer, the size and free space of the disk with the cache, and
+the files that are not uploaded yet, at most 500 of them, with their path, size,
+time until the upload, number of tries, and the reason if a file is held. This
+goes only to `api_host`, every 15 seconds while files wait, soon after a change
+of the queue, and otherwise each minute. rclone asks a server that does not know
+these reports again after an hour. `--disable ReportCacheStatus` turns them off.
+
+A remote that wraps TelDrive, such as crypt, does not report: the server would
+get names that it must not know or cannot find.
+
 ### Changes kept in the VFS cache
 
 A changed file stays in the VFS cache until it is uploaded, whatever
