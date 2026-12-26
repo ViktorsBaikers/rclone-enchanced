@@ -682,22 +682,22 @@ func (f *File) _size() int64 {
 
 // refresh gives f its object after a rename of a directory above it. That has
 // the old name until the directory is read again, and a mount that still knows f
-// doesn't ask for its name again.
-func (f *File) refresh() {
+// doesn't ask for its name again. Without it another file can have the old name.
+func (f *File) refresh() error {
 	f.mu.RLock()
 	d, leaf := f.d, f.leaf
-	old := f.o != nil && f.o.Remote() != f._cachePath()
+	old := !f.gone && f.o != nil && f.o.Remote() != f._cachePath()
 	f.mu.RUnlock()
 	if !old {
-		return
+		return nil
 	}
 	node, err := d.stat(leaf)
 	if err != nil {
-		return
+		return err
 	}
 	now, ok := node.(*File)
 	if !ok || now == f {
-		return
+		return nil
 	}
 	now.mu.RLock()
 	o, dPath := now.o, now.dPath
@@ -707,21 +707,24 @@ func (f *File) refresh() {
 	if f.d == d && f.leaf == leaf && !f.gone {
 		f.o, f.dPath = o, dPath
 	}
+	return nil
 }
 
 // SetModTime sets the modtime for the file
 //
 // if NoModTime is set then it does nothing
 func (f *File) SetModTime(modTime time.Time) error {
-	f.refresh()
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.d.vfs.Opt.NoModTime {
+	if opt := &f.VFS().Opt; opt.NoModTime {
 		return nil
-	}
-	if f.d.vfs.Opt.ReadOnly {
+	} else if opt.ReadOnly {
 		return EROFS
 	}
+	defer f.VFS().keepPath(f.CachePath)()
+	if err := f.refresh(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
 	f.pendingModTime = modTime
 	if f.gone {
@@ -816,13 +819,22 @@ func (f *File) _applyPendingModTime() error {
 	}
 }
 
-// Apply a pending mod time
-func (f *File) applyPendingModTime() error {
+// applyPendingModTime applies a pending mod time after a handle was closed. If it had
+// opened the file, an upload may take the time along. Call without lock held, also
+// without muRW.
+func (f *File) applyPendingModTime(opened bool) error {
 	f.mu.RLock()
 	pending := !f.pendingModTime.IsZero() && !f.gone
 	f.mu.RUnlock()
-	if pending {
-		f.refresh()
+	if !pending {
+		return nil
+	}
+	defer f.VFS().keepPath(f.CachePath)()
+	if err := f.refresh(); err != nil {
+		return err
+	}
+	if opened && (f.getObject() == nil || f.VFS().cache.DirtyItem(f.CachePath()) != nil) {
+		return nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1049,6 +1061,11 @@ func (f *File) Remove() (err error) {
 		return EROFS
 	}
 
+	defer d.vfs.keepPath(f.CachePath)()
+	if err := f.refresh(); err != nil {
+		return err
+	}
+
 	// A held generation, or the protected local ancestry above it, may not be
 	// removed by a mount caller. Copy-out and read stay available.
 	if d.vfs.cache != nil {
@@ -1245,7 +1262,7 @@ const o_SYMLINK = 0x4000_0000 //nolint:revive
 // We ignore O_SYNC and O_EXCL
 func (f *File) Open(flags int) (fd Handle, err error) {
 	defer log.Trace(f.Path(), "flags=%s", decodeOpenFlags(flags))("fd=%v, err=%v", &fd, &err)
-	f.refresh()
+	_ = f.refresh()
 	var (
 		write    bool // if set need write support
 		read     bool // if set need read support

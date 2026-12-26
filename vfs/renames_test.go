@@ -264,6 +264,140 @@ func TestUploadDuringDirRename(t *testing.T) {
 	}
 }
 
+// What is removed or gets another time while a directory above moves is the entry
+// itself: it does not come back, and what another client has put under the old name
+// stays as it is.
+func TestRemoveAndSetTimeDuringDirRename(t *testing.T) {
+	const old, changed = "0123456789", "changed"
+	date := fstest.Time("2001-02-03T04:05:06Z")
+	remove := func(node Node, h Handle) error { return node.Remove() }
+	setTime := func(node Node, h Handle) error { return node.SetModTime(date) }
+	for _, tc := range []struct {
+		name, entry string
+		dirty, open bool
+		act         func(node Node, h Handle) error
+	}{
+		{"remove a file", "f", false, false, remove},
+		{"remove a file with changes", "f", true, false, remove},
+		{"remove a directory", "s", false, false, remove},
+		{"set the time", "f", false, false, setTime},
+		{"set the time with changes", "f", true, false, setTime},
+		{"set the time at the close", "f", false, true, func(node Node, h Handle) error { return h.Close() }},
+	} {
+		for _, step := range []string{"dirmove", "dirmoved"} {
+			t.Run(tc.name+" "+step, func(t *testing.T) {
+				r, f, v := newHookVFS(t)
+				putRemote(t, r, "top/a/f", old)
+				require.NoError(t, r.Fremote.Mkdir(context.Background(), "top/a/s"))
+				if tc.dirty {
+					writeString(t, v, "top/a/f", changed)
+				} else {
+					_, err := v.ReadFile("top/a/f")
+					require.NoError(t, err)
+				}
+				node, err := v.Stat("top/a/" + tc.entry)
+				require.NoError(t, err)
+				var h Handle
+				if tc.open {
+					h, err = v.OpenFile("top/a/f", os.O_RDWR, 0o600)
+					require.NoError(t, err)
+					_, err = h.ReadAt(make([]byte, 1), 0)
+					require.NoError(t, err)
+					require.NoError(t, node.SetModTime(date))
+				}
+				done := make(chan error, 1)
+				f.hook = func(ctx context.Context, op, remote string) error {
+					if op == "dirmoved" {
+						putRemote(t, r, "top/a/f", "other")
+						require.NoError(t, r.Fremote.Mkdir(ctx, "top/a/s"))
+					}
+					if op == step {
+						go func() { done <- tc.act(node, h) }()
+						time.Sleep(50 * time.Millisecond)
+					}
+					return nil
+				}
+				require.NoError(t, v.Rename("top", "new"))
+				assert.NoError(t, <-done)
+				f.hook = nil
+				uploadNow(t, v)
+				v.root.ForgetAll()
+				_, remote := everyFile(t, v)
+				want := map[string]string{"top/a/f": "other", "new/a/f": old}
+				if tc.dirty {
+					want["new/a/f"] = changed
+				}
+				if strings.HasPrefix(tc.name, "remove a file") {
+					delete(want, "new/a/f")
+				}
+				assert.Equal(t, want, remote)
+				_, err = r.Fremote.List(context.Background(), "top/a/s")
+				assert.NoError(t, err)
+				_, err = r.Fremote.List(context.Background(), "new/a/s")
+				assert.Equal(t, tc.entry == "s", err != nil)
+				if strings.HasPrefix(tc.name, "set") {
+					for name, set := range map[string]bool{"new/a/f": true, "top/a/f": false} {
+						o, err := r.Fremote.NewObject(context.Background(), name)
+						require.NoError(t, err)
+						assert.Equal(t, set, o.ModTime(context.Background()).Equal(date), name)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The file has its new name only in the mount until the directory is listed. If that
+// fails, another file under the old name is left alone.
+func TestRemoveAfterDirRenameWithoutListing(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "a/f", "0123456789")
+	node, err := v.Stat("a/f")
+	require.NoError(t, err)
+	require.NoError(t, v.Rename("a", "b"))
+	putRemote(t, r, "a/f", "other")
+	refused := errors.New("refused")
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "list" {
+			return refused
+		}
+		return nil
+	}
+	assert.ErrorIs(t, node.SetModTime(time.Now()), refused)
+	assert.ErrorIs(t, node.Remove(), refused)
+	f.hook = nil
+	assert.NoError(t, node.Remove())
+	assert.NoError(t, node.Remove())
+	_, remote := everyFile(t, v)
+	assert.Equal(t, map[string]string{"a/f": "other"}, remote)
+}
+
+// Another directory takes the place of an empty one while somebody waits to remove
+// that one.
+func TestRemoveReplacedDirectory(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	for _, dir := range []string{"a", "b"} {
+		require.NoError(t, r.Fremote.Mkdir(context.Background(), dir))
+	}
+	node, err := v.Stat("b")
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "dirmoved" {
+			go func() { done <- node.Remove() }()
+			time.Sleep(50 * time.Millisecond)
+		}
+		return nil
+	}
+	require.NoError(t, v.Rename("a", "b"))
+	assert.ErrorIs(t, <-done, ENOENT)
+	writeString(t, v, "b/f", "new")
+	uploadNow(t, v)
+	view, remote := everyFile(t, v)
+	assert.Equal(t, map[string]string{"b/f": "new"}, view)
+	assert.Equal(t, view, remote)
+}
+
 // A file is opened by its new name while the cache still has it under the one from
 // before the rename of its directory. What is written then is kept.
 func TestOpenBeforeCacheRename(t *testing.T) {
@@ -463,6 +597,25 @@ func TestRenameStress(t *testing.T) {
 				wg.Go(func() {
 					rnd, leaf := rand.New(rand.NewSource(seed*100+int64(i))), fmt.Sprint("f", i)
 					for n := 0; time.Now().Before(end); n++ {
+						if contents[i] == "" {
+							file, err := dirs[where[i]].Create(leaf, os.O_WRONLY|os.O_CREATE)
+							if !assert.NoError(t, err) {
+								return
+							}
+							h, err := file.Open(os.O_WRONLY | os.O_CREATE)
+							if !assert.NoError(t, err) {
+								return
+							}
+							contents[i] = fmt.Sprint(n)
+							_, err = h.Write([]byte(contents[i]))
+							assert.NoError(t, err)
+							assert.NoError(t, h.Close())
+							continue
+						} else if rnd.Intn(5) == 0 {
+							assert.NoError(t, dirs[where[i]].RemoveName(leaf, false))
+							contents[i] = ""
+							continue
+						}
 						if to := rnd.Intn(len(dirs)); n%2 == 0 {
 							if assert.NoError(t, dirs[where[i]].Rename(leaf, leaf, dirs[to])) {
 								where[i] = to
@@ -473,6 +626,7 @@ func TestRenameStress(t *testing.T) {
 						if !assert.NoError(t, err) {
 							return
 						}
+						assert.NoError(t, node.SetModTime(fstest.Time("2001-02-03T04:05:06Z")))
 						h, err := node.Open(os.O_WRONLY | os.O_TRUNC)
 						if !assert.NoError(t, err) {
 							return
@@ -487,6 +641,9 @@ func TestRenameStress(t *testing.T) {
 			wg.Wait()
 			want := map[string]string{}
 			for i, at := range where {
+				if contents[i] == "" {
+					continue // removed, and stays so
+				}
 				want[fmt.Sprintf("%s/f%d", dirs[at].Path(), i)] = contents[i]
 			}
 			view, _ := everyFile(t, v)

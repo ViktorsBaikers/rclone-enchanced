@@ -47,6 +47,7 @@ type Dir struct {
 	listing *dirRead             // the running listing, if any
 	merged  *dirRead             // the listing which items show, nil if they were forgotten
 	seen    bool                 // the root was listed and the VFS did not remove it since
+	removed bool                 // by the VFS, so what has its path is another directory
 	own     map[string]time.Time // when the VFS last changed an entry on the remote - may be nil
 	missing bool                 // the missing root was logged
 	forgot  time.Time            // a listing which started before is not used, as what tells its age was forgotten
@@ -1485,9 +1486,18 @@ func (d *Dir) Remove() error {
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
 	}
+	defer d.vfs.keepPath(d.Path)()
+	return d.remove()
+}
+
+// remove is Remove. Call while its path is kept.
+func (d *Dir) remove() error {
 	d.mu.RLock()
-	parent, dirPath := d.parent, d.path
+	parent, dirPath, removed := d.parent, d.path, d.removed
 	d.mu.RUnlock()
+	if removed { // and another directory may have its name
+		return ENOENT
+	}
 	if d.vfs.cache != nil && d.vfs.cache.GuardHeldInTree(dirPath) {
 		fs.Errorf(d, "Dir.Remove refused: protected held local ancestry")
 		return EPERM
@@ -1503,10 +1513,10 @@ func (d *Dir) Remove() error {
 		return ENOTEMPTY
 	}
 	// remove directory
-	removed := d.vfs.namespace.removes(parent, dirPath, d.DirEntry())
+	done := d.vfs.namespace.removes(parent, dirPath, d.DirEntry())
 	err = d.f.Rmdir(d.vfs.ctx, dirPath)
 	if err != nil {
-		removed(false)
+		done(false)
 		fs.Errorf(d, "Dir.Remove failed to remove directory: %v", err)
 		if errors.Is(err, fs.ErrorDirectoryNotEmpty) {
 			return ENOTEMPTY
@@ -1521,13 +1531,13 @@ func (d *Dir) Remove() error {
 	for leaf := range d.virtual {
 		d._deleteVirtual(leaf)
 	}
-	d.seen = false
+	d.seen, d.removed = false, parent != nil // the root can come back
 	d.mu.Unlock()
 	// Remove the item from the parent directory listing
 	if parent != nil {
 		parent.delObject(d.Name())
 	}
-	removed(true)
+	done(true)
 	return nil
 }
 
@@ -1676,7 +1686,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		// merge both file by file and delete the directory of unsent files.
 		if node, err := destDir.stat(newName); err == nil && node != oldNode {
 			if target, ok := node.(*Dir); ok {
-				if err := target.Remove(); err != nil {
+				if err := target.remove(); err != nil {
 					fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 					return err
 				}
