@@ -153,7 +153,7 @@ The main rclone commands with most used first
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable line-length -->
-- [rclone config](/commands/rclone_config/) - Enter an interactive configurationsession.
+- [rclone config](/commands/rclone_config/) - Enter an interactive configuration session.
 - [rclone copy](/commands/rclone_copy/) - Copy files from source to dest, skipping already copied.
 - [rclone sync](/commands/rclone_sync/) - Make source and dest identical, modifying destination only.
 - [rclone bisync](/commands/rclone_bisync/) - [Bidirectional synchronization](/bisync/) between two paths.
@@ -243,7 +243,7 @@ the config file (configured with `rclone config`).
 
 ### remote:/path/to/dir
 
-On most backends this is refers to the same directory as
+On most backends this refers to the same directory as
 `remote:path/to/dir` and that format should be preferred.  On a very
 small number of remotes (FTP, SFTP, Dropbox for business) this will
 refer to a different directory.  On these, paths without a leading `/`
@@ -1157,7 +1157,7 @@ to use half of it - 5 Mbit/s. This is 5/8 = 0.625 MiB/s so you would
 use a `--bwlimit 0.625M` parameter for rclone.
 
 On Unix systems (Linux, macOS, …) the bandwidth limiter can be toggled by
-sending a `SIGUSR2` signal to rclone. This allows to remove the limitations
+sending a `SIGUSR2` signal to rclone. This allows you to remove the limitations
 of a long running rclone transfer and to restore it back to the value specified
 with `--bwlimit` quickly when needed. Assuming there is only one rclone instance
 running, you can toggle the limiter like this:
@@ -2123,7 +2123,7 @@ If set, don't allocate more than given amount of memory as buffers. If
 not set or set to `0` or `off` this will not limit the amount of memory
 in use.
 
-This includes memory used by buffers created by the `--buffer` flag
+This includes memory used by buffers created by the `--buffer-size` flag
 and buffers used by multi-thread transfers.
 
 Most multi-thread transfers do not take additional memory, but some do
@@ -2143,7 +2143,7 @@ in use and the use of HTTP1 vs HTTP2.
 
 When downloading files, backends only limit the initial opening of the
 stream. The bulk data download is not counted as a connection. This
-means that the `--max--connections` flag won't limit the total number
+means that the `--max-connections` flag won't limit the total number
 of downloads.
 
 Note that it is possible to cause deadlocks with this setting so it
@@ -2204,6 +2204,19 @@ Use `--cutoff-mode` to modify this behaviour.
 
 Rclone will exit with exit code 10 if the duration limit is reached.
 
+### --max-errors int
+
+Rclone will stop transferring when this many errors have occurred.
+Errors from previous `--retries` attempts are counted too.
+Defaults to 0 (off).
+
+When the limit is reached no new transfers will be started. Transfers
+already in progress are not interrupted. With the default `--cutoff-mode`
+of `HARD` rclone stops with a fatal error, with `SOFT` it lets the
+transfers in progress finish.
+
+Rclone will exit with exit code 11 if the error limit is reached.
+
 ### --max-transfer SizeSuffix
 
 Rclone will stop transferring when it has reached the size specified.
@@ -2216,7 +2229,8 @@ Rclone will exit with exit code 8 if the transfer limit is reached.
 
 ### --cutoff-mode HARD|SOFT|CAUTIOUS
 
-Configure the behavior of `--max-transfer` and `--max-duration`.
+Configure the behavior of `--max-transfer`, `--max-duration` and
+`--max-errors`.
 
 `HARD` will stop transferring immediately when rclone reaches the limit.
 This is the default.
@@ -2225,6 +2239,7 @@ This is the default.
 
 `CAUTIOUS` will try to prevent rclone from reaching the limit. Only applicable
 for `--max-transfer`.
+For `--max-errors` it acts like `SOFT`.
 
 ### -M, --metadata
 
@@ -2425,7 +2440,7 @@ Most multi-thread transfers do not take additional memory, but some do
 (for example uploading to s3). In the worst case memory usage can be
 at maximum `--transfers` \* `--multi-thread-chunk-size` \*
 `--multi-thread-streams` or specifically for the s3 backend
-`--transfers` \* `--s3-chunk-size` \* `--s3-concurrency`. However you
+`--transfers` \* `--s3-chunk-size` \* `--s3-upload-concurrency`. However you
 can use the [--max-buffer-memory](/docs/#max-buffer-memory) flag
 to control the maximum memory used here.
 
@@ -2923,7 +2938,7 @@ See also `--tpslimit-burst`.
 Max burst of transactions for `--tpslimit` (default `1`).
 
 Normally `--tpslimit` will do exactly the number of transaction per
-second specified.  However if you supply `--tps-burst` then rclone can
+second specified.  However if you supply `--tpslimit-burst` then rclone can
 save up some transactions from when it was idle giving a burst of up
 to the parameter supplied.
 
@@ -3396,13 +3411,13 @@ at rest or transfer. Detailed instructions for popular OSes:
 - Generate and store a password
 
   ```powershell
-  New-Object -TypeName PSCredential -ArgumentList "rclone", (ConvertTo-SecureString -String ([System.Web.Security.Membership]::GeneratePassword(40, 10)) -AsPlainText -Force) | Export-Clixml -Path "rclone-credential.xml"
+  Add-Type -AssemblyName System.Web; New-Object -TypeName PSCredential -ArgumentList "rclone", (ConvertTo-SecureString -String ([System.Web.Security.Membership]::GeneratePassword(40, 10)) -AsPlainText -Force) | Export-Clixml -Path "$env:USERPROFILE\rclone-credential.xml"
   ```
 
 - Add the password retrieval instruction
 
   ```powershell
-  [Environment]::SetEnvironmentVariable("RCLONE_PASSWORD_COMMAND", "[System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR((Import-Clixml -Path "rclone-credential.xml").Password))")
+  [Environment]::SetEnvironmentVariable("RCLONE_PASSWORD_COMMAND", "powershell [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR((Import-Clixml -Path '$env:USERPROFILE\rclone-credential.xml').Password))")
   ```
 
 #### Encrypt the config file (all systems)
@@ -3606,6 +3621,7 @@ it will log a high priority message if the retry was successful.
 - `9` - Operation successful, but no files transferred (Requires
   [`--error-on-no-transfer`](#error-on-no-transfer))
 - `10` - Duration exceeded - limit set by --max-duration reached
+- `11` - Errors exceeded - limit set by --max-errors reached
 
 ## Environment variables
 

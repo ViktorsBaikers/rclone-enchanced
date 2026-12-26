@@ -12,15 +12,40 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
 const (
-	maxUploadDelay = 5 * time.Minute // max delay between upload attempts
+	maxUploadDelay     = 5 * time.Minute // max delay between upload attempts
+	minRetryDelay      = time.Second     // min delay before a failed upload is retried
+	maxUploadConflicts = 3               // consecutive conflicts that hold an item
 )
+
+// conflictHoldReason is the held reason after maxUploadConflicts conflicts.
+const conflictHoldReason = "upload conflicts with a committed result"
 
 // PutFn is the interface that item provides to store the data
 type PutFn func(context.Context) error
+
+// ErrHeld matches every HeldError.
+var ErrHeld = errors.New("vfs cache: upload is held")
+
+// HeldError is the typed non-runnable disposition. It is never retried and
+// never treated as success.
+type HeldError struct {
+	Reason string
+}
+
+func (e *HeldError) Error() string {
+	if e == nil || e.Reason == "" {
+		return "vfs cache: upload is held"
+	}
+	return "vfs cache: upload is held: " + e.Reason
+}
+
+// Is lets callers match any held disposition with errors.Is.
+func (e *HeldError) Is(target error) bool { return target == ErrHeld }
 
 // Handle is returned for callers to keep track of writeback items
 type Handle uint64
@@ -38,6 +63,27 @@ type WriteBack struct {
 	timer   *time.Timer               // next scheduled time for the uploader
 	expiry  time.Time                 // time the next item expires or IsZero
 	uploads int                       // number of uploads in progress
+
+	suspended bool // no upload starts, see Suspend
+
+	terminalStops bool // fatal and backend cancellations stop an item; only with guarded upload
+}
+
+// SetTerminalStops makes a fatal error or a backend-returned cancellation
+// stop the item until its next Add or Rename instead of retrying it. Only a
+// backend with guarded upload enabled sets this; otherwise retries are upstream's.
+func (wb *WriteBack) SetTerminalStops(on bool) {
+	wb.mu.Lock()
+	wb.terminalStops = on
+	wb.mu.Unlock()
+}
+
+// _requeue puts a stopped item (in lookup, not on the heap, not uploading)
+// back on the heap so a later Add or Rename can schedule it.
+func (wb *WriteBack) _requeue(wbItem *writeBackItem) {
+	if !wbItem.onHeap && !wbItem.uploading {
+		wb._pushItem(wbItem)
+	}
 }
 
 // New make a new WriteBack
@@ -74,6 +120,10 @@ type writeBackItem struct {
 	putFn     PutFn              // To write the object data
 	tries     int                // number of times we have tried to upload
 	delay     time.Duration      // delay between upload attempts
+	held      string             // non-empty means non-runnable, only retried by lookAgain
+	conflicts int                // consecutive upload conflicts
+	again     *time.Timer        // runs lookAgain
+	lastErr   string             // text of the last logged failure
 }
 
 // A writeBackItems implements a priority queue by implementing
@@ -217,8 +267,37 @@ func (wb *WriteBack) _stopTimer() {
 	}
 }
 
+// Suspend keeps uploads from starting until Resume is called.
+func (wb *WriteBack) Suspend() {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	wb.suspended = true
+	wb._stopTimer()
+}
+
+// Resume undoes Suspend. It returns for how many items the time to upload them has
+// come, and when it comes for the next one after those.
+func (wb *WriteBack) Resume() (due int, next time.Duration) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	wb.suspended = false
+	now := time.Now()
+	for _, wbItem := range wb.items {
+		if wait := wbItem.expiry.Sub(now); wait <= 0 {
+			due++
+		} else if next == 0 || wait < next {
+			next = wait
+		}
+	}
+	wb._resetTimer()
+	return due, next
+}
+
 // reset the timer which runs the expiries
 func (wb *WriteBack) _resetTimer() {
+	if wb.suspended {
+		return
+	}
 	wbItem := wb._peekItem()
 	if wbItem == nil {
 		wb._stopTimer()
@@ -263,12 +342,22 @@ func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putF
 	wbItem, ok := wb.lookup[id]
 	if !ok {
 		wbItem = wb._newItem(id, name, size)
+	} else if wbItem.held != "" && (!modified || wbItem.conflicts < maxUploadConflicts) {
+		// A held generation stays non-runnable regardless of new writes;
+		// only new data releases a conflict hold.
+		wbItem.putFn = putFn
+		wbItem.size = size
+		return wbItem.id
 	} else if modified {
-		if wbItem.uploading {
-			// We are uploading already so cancel the upload
-			wb._cancelUpload(wbItem)
+		wbItem.held, wbItem.conflicts = "", 0
+		if !wb._cancelUpload(wbItem) {
+			wbItem = wb._newItem(id, name, size)
 		}
+		wb._requeue(wbItem)
 		// Kick the timer on
+		wb.items._update(wbItem, wb._newExpiry())
+	} else if !wbItem.onHeap && !wbItem.uploading {
+		wb._requeue(wbItem)
 		wb.items._update(wbItem, wb._newExpiry())
 	}
 	wbItem.putFn = putFn
@@ -286,9 +375,8 @@ func (wb *WriteBack) _remove(id Handle) (found bool) {
 	wbItem, found := wb.lookup[id]
 	if found {
 		fs.Debugf(wbItem.name, "vfs cache: cancelling writeback (uploading %v) %p item %d", wbItem.uploading, wbItem, wbItem.id)
-		if wbItem.uploading {
-			// We are uploading already so cancel the upload
-			wb._cancelUpload(wbItem)
+		if !wb._cancelUpload(wbItem) {
+			return found
 		}
 		// Remove the item from the heap
 		wb._removeItem(wbItem)
@@ -320,20 +408,28 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	if !ok {
 		return
 	}
-	if wbItem.uploading {
-		// We are uploading already so cancel the upload
-		wb._cancelUpload(wbItem)
+	if !wb._cancelUpload(wbItem) {
+		return
 	}
 
 	// Check to see if there are any uploads with the existing
-	// name and remove them
+	// name and remove them. A held item is never dropped here: its
+	// dirty bytes would no longer be listed or retried.
+	//
+	// Without a new name there is nothing to replace. Then the other one is a
+	// file that has just left this name, and Rename follows for it.
 	for existingID, existingItem := range wb.lookup {
-		if existingID != id && existingItem.name == name {
+		if wbItem.name != name && existingID != id && existingItem.name == name && existingItem.held == "" {
 			wb._remove(existingID)
 		}
 	}
 
 	wbItem.name = name
+	if wbItem.held != "" {
+		// A held generation follows its name but is not made runnable.
+		return
+	}
+	wb._requeue(wbItem)
 	// Kick the timer on
 	wb.items._update(wbItem, wb._newExpiry())
 
@@ -355,6 +451,9 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	// Recover around the upload itself rather than the whole goroutine, so a
 	// panicking backend is retried like any other upload failure below.
 	err := vfscommon.RecoverCall(wbItem.name, func() error { return putFn(ctx) })
+	// Distinguish a cancellation of our own upload context (rename or
+	// cancelUpload) from a cancellation the backend returned on its own.
+	ctxCanceled := ctx.Err() != nil
 	wb.mu.Lock()
 
 	wbItem.cancel() // cancel context to release resources since store done
@@ -363,21 +462,72 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	wb.uploads--
 
 	if err != nil {
-		// FIXME should this have a max number of transfer attempts?
-		wbItem.delay *= 2
-		if wbItem.delay > maxUploadDelay {
-			wbItem.delay = maxUploadDelay
+		advice := ""
+		if IsConflict(err) {
+			wbItem.conflicts++
+			if wbItem.conflicts >= maxUploadConflicts {
+				err = &HeldError{Reason: conflictHoldReason}
+				advice = "; the remote has another file with this name; this one is not sent before you rename it or delete the other one on the remote, and then within 5 minutes; writing it again replaces the other one"
+			}
+		} else {
+			wbItem.held = ""
+			if wbItem.conflicts < maxUploadConflicts || errors.Is(err, ErrHeld) { // else lookAgain got no answer
+				wbItem.conflicts = 0
+			}
 		}
+		if errors.Is(err, ErrHeld) {
+			wbItem.lastErr = ""
+			// A held generation is a durable disposition, not a transient
+			// failure: keep it out of the retry heap and never report success.
+			wbItem.held = err.Error()
+			log := fs.Errorf
+			if wbItem.conflicts >= maxUploadConflicts {
+				if wbItem.conflicts > maxUploadConflicts {
+					log = fs.Debugf
+				}
+				if wbItem.again != nil {
+					wbItem.again.Stop()
+				}
+				wbItem.again = time.AfterFunc(maxUploadDelay, func() { wb.lookAgain(wbItem) })
+			}
+			log(wbItem.name, "vfs cache: upload held: %v%s", err, advice)
+			wb._resetTimer()
+			close(wbItem.done)
+			return
+		}
+		// Admission failures are recoverable state conflicts that the
+		// caller can resolve, so they keep the transient retry path even
+		// when they carry a fatal wrapper.
+		terminal := wb.terminalStops && fserrors.IsFatalError(err) && !fs.IsUploadAdmissionError(err)
+		// A cancellation returned by the backend itself terminates the
+		// generation; a cancellation of our own upload context is handled
+		// by the queue (rename/cancel) and must go back on the heap.
+		if wb.terminalStops && !terminal && errors.Is(err, context.Canceled) && !ctxCanceled {
+			terminal = true
+		}
+		if terminal {
+			fs.Errorf(wbItem.name, "vfs cache: upload aborted terminally: %v", err)
+			wb._resetTimer()
+			close(wbItem.done)
+			return
+		}
+		// FIXME should this have a max number of transfer attempts?
+		wbItem.delay = min(max(wbItem.delay*2, minRetryDelay), maxUploadDelay)
 		if errors.Is(err, context.Canceled) {
 			fs.Infof(wbItem.name, "vfs cache: upload canceled")
 			// Upload was cancelled so reset timer
 			wbItem.delay = time.Duration(wb.opt.WriteBack)
-		} else {
+			wbItem.lastErr = ""
+		} else if msg := err.Error(); msg != wbItem.lastErr {
+			wbItem.lastErr = msg
 			fs.Errorf(wbItem.name, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, err)
+		} else {
+			fs.Debugf(wbItem.name, "vfs cache: upload failed again try #%d, will retry in %v", wbItem.tries, wbItem.delay)
 		}
-		// push the item back on the queue for retry
+		// push the item back on the queue for retry, never sooner than
+		// minRetryDelay so --vfs-write-back 0 cannot spin
 		wb._pushItem(wbItem)
-		wb.items._update(wbItem, time.Now().Add(wbItem.delay))
+		wb.items._update(wbItem, time.Now().Add(max(wbItem.delay, minRetryDelay)))
 	} else {
 		fs.Infof(wbItem.name, "vfs cache: upload succeeded try #%d", wbItem.tries)
 		// show that we are done with the item
@@ -387,28 +537,76 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	close(wbItem.done)
 }
 
-// cancel the upload - the item should be on the heap after this returns
+// lookAgain tries an item once more which conflicts hold, as they can be solved on
+// the remote or by a rename.
+func (wb *WriteBack) lookAgain(wbItem *writeBackItem) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wb.ctx.Err() == nil && wb.lookup[wbItem.id] == wbItem && wbItem.held != "" && wbItem.conflicts >= maxUploadConflicts && !wbItem.uploading {
+		wb._requeue(wbItem)
+		wb.items._update(wbItem, time.Now())
+		wb._resetTimer()
+	}
+}
+
+// IsConflict reports whether the remote has another file than the uploaded one.
+func IsConflict(err error) bool {
+	var conflict interface{ UploadConflict() bool }
+	return errors.As(err, &conflict) && conflict.UploadConflict()
+}
+
+// Held returns the held reason of the queued item id, or "".
+func (wb *WriteBack) Held(id Handle) string {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wbItem, ok := wb.lookup[id]; ok {
+		return wbItem.held
+	}
+	return ""
+}
+
+// cancel the upload if there is one - the item should be on the heap then after
+// this returns
+//
+// It returns false if the item has left the queue meanwhile, as its upload ended
+// or somebody else removed it. On the heap it would be uploaded once more, and
+// nobody could stop that.
 //
 // call with lock held
-func (wb *WriteBack) _cancelUpload(wbItem *writeBackItem) {
+func (wb *WriteBack) _cancelUpload(wbItem *writeBackItem) bool {
 	if !wbItem.uploading {
-		return
+		return true
 	}
 	fs.Debugf(wbItem.name, "vfs cache: cancelling upload")
-	if wbItem.cancel != nil {
+	for wbItem.uploading { // whoever waits here too can have started it again
 		// Cancel the upload - this may or may not be effective
 		wbItem.cancel()
+		done := wbItem.done
 		// wait for the uploader to finish
 		//
 		// we need to wait without the lock otherwise the
 		// background part will never run.
 		wb.mu.Unlock()
-		<-wbItem.done
+		<-done
 		wb.mu.Lock()
+	}
+	if wb.lookup[wbItem.id] != wbItem {
+		return false
 	}
 	// uploading items are not on the heap so add them back
 	wb._pushItem(wbItem)
 	fs.Debugf(wbItem.name, "vfs cache: cancelled upload")
+	return true
+}
+
+// Cancel cancels the upload of the item, if there is one in progress, and does
+// not wait for its end.
+func (wb *WriteBack) Cancel(id Handle) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wbItem, ok := wb.lookup[id]; ok && wbItem.uploading && wbItem.cancel != nil {
+		wbItem.cancel()
+	}
 }
 
 // cancelUpload cancels the upload of the item if there is one in progress
@@ -475,13 +673,14 @@ func (wb *WriteBack) Stats() (uploadsInProgress, uploadsQueued int) {
 // QueueInfo is information about an item queued for upload, returned
 // by Queue
 type QueueInfo struct {
-	Name      string  `json:"name"`      // name (full path) of the file,
-	ID        Handle  `json:"id"`        // id of queue item
-	Size      int64   `json:"size"`      // integer size of the file in bytes
-	Expiry    float64 `json:"expiry"`    // seconds from now which the file is eligible for transfer, oldest goes first
-	Tries     int     `json:"tries"`     // number of times we have tried to upload
-	Delay     float64 `json:"delay"`     // delay between upload attempts (s)
-	Uploading bool    `json:"uploading"` // true if item is being uploaded
+	Name      string  `json:"name"`           // name (full path) of the file,
+	ID        Handle  `json:"id"`             // id of queue item
+	Size      int64   `json:"size"`           // integer size of the file in bytes
+	Expiry    float64 `json:"expiry"`         // seconds from now which the file is eligible for transfer, oldest goes first
+	Tries     int     `json:"tries"`          // number of times we have tried to upload
+	Delay     float64 `json:"delay"`          // delay between upload attempts (s)
+	Uploading bool    `json:"uploading"`      // true if item is being uploaded
+	Held      string  `json:"held,omitempty"` // non-empty means non-runnable
 }
 
 // Queue return info about the current upload queue
@@ -494,6 +693,10 @@ func (wb *WriteBack) Queue() []QueueInfo {
 
 	// Lookup all the items in no particular order
 	for _, wbItem := range wb.lookup {
+		held := wbItem.held
+		if held == "" && wbItem.conflicts >= maxUploadConflicts {
+			held = conflictHoldReason // until the server answers something else
+		}
 		items = append(items, QueueInfo{
 			Name:      wbItem.name,
 			ID:        wbItem.id,
@@ -502,6 +705,7 @@ func (wb *WriteBack) Queue() []QueueInfo {
 			Tries:     wbItem.tries,
 			Delay:     wbItem.delay.Seconds(),
 			Uploading: wbItem.uploading,
+			Held:      held,
 		})
 	}
 
@@ -534,6 +738,10 @@ func (wb *WriteBack) SetExpiry(id Handle, expiry time.Time, relative time.Durati
 	wbItem, ok := wb.lookup[id]
 	if !ok {
 		return ErrorIDNotFound
+	}
+	if wbItem.held != "" {
+		// Expiry is not authority to run held work.
+		return nil
 	}
 
 	// If expiry is not supplied, use expiry of item

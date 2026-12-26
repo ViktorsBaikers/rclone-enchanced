@@ -116,6 +116,8 @@ func translateError(err error) syscall.Errno {
 		return 0
 	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
 		return syscall.ENOENT
+	case fs.ErrorContentLost: // the file is there, so not ENOENT
+		return syscall.EIO
 	case vfs.EEXIST, fs.ErrorDirExists:
 		return syscall.EEXIST
 	case vfs.EPERM, fs.ErrorPermissionDenied:
@@ -136,7 +138,16 @@ func translateError(err error) syscall.Errno {
 		return syscall.EINVAL
 	case vfs.ELOOP:
 		return syscall.ELOOP
+	case vfs.ESTALE:
+		return syscall.ESTALE
+	case vfs.ENOTDIR:
+		return syscall.ENOTDIR
+	case vfs.EISDIR:
+		return syscall.EISDIR
 	}
 	fs.Errorf(nil, "IO error: %v", err)
+	if fserrors.IsErrNoSpace(err) { // in the cache
+		return syscall.ENOSPC
+	}
 	return syscall.EIO
 }

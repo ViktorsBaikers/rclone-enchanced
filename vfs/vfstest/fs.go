@@ -85,6 +85,7 @@ func RunTests(t *testing.T, useVFS bool, minimumRequiredCacheMode vfscommon.Cach
 			t.Run("TestDirRenameFile", TestDirRenameFile)
 			t.Run("TestDirRenameEmptyDir", TestDirRenameEmptyDir)
 			t.Run("TestDirRenameFullDir", TestDirRenameFullDir)
+			t.Run("TestDirRenameKnownFiles", TestDirRenameKnownFiles)
 			t.Run("TestDirModTime", TestDirModTime)
 			t.Run("TestDirRewind", TestDirRewind)
 			if enableCacheTests {

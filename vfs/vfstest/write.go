@@ -1,10 +1,17 @@
 package vfstest
 
 import (
+	"encoding/json"
+	iofs "io/fs"
 	"os"
+	"path"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
@@ -68,6 +75,33 @@ func TestWriteFileOverwrite(t *testing.T) {
 	run.rm(t, "testwrite")
 }
 
+// cachedSize returns how much of the file called leaf in the root is in the
+// cache according to the metadata on the disk.
+func cachedSize(t *testing.T, leaf string) int64 {
+	var info struct{ Rs ranges.Ranges }
+	name := filepath.Join(path.Base(run.fremote.Root()), leaf)
+	err := filepath.WalkDir(filepath.Join(config.GetCacheDir(), "vfsMeta"), func(path string, d iofs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil // another test uses the cache too
+			}
+			return err
+		}
+		if !strings.HasSuffix(path, string(filepath.Separator)+name) {
+			return nil
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		err = json.NewDecoder(in).Decode(&info) // written ranges can follow
+		_ = in.Close()
+		return err
+	})
+	require.NoError(t, err)
+	return info.Rs.Size()
+}
+
 // TestWriteFileFsync tests Fsync
 //
 // NB the code for this is in file.go rather than write.go
@@ -79,8 +113,14 @@ func TestWriteFileFsync(t *testing.T) {
 	require.NoError(t, err)
 	_, err = fd.Write([]byte("hello"))
 	require.NoError(t, err)
+	_, err = fd.Write([]byte(" world"))
+	require.NoError(t, err)
 	err = fd.Sync()
 	require.NoError(t, err)
+	if run.vfsOpt.CacheMode >= vfscommon.CacheModeWrites {
+		// The cache only saves the second write when it syncs
+		assert.Equal(t, int64(11), cachedSize(t, "to be synced"))
+	}
 	err = fd.Close()
 	require.NoError(t, err)
 	run.waitForWriters()

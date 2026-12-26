@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/rc"
@@ -112,6 +115,65 @@ func TestJobsExecuteIDs(t *testing.T) {
 	assert.Equal(t, executeID, job1.ExecuteID, "execute ID should match global executeID")
 	assert.Equal(t, executeID, job2.ExecuteID, "execute ID should match global executeID")
 	assert.True(t, job1.ExecuteID == job2.ExecuteID, "just to be sure, all the jobs share the same executeID")
+}
+
+func TestJobIsRunningRetainedAndExpired(t *testing.T) {
+	require.NotNil(t, cache.JobIsRunning)
+	require.False(t, cache.JobIsRunning(0))
+	require.False(t, cache.JobIsRunning(-1))
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	job, _, err := NewJob(t.Context(), func(ctx context.Context, _ rc.Params) (rc.Params, error) {
+		started <- ctx
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil
+	}, rc.Params{"_async": true})
+	require.NoError(t, err)
+	t.Cleanup(job.Stop)
+	_, err = OnFinish(job.ID, func() { close(finished) })
+	require.NoError(t, err)
+	var origin context.Context
+	select {
+	case origin = <-started:
+	case <-time.After(time.Second):
+		t.Fatal("RC job did not start")
+	}
+	copied := fs.CopyConfig(context.Background(), fs.CopyConfig(context.Background(), origin))
+	require.True(t, cache.JobIsRunning(job.ID))
+	require.True(t, IsRunning(job.ID))
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("RC job did not finish")
+	}
+	require.Same(t, job, running.Get(job.ID))
+	for _, ctx := range []context.Context{origin, copied} {
+		id, ok := cache.JobGetJobID(fs.UploadAdmissionJobContext(ctx))
+		require.True(t, ok)
+		require.Equal(t, job.ID, id)
+		require.False(t, cache.JobIsRunning(id))
+		require.NoError(t, ctx.Err(), "finishing a job must not cancel retained contexts")
+	}
+	running.mu.Lock()
+	job.mu.Lock()
+	job.EndTime = time.Now().Add(-time.Duration(running.opt.JobExpireDuration) - time.Second)
+	job.mu.Unlock()
+	running.mu.Unlock()
+	running.Expire()
+	require.Nil(t, running.Get(job.ID))
+	for _, ctx := range []context.Context{origin, copied} {
+		id, ok := cache.JobGetJobID(fs.UploadAdmissionJobContext(ctx))
+		require.True(t, ok, "expiry removes retention, not private context identity")
+		require.Equal(t, job.ID, id)
+		require.False(t, cache.JobIsRunning(id))
+	}
+	_, err = OnFinish(job.ID, func() {})
+	require.Error(t, err)
 }
 
 func TestJobsGet(t *testing.T) {
@@ -839,8 +901,35 @@ func init() {
 		Path:          "test/needs_response",
 		NeedsResponse: true,
 	})
-
+	rc.Add(rc.Call{
+		Path: "test/cancel",
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			batchCancel()
+			return rc.Params{}, nil
+		},
+	})
+	rc.Add(rc.Call{
+		Path: "test/wait",
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	rc.Add(rc.Call{
+		Path: "test/count",
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			batchCount.Add(1)
+			return rc.Params{}, nil
+		},
+	})
 }
+
+var (
+	// batchCancel is called by test/cancel
+	batchCancel context.CancelFunc
+	// batchCount counts the calls to test/count, which ignores its context
+	batchCount atomic.Int64
+)
 
 func TestNewJobFromParams(t *testing.T) {
 	ctx := context.Background()
@@ -1118,4 +1207,71 @@ func TestJobsBatchConcurrent(t *testing.T) {
 		assert.Equal(t, want, got)
 	}
 
+}
+
+func TestJobsBatchStop(t *testing.T) {
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			batchCancel = cancel
+			batchCount.Store(0)
+
+			// test/wait holds the second slot when concurrency=2 so
+			// the test/count inputs can only start after the cancel
+			inputs := []any{
+				map[string]any{"_path": "test/cancel"},
+				map[string]any{"_path": "test/wait"},
+			}
+			for range 4 {
+				inputs = append(inputs, map[string]any{"_path": "test/count"})
+			}
+
+			call := rc.Calls.Get("job/batch")
+			require.NotNil(t, call)
+			out, err := call.Fn(ctx, rc.Params{"inputs": inputs, "concurrency": concurrency})
+			require.NoError(t, err)
+
+			results := out["results"].([]rc.Params)
+			require.Len(t, results, len(inputs))
+			assert.Equal(t, rc.Params{}, results[0])
+			for i := 1; i < len(results); i++ {
+				assert.Equal(t, context.Canceled.Error(), results[i]["error"], "input %d", i)
+			}
+			assert.Equal(t, int64(0), batchCount.Load(), "inputs started after the batch was stopped")
+		})
+	}
+}
+
+func TestJobsNewJobCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var called atomic.Bool
+	fn := func(ctx context.Context, in rc.Params) (rc.Params, error) {
+		called.Store(true)
+		return rc.Params{}, nil
+	}
+	jobs := newJobs()
+
+	job, _, err := jobs.NewJob(ctx, fn, rc.Params{})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, called.Load(), "job function called on a cancelled context")
+	job.mu.Lock()
+	assert.True(t, job.Finished)
+	assert.False(t, job.Success)
+	assert.Equal(t, context.Canceled.Error(), job.Error)
+	job.mu.Unlock()
+
+	// An async job is detached from the caller's context so still runs
+	job, _, err = jobs.NewJob(ctx, fn, rc.Params{"_async": true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		return job.Finished
+	}, 10*time.Second, time.Millisecond)
+	job.mu.Lock()
+	assert.True(t, job.Success)
+	job.mu.Unlock()
+	assert.True(t, called.Load())
 }

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
 
 	_ "github.com/rclone/rclone/backend/local"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/ranges"
@@ -21,6 +23,7 @@ import (
 
 // TestMain drives the tests
 func TestMain(m *testing.M) {
+	fs.SetLogger(countingLogger{slog.Default().Handler()}) // once, as goroutines of earlier tests may still log
 	fstest.TestMain(m)
 }
 
@@ -49,6 +52,18 @@ func (item *testItem) FindMissing(r ranges.Range) (outr ranges.Range) {
 	// Clip returned block to size of file
 	outr.Clip(item.size)
 	return outr
+}
+
+// RunStart returns the start of the bytes which reach up to pos.
+func (item *testItem) RunStart(pos int64) int64 {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	for _, r := range item.rs {
+		if r.Pos <= pos && pos <= r.End() {
+			return r.Pos
+		}
+	}
+	return pos
 }
 
 // WriteAtNoOverwrite writes b to the file, but will not overwrite
@@ -166,7 +181,7 @@ func TestDownloaders(t *testing.T) {
 		defer cancel(dls)
 
 		dls.mu.Lock()
-		dls.errorCount = maxErrorCount + 1
+		dls.errorCount = dls.opt.DownloaderMaxErrors + 1
 		dls.lastErr = fmt.Errorf("vfs reader: failed to write to cache file: %w", errors.New("no space left on device"))
 		// A waiter for a range that isn't downloaded yet, so kickWaiters
 		// doesn't dispatch it immediately and reaches the errorCount check.
@@ -192,4 +207,305 @@ func TestDownloaders(t *testing.T) {
 		require.NoError(t, err, "a successful write must not fail due to unrelated stale state")
 		assert.Equal(t, len(p), n)
 	})
+
+	t.Run("NoWaitersClearsStaleError", func(t *testing.T) {
+		item, dls := newTest()
+		defer cancel(dls)
+
+		dls.mu.Lock()
+		dls.errorCount = dls.opt.DownloaderMaxErrors + 1
+		dls.lastErr = errors.New("transient source error")
+		dls.mu.Unlock()
+
+		require.NoError(t, dls.kickWaiters())
+
+		dls.mu.Lock()
+		assert.Zero(t, dls.errorCount)
+		assert.NoError(t, dls.lastErr)
+		dls.mu.Unlock()
+
+		r := ranges.Range{Pos: 0, Size: 1024}
+		require.NoError(t, dls.Download(r))
+		assert.True(t, item.HasRange(r))
+	})
+
+	t.Run("StalePermanentErrorDoesNotFailFreshDownload", func(t *testing.T) {
+		item, dls := newTest()
+		defer cancel(dls)
+
+		dls.mu.Lock()
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.errorCount = 1
+		dls.mu.Unlock()
+
+		r := ranges.Range{Pos: 0, Size: size - 1}
+		err := dls.Download(r)
+		require.NoError(t, err)
+		assert.True(t, item.HasRange(r))
+	})
+
+	t.Run("ClosedDownloadersRejectNewWork", func(t *testing.T) {
+		_, dls := newTest()
+		require.NoError(t, dls.Close(nil))
+
+		err := dls.Download(ranges.Range{Pos: 0, Size: 1024})
+		require.ErrorIs(t, err, ErrClosed)
+		err = dls.EnsureDownloader(ranges.Range{Pos: 0, Size: 1024})
+		require.ErrorIs(t, err, ErrClosed)
+	})
+
+	t.Run("TerminalErrorFailsWaitersWithActiveDownloader", func(t *testing.T) {
+		_, dls := newTest()
+		defer cancel(dls)
+
+		waiterCh := make(chan error, 1)
+		dls.mu.Lock()
+		dls.dls = append(dls.dls, &downloader{
+			quit: make(chan struct{}),
+			kick: make(chan struct{}, 1),
+			dls:  dls,
+		})
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.errorCount = 1
+		dls.waiters = append(dls.waiters, waiter{
+			r:       ranges.Range{Pos: 0, Size: 1024},
+			errChan: waiterCh,
+		})
+		dls.mu.Unlock()
+
+		err := dls.kickWaiters()
+		require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		select {
+		case got := <-waiterCh:
+			assert.ErrorIs(t, got, fs.ErrorObjectNotFound)
+		default:
+			t.Fatal("waiter was not failed with the terminal error")
+		}
+	})
+
+	t.Run("CanceledContextFailsPendingWaiter", func(t *testing.T) {
+		cancelCtx, cancelNow := context.WithCancel(context.Background())
+		item := &testItem{t: t, size: 1024}
+		opt := vfscommon.Opt
+		dls := New(cancelCtx, item, &opt, remote, src)
+		defer func() { assert.NoError(t, dls.Close(nil)) }()
+
+		waiterCh := make(chan error, 1)
+		dls.mu.Lock()
+		dls.waiters = append(dls.waiters, waiter{r: ranges.Range{Pos: 0, Size: 1024}, errChan: waiterCh})
+		dls.mu.Unlock()
+		cancelNow()
+
+		err := dls.kickWaiters()
+		require.ErrorIs(t, err, context.Canceled)
+		select {
+		case got := <-waiterCh:
+			assert.ErrorIs(t, got, context.Canceled)
+		default:
+			t.Fatal("waiter was not failed after context cancellation")
+		}
+	})
+
+	t.Run("FreshDownloadIgnoresClosedStaleError", func(t *testing.T) {
+		item, dls := newTest()
+		defer cancel(dls)
+
+		dls.mu.Lock()
+		dls.dls = append(dls.dls, &downloader{_closed: true})
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.errorCount = 1
+		dls.mu.Unlock()
+
+		r := ranges.Range{Pos: 0, Size: 1024}
+		require.NoError(t, dls.Download(r))
+		assert.True(t, item.HasRange(r))
+	})
+
+	t.Run("LateClosedDownloaderErrorDoesNotPoisonState", func(t *testing.T) {
+		_, dls := newTest()
+		defer cancel(dls)
+
+		old := &downloader{_closed: true}
+		dls.mu.Lock()
+		dls.lastErr = nil
+		dls.errorCount = 0
+		dls.mu.Unlock()
+		dls.countErrorsFor(old, 0, fs.ErrorObjectNotFound)
+
+		dls.mu.Lock()
+		assert.NoError(t, dls.lastErr)
+		assert.Zero(t, dls.errorCount)
+		dls.mu.Unlock()
+	})
+
+	t.Run("DownloaderIdleTime", func(t *testing.T) {
+		item := &testItem{
+			t:    t,
+			size: size,
+		}
+		opt := vfscommon.Opt
+		opt.DownloaderIdleTime = fs.Duration(50 * time.Millisecond)
+		dls := New(ctx, item, &opt, remote, src)
+		defer cancel(dls)
+
+		r := ranges.Range{Pos: 40 * 1024 * 1024, Size: 250}
+		require.NoError(t, dls.EnsureDownloader(r))
+		assert.Eventually(t, func() bool {
+			return item.HasRange(r)
+		}, 10*time.Second, 10*time.Millisecond)
+
+		dls.mu.Lock()
+		dl := dls.dls[0]
+		dls.mu.Unlock()
+		assert.Eventually(t, func() bool {
+			dl.mu.Lock()
+			defer dl.mu.Unlock()
+			return dl.stop
+		}, 2*time.Second, 10*time.Millisecond, "an idle downloader should stop after --vfs-cache-downloader-idle-time")
+	})
+
+	t.Run("DownloaderMaxErrors", func(t *testing.T) {
+		for _, test := range []struct {
+			name      string
+			maxErrors int
+			wantErr   bool
+		}{
+			{name: "Exceeded", maxErrors: 2, wantErr: true},
+			{name: "NotExceeded", maxErrors: 10, wantErr: false},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				item := &testItem{
+					t:    t,
+					size: size,
+				}
+				opt := vfscommon.Opt
+				opt.DownloaderMaxErrors = test.maxErrors
+				dls := New(ctx, item, &opt, remote, src)
+				defer cancel(dls)
+
+				boom := errors.New("boom")
+				dls.mu.Lock()
+				dls.errorCount = 3
+				dls.lastErr = boom
+				dls.waiters = append(dls.waiters, waiter{
+					r:       ranges.Range{Pos: 10 * 1024 * 1024, Size: 250},
+					errChan: make(chan error, 1),
+				})
+				dls.mu.Unlock()
+
+				err := dls.kickWaiters()
+				if test.wantErr {
+					assert.ErrorIs(t, err, boom)
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		}
+	})
+
+	t.Run("DownloaderMaxErrorsTerminalStopsFirst", func(t *testing.T) {
+		item := &testItem{t: t, size: size}
+		opt := vfscommon.Opt
+		opt.DownloaderMaxErrors = 1000
+		dls := New(ctx, item, &opt, remote, src)
+		defer cancel(dls)
+
+		errChan := make(chan error, 1)
+		dls.mu.Lock()
+		dls.errorCount = 1
+		dls.lastErr = fs.ErrorObjectNotFound
+		dls.waiters = append(dls.waiters, waiter{r: ranges.Range{Pos: 10 * 1024 * 1024, Size: 250}, errChan: errChan})
+		dls.mu.Unlock()
+
+		require.ErrorIs(t, dls.kickWaiters(), fs.ErrorObjectNotFound)
+		require.ErrorIs(t, <-errChan, fs.ErrorObjectNotFound)
+	})
+
+	t.Run("DownloaderIdleTimeLongerStaysAlive", func(t *testing.T) {
+		start := func(idle time.Duration) *downloader {
+			item := &testItem{t: t, size: size}
+			opt := vfscommon.Opt
+			opt.DownloaderIdleTime = fs.Duration(idle)
+			dls := New(ctx, item, &opt, remote, src)
+			t.Cleanup(func() { cancel(dls) })
+			r := ranges.Range{Pos: 0, Size: 250}
+			require.NoError(t, dls.EnsureDownloader(r))
+			require.Eventually(t, func() bool { return item.HasRange(r) }, 10*time.Second, 10*time.Millisecond)
+			dls.mu.Lock()
+			defer dls.mu.Unlock()
+			return dls.dls[0]
+		}
+		long := start(time.Hour)
+		short := start(50 * time.Millisecond)
+		stopped := func(dl *downloader) bool {
+			dl.mu.Lock()
+			defer dl.mu.Unlock()
+			return dl.stop || dl._closed
+		}
+		require.Eventually(t, func() bool { return stopped(short) }, 2*time.Second, 10*time.Millisecond)
+		assert.False(t, stopped(long), "a downloader must stay alive within --vfs-cache-downloader-idle-time")
+	})
+}
+
+type failingOpenObject struct {
+	fs.Object
+	mu       sync.Mutex
+	calls    int
+	failures int
+	err      error
+}
+
+func (o *failingOpenObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	o.mu.Lock()
+	o.calls++
+	call := o.calls
+	o.mu.Unlock()
+	if call <= o.failures {
+		return nil, o.err
+	}
+	return o.Object.Open(ctx, options...)
+}
+
+func (o *failingOpenObject) openCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.calls
+}
+
+func TestDownloadersFatalErrorDoesNotRetry(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx := context.Background()
+	size := int64(2 * 1024 * 1024)
+	base, err := operations.RcatSize(ctx, r.Fremote, "fatal.bin", io.NopCloser(readers.NewPatternReader(size)), size, time.Now(), nil)
+	require.NoError(t, err)
+	src := &failingOpenObject{Object: base, failures: 1, err: fs.ErrorObjectNotFound}
+	item := &testItem{t: t, size: size}
+	opt := vfscommon.Opt
+	dls := New(ctx, item, &opt, "fatal.bin", src)
+	t.Cleanup(func() { assert.NoError(t, dls.Close(nil)) })
+
+	err = dls.Download(ranges.Range{Pos: 0, Size: 1024})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	assert.Equal(t, 1, src.openCount())
+}
+
+func TestDownloadersRetriesTransientErrorWithBackoff(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx := context.Background()
+	size := int64(2 * 1024 * 1024)
+	base, err := operations.RcatSize(ctx, r.Fremote, "retry.bin", io.NopCloser(readers.NewPatternReader(size)), size, time.Now(), nil)
+	require.NoError(t, err)
+	src := &failingOpenObject{Object: base, failures: 1, err: errors.New("temporary upstream error")}
+	item := &testItem{t: t, size: size}
+	opt := vfscommon.Opt
+	dls := New(ctx, item, &opt, "retry.bin", src)
+	t.Cleanup(func() { assert.NoError(t, dls.Close(nil)) })
+
+	start := time.Now()
+	err = dls.Download(ranges.Range{Pos: 0, Size: 1024})
+	require.NoError(t, err)
+	assert.Equal(t, 2, src.openCount())
+	assert.True(t, item.HasRange(ranges.Range{Pos: 0, Size: 1024}))
+	assert.GreaterOrEqual(t, time.Since(start), retryBaseDelay/2)
 }

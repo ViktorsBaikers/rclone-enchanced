@@ -3,17 +3,23 @@ package vfscache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
 	fscache "github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
@@ -24,6 +30,7 @@ import (
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/file"
+	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/lib/systemd"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -41,27 +48,59 @@ import (
 // Cache opened files
 type Cache struct {
 	// read only - no locking needed to read these
-	ctx        context.Context      // context for cache lifetime
-	fremote    fs.Fs                // fs for the remote we are caching
-	fcache     fs.Fs                // fs for the cache directory
-	fcacheMeta fs.Fs                // fs for the cache metadata directory
-	opt        *vfscommon.Options   // vfs Options
-	root       string               // root of the cache directory
-	metaRoot   string               // root of the cache metadata directory
-	hashType   hash.Type            // hash to use locally and remotely
-	hashOption *fs.HashesOption     // corresponding OpenOption
-	writeback  *writeback.WriteBack // holds Items for writeback
-	avFn       AddVirtualFn         // if set, can be called to add dir entries
+	ctx        context.Context                       // context for cache lifetime
+	fremote    fs.Fs                                 // fs for the remote we are caching
+	fcache     fs.Fs                                 // fs for the cache directory
+	fcacheMeta fs.Fs                                 // fs for the cache metadata directory
+	opt        *vfscommon.Options                    // vfs Options
+	root       string                                // root of the cache directory
+	metaRoot   string                                // root of the cache metadata directory
+	metaTmp    string                                // fork-owned temporary directory for atomic metadata saves
+	run        string                                // identifies this Cache in the metadata it saves
+	dedicated  string                                // parent holding vfs/ and vfsMeta/ for this cache
+	hashType   hash.Type                             // hash to use locally and remotely
+	hashOption *fs.HashesOption                      // corresponding OpenOption
+	writeback  *writeback.WriteBack                  // holds Items for writeback
+	avFn       AddVirtualFn                          // if set, can be called to add dir entries
+	localFn    func(remote string, size int64) error // if set, adds a local-only overlay entry
+	localRmFn  func(remote string)                   // if set, drops a local-only overlay entry
+	uploadedFn UploadedFn                            // gets the object of each uploaded file, protected by mu
+	uploaded   map[string]fs.Object                  // objects from before uploadedFn was set, protected by mu
 
-	mu            sync.Mutex       // protects the following variables
-	cond          sync.Cond        // cond lock for synchronous cache cleaning
-	item          map[string]*Item // files/directories in the cache
-	errItems      map[string]error // items in error state
-	used          int64            // total size of files in the cache
-	outOfSpace    bool             // out of space
-	cleanerKicked bool             // some thread kicked the cleaner upon out of space
-	kickerMu      sync.Mutex       // mutex for cleanerKicked
-	kick          chan struct{}    // channel for kicking clear to start
+	reconcileWG   sync.WaitGroup     // background guarded reconciliations
+	syncWG        sync.WaitGroup     // syncer and cleaner
+	syncMu        sync.Mutex         // protects toSync
+	toSync        map[*Item]struct{} // new files to sync in the background
+	syncKick      chan struct{}      // toSync has items
+	syncDelay     time.Duration      // how long to collect items
+	noHoles       sync.Once          // says that the file system does not know its holes
+	reserveMu     sync.Mutex         // protects the reserve file
+	hasCleaner    atomic.Bool        // the cleaner runs
+	mu            sync.Mutex         // protects the following variables
+	cond          sync.Cond          // cond lock for synchronous cache cleaning
+	item          map[string]*Item   // files/directories in the cache
+	errItems      map[string]error   // items in error state
+	used          int64              // total size of files in the cache
+	outOfSpace    bool               // out of space
+	cleanerKicked bool               // some thread kicked the cleaner upon out of space
+	kickerMu      sync.Mutex         // mutex for cleanerKicked
+	kick          chan struct{}      // channel for kicking clear to start
+	preservedUsed int64              // bytes held by kept-aside unreadable-metadata data files
+	preservedNote bool               // the quota note about preserved data was logged
+	cleaned       [5]int64           // what the last log line of clean said, only for clean
+	cleanedAt     time.Time          // and when
+
+	moving map[string]bool // names of running moves, true for an old one that is free already, protected by mu
+	moved  *sync.Cond      // signals the end of a move, uses mu
+
+	unsettled map[string][]string // names of moves with errMoveUnknown by record, protected by mu
+	forgetFn  func(name string)   // if set, makes the directory tree list a file again, protected by mu
+
+	pausedMu sync.Mutex // protects paused; never held while taking another lock
+	paused   []*Pause   // those of directories
+
+	preservedMu sync.Mutex          // protects preserved; never held while taking another lock
+	preserved   map[string]struct{} // OS paths of kept-aside unreadable-metadata data files
 
 }
 
@@ -72,6 +111,49 @@ type Cache struct {
 // This is used when reloading the Cache and uploading items need to
 // go into the directory tree.
 type AddVirtualFn func(remote string, size int64, isDir bool) error
+
+// UploadedFn gets the object of a file after its upload. name is the one of
+// the item.
+type UploadedFn func(name string, o fs.Object)
+
+// SetUploaded sets the function which gives uploaded objects to the directory
+// tree. It gets those of the uploads which are done already at once.
+func (c *Cache) SetUploaded(fn UploadedFn) {
+	c.mu.Lock()
+	c.uploadedFn = fn
+	uploaded := c.uploaded
+	c.uploaded = nil
+	c.mu.Unlock()
+	for name, o := range uploaded {
+		fn(name, o)
+	}
+}
+
+// SetForget sets the function which makes the directory tree list a file again
+// that moved on the remote.
+func (c *Cache) SetForget(fn func(name string)) {
+	c.mu.Lock()
+	c.forgetFn = fn
+	c.mu.Unlock()
+}
+
+// noteUploaded gives an uploaded object to the directory tree. The file handle
+// which queued the upload may be of an earlier run or of an entry that the tree
+// has forgotten.
+func (c *Cache) noteUploaded(name string, o fs.Object) {
+	c.mu.Lock()
+	fn := c.uploadedFn
+	if fn == nil {
+		if c.uploaded == nil {
+			c.uploaded = make(map[string]fs.Object)
+		}
+		c.uploaded[name] = o
+	}
+	c.mu.Unlock()
+	if fn != nil {
+		fn(name, o)
+	}
+}
 
 // New creates a new cache hierarchy for fremote
 //
@@ -107,7 +189,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	}
 	fs.Debugf(fremote, "vfs cache: data root is %q", dataOSPath)
 	fs.Debugf(fremote, "vfs cache: metadata root is %q", metaOSPath)
-
+	metaTmpOSPath := file.UNCPath(filepath.Join(parentOSPath, "vfsMeta", metaTmpDir, relativeDirOSPath))
 	// Get (create) cache backends
 	var fdata, fmeta fs.Fs
 	if fdata, fmeta, err = getBackends(ctx, parentPath, relativeDirPath); err != nil {
@@ -124,18 +206,44 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		opt:        opt,
 		root:       dataOSPath,
 		metaRoot:   metaOSPath,
+		metaTmp:    metaTmpOSPath,
+		dedicated:  parentOSPath,
+		run:        uuid.NewString(),
 		item:       make(map[string]*Item),
+		moving:     make(map[string]bool),
+		unsettled:  make(map[string][]string),
 		errItems:   make(map[string]error),
+		preserved:  make(map[string]struct{}),
 		hashType:   hashType,
 		hashOption: hashOption,
 		writeback:  writeback.New(ctx, opt),
 		avFn:       avFn,
+		syncKick:   make(chan struct{}, 1),
+		syncDelay:  time.Second,
+	}
+
+	c.moved = sync.NewCond(&c.mu)
+	if guard, ok := fremote.(fs.GuardedWriteFs); ok && guard.GuardedWriteEnabled() {
+		c.writeback.SetTerminalStops(true)
+	}
+
+	if err = c.finishSaves(); err != nil {
+		return nil, fmt.Errorf("failed to clear metadata temporary directory: %w", err)
 	}
 
 	// load in the cache and metadata off disk
+	c.writeback.Suspend() // until all are known, as the oldest goes first
 	err = c.reload(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cache: %w", err)
+	}
+	unsent, _ := c.unsent()
+	if due, next := c.writeback.Resume(); unsent != "" {
+		then := ""
+		if next > 0 {
+			then = fmt.Sprintf(", the next one in %v", next.Round(time.Second))
+		}
+		fs.Logf(fremote, "vfs cache: %s, %d of them are due now%s", unsent, due, then)
 	}
 
 	// Remove any empty directories
@@ -145,7 +253,15 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c.kick = make(chan struct{}, 1)
 	c.cond = sync.Cond{L: &c.mu}
 
-	go c.cleaner(ctx)
+	c.reserveMu.Lock()
+	c._fillReserve()
+	c.reserveMu.Unlock()
+	c.hasCleaner.Store(true)
+	c.syncWG.Go(func() { c.cleaner(ctx) })
+	c.syncWG.Go(func() { c.syncer(ctx) })
+	if len(c.unsettled) > 0 {
+		c.syncWG.Go(func() { c.settleMoves(ctx) })
+	}
 
 	return c, nil
 }
@@ -176,7 +292,13 @@ func (c *Cache) Stats() (out rc.Params) {
 // Queue returns info about the Cache
 func (c *Cache) Queue() (out rc.Params) {
 	out = make(rc.Params)
-	out["queue"] = c.writeback.Queue()
+	queue := c.writeback.Queue()
+	for i := range queue {
+		if item := c.DirtyItem(queue[i].Name); item != nil && queue[i].Held == "" {
+			queue[i].Held = item.cutOffReason() // or it is only known once the upload is due
+		}
+	}
+	out["queue"] = queue
 	return out
 }
 
@@ -187,6 +309,185 @@ func (c *Cache) Queue() (out rc.Params) {
 func (c *Cache) QueueSetExpiry(id writeback.Handle, expiry time.Time, relative time.Duration) error {
 	return c.writeback.SetExpiry(id, expiry, relative)
 }
+
+// metaTmpDir holds temporary metadata files outside every mirrored metadata
+// tree. '#' cannot occur in a remote name, so it never collides with one.
+const metaTmpDir = "#vfsMetaTmp"
+
+// movePrefix starts the name of the record of a move, see Item._recordMove.
+const movePrefix = "move-"
+
+// dirMovePrefix is that of a directory. It sorts behind movePrefix, as the
+// interrupted move of a file in the directory has to be finished first.
+const dirMovePrefix = "movedir-"
+
+// The metadata of changed files must be saved on a full disk too, or they can be
+// neither read nor uploaded. So this file keeps some space for that. finishSaves
+// removes it at the start, which makes room for the reload.
+const (
+	reserveFile = ".reserve"
+	reserveSize = 1 << 20
+	reserveStep = 64 << 10
+)
+
+// withReserve runs save, which writes a small file. If the disk is full it does
+// that with space from the reserve.
+func (c *Cache) withReserve(save func() error) error {
+	err := save()
+	if !fserrors.IsErrNoSpace(err) {
+		return err
+	}
+	c.reserveMu.Lock()
+	defer c.reserveMu.Unlock()
+	osPath := filepath.Join(c.metaTmp, reserveFile)
+	for fserrors.IsErrNoSpace(err) {
+		fi, statErr := os.Stat(osPath)
+		if statErr != nil || fi.Size() == 0 {
+			return err
+		}
+		if truncErr := os.Truncate(osPath, max(0, fi.Size()-reserveStep)); truncErr != nil {
+			return errors.Join(err, truncErr)
+		}
+		err = save()
+	}
+	c._fillReserve()
+	return err
+}
+
+// _fillReserve makes the reserve as large as it should be, or as the disk allows.
+//
+// Call with reserveMu held.
+func (c *Cache) _fillReserve() {
+	osPath := filepath.Join(c.metaTmp, reserveFile)
+	if fi, err := os.Stat(osPath); err == nil && fi.Size() >= reserveSize {
+		return
+	}
+	err := createDir(c.metaTmp)
+	if err == nil {
+		var out *os.File
+		if out, err = file.OpenFile(osPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+			for fi, statErr := out.Stat(); err == nil && statErr == nil && fi.Size() < reserveSize; fi, statErr = out.Stat() {
+				_, err = out.Write(make([]byte, 4096))
+			}
+			err = errors.Join(err, out.Close())
+		}
+	}
+	if err != nil {
+		fs.Debugf(c.fremote, "vfs cache: no full reserve for metadata: %v", err)
+	}
+}
+
+// finishSaves finishes the moves which a crash interrupted and removes
+// interrupted saves, whose target was never replaced.
+func (c *Cache) finishSaves() error {
+	entries, err := os.ReadDir(c.metaTmp)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), moveCheckTimeout)
+	defer cancel()
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue // of a cache for a directory of this remote
+		}
+		osPath := filepath.Join(c.metaTmp, entry.Name())
+		if strings.HasPrefix(entry.Name(), movePrefix) || strings.HasPrefix(entry.Name(), dirMovePrefix) {
+			if err := c.finishMove(ctx, osPath); err != nil {
+				fs.Errorf(c.fremote, "vfs cache: failed to finish an interrupted rename: %v", err)
+			}
+		} else if err := os.Remove(osPath); err != nil && !os.IsNotExist(err) {
+			fs.Errorf(c.fremote, "vfs cache: failed to remove an interrupted metadata save: %v", err)
+		}
+	}
+	return nil
+}
+
+func (c *Cache) finishMove(ctx context.Context, record string) error {
+	body, err := os.ReadFile(record)
+	if err != nil {
+		return err
+	}
+	var info Info
+	if err = json.Unmarshal(body, &info); err != nil || info.MoveTo == "" || info.MoveData == "" {
+		fs.Errorf(c.fremote, "vfs cache: ignoring a damaged or old record of a rename: %v", err)
+		return os.Remove(record)
+	}
+	from, to := info.MoveFrom, info.MoveTo
+	if info.MoveDir {
+		return c.finishDirMove(record, info)
+	} else if info.MoveCheck {
+		goOn, err := c.checkRemoteMove(ctx, record, info)
+		if errors.Is(err, errMoveUnknown) {
+			c.mu.Lock()
+			c.unsettled[record] = []string{from, to}
+			c.mu.Unlock()
+			return fmt.Errorf("%q to %q: %w", from, to, err)
+		} else if err != nil {
+			_, keepErr := c.keepData(to) // or it could be sent over the file that moved
+			return errors.Join(err, keepErr, os.Remove(record))
+		} else if !goOn {
+			return nil
+		}
+		return c.finishMove(ctx, record)
+	}
+	fromID, fromErr := dataID(c.toOSPath(from))
+	toID, toErr := dataID(c.toOSPath(to))
+	if err = errors.Join(fromErr, toErr); err != nil {
+		return errors.Join(err, os.Remove(record))
+	}
+	copied := c.wasCopied(info)
+	isNew, isOld := sameData(toID, info.MoveData, copied), sameData(toID, info.MoveOver, copied)
+	switch same := c.sameFile(info, to); {
+	case same && sameData(fromID, info.MoveData, copied) && c.sameFile(info, from):
+		if _, err = c.createItemDir(to); err != nil {
+			return errors.Join(err, os.Remove(record))
+		}
+		if err = rename(c.toOSPath(from), c.toOSPath(to)); err != nil {
+			return errors.Join(err, os.Remove(record))
+		}
+		fromID = noData
+	case same && isNew && !isOld: // the data has moved already
+		if _, err = c.createItemDir(to); err != nil {
+			return errors.Join(err, os.Remove(record))
+		}
+	case same && isNew == isOld && toID != noData && (copied || sameData(toID, info.MoveData, true)) && (fromID == noData || !c.sameFile(info, from)):
+		// It can be the only copy of unsent changes, but also the replaced file.
+		kept, err := c.keepData(to)
+		fs.Errorf(to, "vfs cache: rclone ended while %q was renamed to this, and the cached data can be of either file. Kept it as %q", from, filepath.Base(kept))
+		return errors.Join(err, os.Remove(record))
+	default:
+		return c.ignoreRecord(record, info)
+	}
+	// Whatever fails, the record goes. A later start would move another file.
+	if fromID == noData {
+		if err = os.Remove(c.toOSPathMeta(from)); err != nil && !os.IsNotExist(err) {
+			fs.Errorf(from, "vfs cache: failed to remove metadata of a renamed file: %v", err)
+		}
+	}
+	if err = os.Rename(record, c.toOSPathMeta(to)); err != nil {
+		kept, keepErr := c.keepData(to)
+		return errors.Join(fmt.Errorf("failed to replace metadata, kept the data of %q as %q: %w", to, filepath.Base(kept), err), keepErr, os.Remove(record))
+	}
+	fs.Infof(to, "vfs cache: finished an interrupted rename from %q", from)
+	return nil
+}
+
+// keepData puts the data of a file aside whose metadata can not be used.
+func (c *Cache) keepData(name string) (kept string, err error) {
+	if kept, err = keepAside(c.toOSPath(name)); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	c.addPreserved(kept)
+	if err = os.Remove(c.toOSPathMeta(name)); os.IsNotExist(err) {
+		err = nil
+	}
+	return kept, err
+}
+
+// metaTempName matches the names os.CreateTemp gives metadata saves.
+var metaTempName = regexp.MustCompile(`^\.admission-[0-9]+$`)
 
 // createDir creates a directory path, along with any necessary parents
 func createDir(dir string) error {
@@ -280,6 +581,51 @@ func (c *Cache) toOSPathMeta(name string) string {
 	return filepath.Join(c.metaRoot, toOSPath(name))
 }
 
+// _makeRoom removes what a deleted folder left in the cache where the file name
+// goes, or a deleted file where a folder above it goes. Unsent changes stay. It
+// reports whether the lock was released meanwhile.
+//
+// call with cache mutex locked
+func (c *Cache) _makeRoom(name string) (released bool) {
+	var old []*Item
+	fi, err := os.Lstat(c.toOSPath(name))
+	if err != nil {
+		for dir := vfscommon.FindParent(name); dir != ""; dir = vfscommon.FindParent(dir) {
+			if item := c.item[dir]; item != nil {
+				old = append(old, item)
+			}
+		}
+	} else if fi.IsDir() {
+		for below, item := range c.item {
+			if strings.HasPrefix(below, name+"/") {
+				old = append(old, item)
+			}
+		}
+	}
+	for _, item := range old {
+		if item.inGrace() {
+			released = true
+			c.mu.Unlock()
+			item.endGrace()
+			c.mu.Lock()
+		}
+		if c.item[item.GetName()] == item {
+			c.removeNotInUse(item, 0, false)
+		}
+	}
+	if err == nil && fi.IsDir() {
+		c.purgeEmptyDirs(name, false)
+	}
+	return released
+}
+
+// makeRoom is _makeRoom without the lock held.
+func (c *Cache) makeRoom(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c._makeRoom(clean(name))
+}
+
 // _get gets name from the cache or creates a new one
 //
 // It returns the item and found as to whether this item was found in
@@ -289,31 +635,74 @@ func (c *Cache) toOSPathMeta(name string) string {
 //
 // must be called with mu held
 func (c *Cache) _get(name string) (item *Item, found bool) {
-	item = c.item[name]
-	found = item != nil
-	if !found {
-		item = newItem(c, name)
-		c.item[name] = item
+	for {
+		for c.moving[name] {
+			c.moved.Wait()
+		}
+		item = c.item[name]
+		found = item != nil
+		if c._isUnsettled(name) {
+			item = &Item{c: c, name: name}
+			item.cond = sync.Cond{L: &item.mu}
+			item._unreadableMeta(errMoveUnknown)
+			return item, false
+		}
+		if found {
+			return item, true
+		}
+		if !c._makeRoom(name) {
+			item = newItem(c, name)
+			c.item[name] = item
+			return item, false
+		}
 	}
-	return item, found
 }
 
-// put puts item under name in the cache
-//
-// It returns an old item if there was one or nil if not.
-//
-// name should be a remote path not an osPath
-func (c *Cache) put(name string, item *Item) (oldItem *Item) {
-	name = clean(name)
+// beginMove waits until no other move of one of the names runs. The caller has
+// to call endMove.
+func (c *Cache) beginMove(name, newName string) {
 	c.mu.Lock()
-	oldItem = c.item[name]
-	if oldItem != item {
-		c.item[name] = item
-	} else {
-		oldItem = nil
+	defer c.mu.Unlock()
+	for {
+		_, busy := c.moving[name]
+		_, newBusy := c.moving[newName]
+		if !busy && !newBusy {
+			break
+		}
+		c.moved.Wait()
 	}
-	c.mu.Unlock()
-	return oldItem
+	c.moving[name], c.moving[newName] = false, false
+}
+
+func (c *Cache) endMove(name, newName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.moving, name)
+	delete(c.moving, newName)
+	c.moved.Broadcast()
+}
+
+// put puts item in the cache if the cleaner has dropped it, unless it has lost
+// its name meanwhile.
+func (c *Cache) put(item *Item) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item.mu.Lock()
+	name, unlinked := item.name, item.unlinked
+	item.mu.Unlock()
+	oldItem := c.item[name]
+	if unlinked || oldItem == item {
+		return nil
+	}
+	if oldItem != nil {
+		oldItem.mu.Lock()
+		defer oldItem.mu.Unlock()
+		if oldItem.opens != 0 {
+			return fmt.Errorf("internal error: item %q already open in the cache", name)
+		}
+	}
+	c.item[name] = item
+	return nil
 }
 
 // InUse returns whether the name is in use in the cache
@@ -330,6 +719,20 @@ func (c *Cache) InUse(name string) bool {
 	return item.inUse()
 }
 
+// RootOSPath returns the on-disk root of this cache's data directory.
+//
+// Offline quarantine takes the exclusive form of the shared lock a running
+// client holds while it serves writes.
+func (c *Cache) RootOSPath() string {
+	return c.root
+}
+
+// DedicatedRootOSPath returns the parent directory that holds this cache's
+// data and metadata trees. Offline quarantine operates on that root.
+func (c *Cache) DedicatedRootOSPath() string {
+	return c.dedicated
+}
+
 // DirtyItem returns the Item if it exists in the cache **and** is
 // dirty otherwise it returns nil.
 //
@@ -343,6 +746,404 @@ func (c *Cache) DirtyItem(name string) (item *Item) {
 		item = nil
 	}
 	return item
+}
+
+// HeldItem returns the sticky held reason for name, or "" if it is runnable.
+//
+// name should be a remote path not an osPath
+func (c *Cache) HeldItem(name string) string {
+	return c.heldItem(name, (*Item).HeldReason)
+}
+
+// GuardHeldItem is HeldItem for guard holds only. A write-back conflict hold
+// does not protect the file from an explicit remove or rename.
+func (c *Cache) GuardHeldItem(name string) string {
+	return c.heldItem(name, (*Item).guardHeldReason)
+}
+
+// InConflict reports whether the remote refused the changes under name, as it
+// has another file with this name.
+func (c *Cache) InConflict(name string) bool {
+	item := c.DirtyItem(name)
+	if item == nil {
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.info.Conflict
+}
+
+// CompletesCutOff reports whether newName is held for nothing else than that it was
+// cut off, and name is a complete file which can replace it.
+func (c *Cache) CompletesCutOff(name, newName string) bool {
+	if c.HeldItem(newName) != errHeldCutOff.Error() {
+		return false
+	}
+	item := c.DirtyItem(name)
+	if item == nil {
+		return true
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return !item.info.Unclosed && !item._isCutOff()
+}
+
+func (c *Cache) heldItem(name string, reason func(*Item) string) string {
+	name = clean(name)
+	if c.isUnsettled(name) {
+		return errMoveUnknown.Error()
+	}
+	c.mu.Lock()
+	item := c.item[name]
+	c.mu.Unlock()
+	if item == nil {
+		return ""
+	}
+	return reason(item)
+}
+
+// HeldInTree reports whether any held generation lives at or below dir.
+func (c *Cache) HeldInTree(dir string) bool {
+	return c.heldInTree(dir, (*Item).HeldReason)
+}
+
+// GuardHeldInTree is HeldInTree for guard holds only.
+func (c *Cache) GuardHeldInTree(dir string) bool {
+	return c.heldInTree(dir, (*Item).guardHeldReason)
+}
+
+func (c *Cache) heldInTree(dir string, reason func(*Item) string) bool {
+	dir = clean(dir)
+	prefix := dir + "/"
+	c.mu.Lock()
+	items := make([]*Item, 0, len(c.item))
+	for name, item := range c.item {
+		if name == dir || strings.HasPrefix(name, prefix) {
+			items = append(items, item)
+		}
+	}
+	unsettled := false
+	for _, names := range c.unsettled {
+		for _, name := range names {
+			unsettled = unsettled || name == dir || strings.HasPrefix(name, prefix)
+		}
+	}
+	c.mu.Unlock()
+	if unsettled {
+		return true
+	}
+	for _, item := range items {
+		if reason(item) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// AddLocal registers a local-only directory entry through the VFS callback.
+// It never resolves or creates anything on the remote.
+func (c *Cache) AddLocal(remote string, size int64) error {
+	if c.localFn == nil {
+		return errors.New("no local overlay function registered")
+	}
+	return c.localFn(remote, size)
+}
+
+// SetLocalRemove registers the callback which drops a local-only overlay entry
+// once its generation was adopted, so a listing binds the real object.
+func (c *Cache) SetLocalRemove(fn func(remote string)) {
+	c.localRmFn = fn
+}
+
+// guardReconcileSleep, when set, replaces the background backoff wait.
+var guardReconcileSleep atomic.Pointer[func(context.Context, time.Duration) bool]
+
+// SetGuardReconcileSleepForTest replaces the wait between background guarded
+// reconciliations for caches started afterwards and returns a restore
+// function. It exists for tests only.
+func SetGuardReconcileSleepForTest(fn func(ctx context.Context, d time.Duration) bool) (restore func()) {
+	previous := guardReconcileSleep.Swap(&fn)
+	return func() { guardReconcileSleep.Store(previous) }
+}
+
+// reconcileSleep waits d and reports false once ctx ends.
+func reconcileSleep(ctx context.Context, d time.Duration) bool {
+	if fn := guardReconcileSleep.Load(); fn != nil {
+		return (*fn)(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// syncSoon has the item synced in the background. So a power cut loses at most
+// the last seconds, and closing a new file does not wait for the disk.
+func (c *Cache) syncSoon(item *Item) {
+	c.syncMu.Lock()
+	if c.toSync == nil {
+		c.toSync = make(map[*Item]struct{})
+	}
+	c.toSync[item] = struct{}{}
+	c.syncMu.Unlock()
+	select {
+	case c.syncKick <- struct{}{}:
+	default:
+	}
+}
+
+// syncer syncs the items of syncSoon until the context is cancelled.
+func (c *Cache) syncer(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.syncKick:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(c.syncDelay):
+		}
+		c.syncMu.Lock()
+		items := c.toSync
+		c.toSync = nil
+		c.syncMu.Unlock()
+		dirs := make(map[string]struct{})
+		for item := range items {
+			if ctx.Err() != nil {
+				return
+			}
+			name, err := item.syncNew(dirs)
+			if err != nil {
+				fs.Errorf(name, "vfs cache: failed to sync a new file, a power cut may lose it before its upload: %v", err)
+			}
+		}
+		for dir := range dirs {
+			if err := syncDir(dir); err != nil && !os.IsNotExist(err) {
+				fs.Errorf(nil, "vfs cache: failed to sync directory: %v", err)
+			}
+		}
+	}
+}
+
+// WaitGuardedReconcile waits for background guarded reconciliations, which
+// end once the cache context is cancelled.
+func (c *Cache) WaitGuardedReconcile() {
+	c.reconcileWG.Wait()
+}
+
+// Wait ends all background work which writes to the cache, after its context
+// was cancelled.
+func (c *Cache) Wait() {
+	c.reconcileWG.Wait()
+	c.syncWG.Wait()
+	c.mu.Lock()
+	items := slices.Collect(maps.Values(c.item))
+	c.mu.Unlock()
+	for _, item := range items {
+		item.endGrace()
+		item.saveRead()
+	}
+	if unsent, held := c.unsent(); unsent != "" {
+		then := "are uploaded after the next start"
+		if held > 0 {
+			then = "the others " + then
+		}
+		fs.Logf(c.fremote, "vfs cache: %s, they stay in the cache and %s", unsent, then)
+	}
+}
+
+// unsent says how many files have changes that are not uploaded yet, if any. The
+// ones that were cut off wait for a new copy.
+func (c *Cache) unsent() (text string, cutOff int) {
+	files, size := 0, fs.SizeSuffix(0)
+	c.mu.Lock()
+	items := slices.Collect(maps.Values(c.item))
+	c.mu.Unlock()
+	for _, item := range items {
+		item.mu.Lock()
+		if item.info.Dirty && !item.unlinked {
+			files++
+			size += fs.SizeSuffix(item.info.Size)
+			if item._isCutOff() {
+				cutOff++
+			}
+		}
+		item.mu.Unlock()
+	}
+	if files > 0 {
+		text = fmt.Sprintf("%d files (%v) are not uploaded yet", files, size)
+	}
+	if cutOff > 0 {
+		text += fmt.Sprintf(" (%d of them are not complete and wait for a new copy)", cutOff)
+	}
+	return text, cutOff
+}
+
+// guardReconcileMaxDelay caps the background reconciliation backoff.
+const guardReconcileMaxDelay = 5 * time.Minute
+
+// SetLocalAdd registers the local-only overlay callback. It must be called
+// before ReconcileGuarded so restart-held generations stay readable.
+func (c *Cache) SetLocalAdd(fn func(remote string, size int64) error) {
+	c.localFn = fn
+}
+
+// ReconcileGuarded resolves every reloaded guarded generation before any of
+// them becomes runnable. Exact results turn clean under their authoritative
+// alias; everything else stays held and readable through a local overlay.
+func (c *Cache) ReconcileGuarded(ctx context.Context) {
+	c.mu.Lock()
+	items := make([]*Item, 0, len(c.item))
+	seen := make(map[*Item]struct{}, len(c.item))
+	for _, item := range c.item {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		items = append(items, item)
+	}
+	c.mu.Unlock()
+	sleep := reconcileSleep
+	if fn := guardReconcileSleep.Load(); fn != nil {
+		sleep = *fn
+	}
+	for _, item := range items {
+		adopted, err := item.reconcileGuard(ctx)
+		if ctx.Err() != nil {
+			// Shutdown: nothing is held, persisted or published.
+			return
+		}
+		if errors.Is(err, errGuardNeverAttempted) {
+			c.queueGuarded(item)
+			continue
+		}
+		if err != nil {
+			fs.Infof(item.name, "vfs cache: guarded generation stays held: %v", err)
+		}
+		if adopted {
+			// The clean item is discoverable through a normal listing, which
+			// carries the authoritative object. A virtual entry without one
+			// would let a nil-object open discard the clean cache file.
+			continue
+		}
+		item.mu.Lock()
+		retry := item._holdTransientLocked(err)
+		name, size, held := item.name, item.info.Size, item.guardHeld
+		item.mu.Unlock()
+		if held != "" {
+			if err := c.AddLocal(name, size); err != nil {
+				fs.Errorf(name, "vfs cache: failed to publish local overlay: %v", err)
+			}
+		}
+		if retry {
+			c.reconcileWG.Add(1)
+			go func() {
+				defer c.reconcileWG.Done()
+				c.retryReconcileGuarded(item, sleep)
+			}()
+		}
+	}
+}
+
+// queueGuarded lists a never-attempted guarded generation and queues it for
+// write-back like any dirty item.
+func (c *Cache) queueGuarded(item *Item) {
+	item.mu.Lock()
+	c.writeback.SetID(&item.writeBackID)
+	id, name, size := item.writeBackID, item.name, item.info.Size
+	item.mu.Unlock()
+	if err := c.AddVirtual(name, size, false); err != nil {
+		fs.Errorf(name, "vfs cache: failed to add virtual dir entry: %v", err)
+	}
+	fs.Infof(name, "vfs cache: queuing for upload in %v", c.opt.WriteBack)
+	c.writeback.Add(id, name, size, true, func(ctx context.Context) error {
+		return item.store(ctx, nil)
+	})
+}
+
+// retryReconcileGuarded reconciles one transiently held generation again with
+// exponential backoff for the cache lifetime, until it is adopted or durably
+// held. An adopted item leaves the local overlay for its real listing.
+func (c *Cache) retryReconcileGuarded(item *Item, sleep func(context.Context, time.Duration) bool) {
+	for delay := time.Second; sleep(c.ctx, delay); delay = min(delay*2, guardReconcileMaxDelay) {
+		// The overlay was published at the held name; adoption may re-home
+		// the item onto another alias.
+		item.mu.Lock()
+		held := item.name
+		item.mu.Unlock()
+		adopted, err := item.reconcileGuard(c.ctx)
+		if c.ctx.Err() != nil {
+			return
+		}
+		item.mu.Lock()
+		name := item.name
+		retry := !adopted && item._holdTransientLocked(err)
+		item.mu.Unlock()
+		if adopted && c.localRmFn != nil {
+			c.localRmFn(held)
+			if name != held {
+				c.localRmFn(name)
+			}
+		}
+		if !retry {
+			return
+		}
+		fs.Debugf(name, "vfs cache: guarded reconciliation retries in %v: %v", delay, err)
+	}
+}
+
+// AdoptAlias re-homes a guarded item onto its authoritative path. The backing
+// bytes keep their identity: no second copy is created and the upload
+// generation is unchanged. It refuses when another entry owns the target.
+func (c *Cache) AdoptAlias(item *Item, newName string) error {
+	newName = clean(newName)
+	if newName == "" {
+		return errors.New("vfs cache: empty guarded alias")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if other := c.item[newName]; other != nil && other != item {
+		return fmt.Errorf("vfs cache: guarded alias %q is occupied", newName)
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.name == newName {
+		return nil
+	}
+	if item.opens != 0 || item.fd != nil || item.downloaders != nil {
+		return errors.New("vfs cache: guarded alias cannot move an open item")
+	}
+	oldName := item.name
+	if _, err := os.Stat(c.toOSPath(newName)); err == nil {
+		return fmt.Errorf("vfs cache: guarded alias %q already has cache bytes", newName)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := rename(c.toOSPath(oldName), c.toOSPath(newName)); err != nil {
+		return err
+	}
+	if err := rename(c.toOSPathMeta(oldName), c.toOSPathMeta(newName)); err != nil {
+		return errors.Join(err, rename(c.toOSPath(newName), c.toOSPath(oldName)))
+	}
+	item.name = newName
+	delete(c.item, oldName)
+	c.item[newName] = item
+	if err := item._save(); err != nil {
+		item.name = oldName
+		delete(c.item, newName)
+		c.item[oldName] = item
+		return errors.Join(err,
+			rename(c.toOSPathMeta(newName), c.toOSPathMeta(oldName)),
+			rename(c.toOSPath(newName), c.toOSPath(oldName)))
+	}
+	fs.Infof(newName, "vfs cache: adopted authoritative guarded alias from %q", oldName)
+	return nil
 }
 
 // get gets a file name from the cache or creates a new one
@@ -367,6 +1168,174 @@ func (c *Cache) get(name string) (item *Item, found bool) {
 func (c *Cache) Item(name string) (item *Item) {
 	item, _ = c.get(name)
 	return item
+}
+
+// HandleItem gets the cache item for name for a file handle of owner, which
+// must call ReleaseHandle. Until then the item stays in the cache, so that a
+// change of the name reaches handles which have not opened the item yet.
+//
+// created says that the handle creates the file. Then an item which is still
+// held by handles of another file belongs to a file that is gone, as it does
+// after Leave. Changes through those handles fail.
+//
+// name should be a remote path not an osPath
+func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
+	name = clean(name)
+	c.mu.Lock()
+	item, _ := c._get(name)
+	item.mu.Lock()
+	if (created || item.left) && item.handles > 0 && item.owner != owner && !item.info.Dirty {
+		item.stale = true
+		item.mu.Unlock()
+		c.mu.Unlock()
+		c.remove(name, item, "file was deleted or replaced on the remote")
+		return c.HandleItem(name, owner, created)
+	}
+	defer c.mu.Unlock()
+	defer item.mu.Unlock()
+	if item.handles == 0 {
+		item.owner, item.left = owner, false
+	}
+	item.handles++
+	return item
+}
+
+// Leave notes that name has got another file and the item of the one before is
+// left to its handles. The next handle gets an item of its own.
+func (c *Cache) Leave(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if item := c.item[clean(name)]; item != nil {
+		item.mu.Lock()
+		item.left = item.handles > 0
+		item.mu.Unlock()
+	}
+}
+
+// HasHandle reports whether a file handle has the item of name.
+func (c *Cache) HasHandle(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item := c.item[clean(name)]
+	if item == nil {
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.handles > 0
+}
+
+// errUploaded says that an upload ended after the object of the file was read, or
+// that another version of it was opened. Then OpenHandle has to look again.
+var errUploaded = errors.New("vfs cache: the file was uploaded or replaced meanwhile")
+
+// OpenHandle opens the item for a file handle that has got item. object returns
+// the object of the file, which may be nil. As the end of an upload changes it,
+// it is read again if one ends meanwhile: the uploaded file would be taken for
+// one that was deleted on the remote. again is HandleItem for the file, or fails
+// if that is gone.
+func (c *Cache) OpenHandle(item *Item, object func() fs.Object, again func() (*Item, error)) (*Item, error) {
+	for {
+		item.mu.Lock()
+		uploads := item.uploads
+		item.mu.Unlock()
+		o := object()
+		if c.detachOther(item, o, uploads) {
+			fresh, err := again()
+			if err != nil {
+				return item, err
+			}
+			c.ReleaseHandle(item)
+			item = fresh
+			continue
+		}
+		if err := item.openUnlessUploaded(o, uploads); err != errUploaded {
+			return item, err
+		}
+	}
+}
+
+// detachOther reports whether a file handle that has got item and whose file had
+// the object o, which may be nil, after that many uploads needs another item.
+//
+// That is so if other handles have a version of the file open which was replaced
+// on the remote. They go on reading that version and can not write.
+func (c *Cache) detachOther(item *Item, o fs.Object, uploads int) bool {
+	item.mu.Lock()
+	other := item._hasOther(o)
+	item.mu.Unlock()
+	if !other {
+		return false
+	}
+	c.mu.Lock()
+	item.mu.Lock()
+	if item.uploads != uploads || !item._hasOther(o) || !item.unlinked && c.item[item.name] != item {
+		item.mu.Unlock()
+		c.mu.Unlock()
+		return false
+	}
+	if item.unlinked { // by another handle, before this one has opened it
+		item.mu.Unlock()
+		c.mu.Unlock()
+		return true
+	}
+	item.stale = true
+	c._detach(item, "stale (remote is different)")
+	c.mu.Unlock()
+	item._unlink()
+	item.mu.Unlock()
+	return true
+}
+
+// _hasOther reports whether the item has another version of the file than o and
+// handles which use that. One with changes is the file, whatever the remote has.
+//
+// Call with the lock held.
+func (item *Item) _hasOther(o fs.Object) bool {
+	ctx, fingerprint := item.c.ctx, item.info.Fingerprint
+	if item.info.Dirty || fingerprint == "" {
+		return false
+	}
+	if item.unlinked { // o can be gone too, and then it has no hash
+		return o != nil && !sameVersion(fingerprint, fs.Fingerprint(ctx, o, true))
+	}
+	return item.opens > 0 && (o == nil || fingerprint != fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint))
+}
+
+// RemoveCreated removes the item of a file which could not be created. It does
+// nothing and returns false if somebody else has a handle or changed the file.
+func (c *Cache) RemoveCreated(item *Item) bool {
+	c.mu.Lock()
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.unlinked || item.handles != 1 || item.info.Dirty || item.o != nil || item.info.Fingerprint != "" {
+		c.mu.Unlock()
+		return false
+	}
+	c._detach(item, "file could not be created")
+	c.mu.Unlock()
+	item._unlink()
+	return true
+}
+
+// ReleaseHandle gives back an item from HandleItem.
+func (c *Cache) ReleaseHandle(item *Item) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	item.handles--
+	if item.handles > 0 {
+		return
+	}
+	item.owner = nil
+	for item.unlinked && item.closing != nil { // a rename does not close the data after that
+		closing := item.closing
+		unlockMutexForCall(&item.mu, func() { <-closing })
+	}
+	if item.unlinked && item.handles == 0 && item.opens == 0 && item.fd != nil && item.graceTimer == nil {
+		if err := item._actualClose(nil, false); err != nil {
+			fs.Errorf(item.name, "vfs cache: failed to close the data of a replaced file: %v", err)
+		}
+	}
 }
 
 // Exists checks to see if the file exists in the cache or not.
@@ -419,22 +1388,93 @@ func rename(osOldPath, osNewPath string) error {
 
 // Rename the item in cache
 func (c *Cache) Rename(name string, newName string, newObj fs.Object) (err error) {
-	item, _ := c.get(name)
-	err = item.rename(name, newName, newObj)
-	if err != nil {
-		return err
-	}
+	return c.RenameCaptured(name, newName, newObj, nil, nil, nil)
+}
 
-	// Move the item in the cache
+// CaptureRename captures the guarded write destination at newName for a
+// pending new file, before a file rename changes any name. It returns nil,
+// nil when the rename does not re-capture.
+func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, error) {
 	c.mu.Lock()
-	if item, ok := c.item[name]; ok {
-		c.item[newName] = item
-		delete(c.item, name)
-	}
+	item := c.item[clean(name)]
 	c.mu.Unlock()
+	if item == nil {
+		return nil, nil
+	}
+	return item.captureRename(clean(newName))
+}
 
-	fs.Infof(name, "vfs cache: renamed in cache to %q", newName)
-	return nil
+// RenameCaptured renames the item in cache with the destination from
+// CaptureRename. A directory rename never re-captures. pause, if not nil, may
+// hold the uploads of the item and ends for it. commit, if not nil, has to run
+// its argument, which changes the name.
+func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture, pause *Pause, commit func(swap func() error) error) (err error) {
+	if commit == nil {
+		commit = func(swap func() error) error { return swap() }
+	}
+	return c.rename(clean(name), clean(newName), newObj, capture, true, pause, commit)
+}
+
+// DirRenameFile renames the item in the cache for a rename of a directory above.
+// commit has to run its argument, which changes the name. pause is as for
+// RenameCaptured. It does not replace a file with changes.
+func (c *Cache) DirRenameFile(name string, newName string, pause *Pause, commit func(swap func() error) error) error {
+	return c.rename(clean(name), clean(newName), nil, nil, false, pause, commit)
+}
+
+// rename renames the item in the cache. overwrites says that newName can be
+// another file, which goes. A directory takes its files along and replaces none.
+func (c *Cache) rename(name string, newName string, newObj fs.Object, capture *RenameCapture, overwrites bool, pause *Pause, commit renameCommit) (err error) {
+	c.makeRoom(newName)
+	for {
+		c.mu.Lock()
+		item := c.item[name]
+		c.mu.Unlock()
+		if item != nil {
+			if err = item.rename(name, newName, newObj, capture, overwrites, pause, commit); errors.Is(err, errUnlinked) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			fs.Infof(name, "vfs cache: renamed in cache to %q", newName)
+			return nil
+		}
+		// The replaced file still has to go.
+		var replaced *Item
+		created := false
+		err = commit(func() error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if created = c.item[name] != nil; created {
+				return errUnlinked
+			}
+			if !overwrites {
+				return nil // whatever has the new name belongs there
+			}
+			if replaced = c.item[newName]; replaced != nil {
+				replaced.mu.Lock()
+				defer replaced.mu.Unlock()
+				c._detach(replaced, "replaced by another file")
+			}
+			pause.dropRecord()
+			return nil
+		})
+		if replaced != nil {
+			replaced.mu.Lock()
+			replaced._unlink()
+			replaced.mu.Unlock()
+		}
+		if !created {
+			return err
+		}
+	}
+}
+
+// has reports whether there is an item for name.
+func (c *Cache) has(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.item[name] != nil
 }
 
 // DirExists checks to see if the directory exists in the cache or not.
@@ -444,8 +1484,8 @@ func (c *Cache) DirExists(name string) bool {
 	return err == nil
 }
 
-// DirRename the dir in cache
-func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
+// DirRename the dir in cache. pause is as for RenameCaptured.
+func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (err error) {
 	// Make sure names are / suffixed for reading keys out of c.item
 	if !strings.HasSuffix(oldDirName, "/") {
 		oldDirName += "/"
@@ -454,20 +1494,13 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 		newDirName += "/"
 	}
 
-	// Find all items to rename
-	var renames []string
-	c.mu.Lock()
-	for itemName := range c.item {
-		if strings.HasPrefix(itemName, oldDirName) {
-			renames = append(renames, itemName)
-		}
-	}
-	c.mu.Unlock()
-
 	// Rename the items
-	for _, itemName := range renames {
+	for _, itemName := range c.below(oldDirName) {
+		if c.dropUnused(itemName) {
+			continue // or it would replace the item that has the new name already
+		}
 		newPath := newDirName + itemName[len(oldDirName):]
-		renameErr := c.Rename(itemName, newPath, nil)
+		renameErr := c.rename(itemName, newPath, nil, nil, false, pause, func(swap func() error) error { return swap() })
 		if renameErr != nil {
 			err = renameErr
 		}
@@ -480,6 +1513,37 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 	return err
 }
 
+// dropUnused forgets the item of name if it is nothing but the name. Somebody who
+// asked for a file under its old name just after a rename leaves one behind.
+func (c *Cache) dropUnused(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item := c.item[name]
+	if item == nil {
+		return true
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.handles != 0 || item.opens != 0 || item.info.Dirty || item.fd != nil || item._exists() {
+		return false
+	}
+	delete(c.item, name)
+	return true
+}
+
+// below returns the names of the items in the directory dir, which ends in a
+// slash, and in those below it.
+func (c *Cache) below(dir string) (names []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name := range c.item {
+		if strings.HasPrefix(name, dir) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // Remove should be called if name is deleted
 //
 // This returns true if the file was in the transfer queue so may not
@@ -488,20 +1552,212 @@ func (c *Cache) Remove(name string) (wasWriting bool) {
 	name = clean(name)
 	c.mu.Lock()
 	item := c.item[name]
-	if item != nil {
-		delete(c.item, name)
-	}
 	c.mu.Unlock()
+	return c.remove(name, item, "file deleted")
+}
+
+// remove detaches item, which may be nil, from name for good: a handle which
+// has not opened it yet can not do so any more.
+func (c *Cache) remove(name string, item *Item, reason string) (wasWriting bool) {
 	if item == nil {
 		return false
 	}
-	return item.remove("file deleted")
+	c.mu.Lock()
+	if c.item[name] != item {
+		c.mu.Unlock()
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	c._detach(item, reason)
+	c.mu.Unlock()
+	return item._unlink()
 }
 
-// SetModTime should be called to set the modification time of the cache file
-func (c *Cache) SetModTime(name string, modTime time.Time) {
+// _detach takes the name and the files from item, both at once, so that a new
+// item of this name never meets them. Handles go on with the data.
+//
+// call with cache mutex and item mutex locked
+func (c *Cache) _detach(item *Item, reason string) {
+	if _, err := item._holdData(); err != nil {
+		fs.Errorf(item.name, "%v", err)
+	}
+	item._removeFile(reason)
+	item._removeMeta(reason)
+	item.unlinked = true
+	delete(c.item, item.name)
+}
+
+// Pause holds back the uploads of items and changes to them. It is taken before
+// the files change on the remote, where an upload would undo that or lose its
+// file.
+type Pause struct {
+	c      *Cache
+	items  []*Item
+	record string // see RecordMove
+	// see RecordDirMove
+	dirRecord string
+
+	dir   string        // see PauseDirUploads, "" for files
+	ended chan struct{} // closed by Resume, only for a directory
+
+	newDir  string        // see Arrive, protected by Cache.pausedMu like arrived
+	arrived chan struct{} // closed when the items are there
+}
+
+// PauseUploads stops the uploads of the changes under names, if there are any.
+// The caller has to call Resume. A rename in the cache does so too for the
+// items it renames or replaces.
+func (c *Cache) PauseUploads(names ...string) *Pause {
+	return c.pauseUploads(&Pause{c: c}, names...)
+}
+
+func (c *Cache) pauseUploads(pause *Pause, names ...string) *Pause {
+	slices.Sort(names) // or two of them could wait for each other
+	names = slices.Compact(names)
+	var stopped []string
+	var ids []writeback.Handle
+	for i := 0; i < len(names); i++ {
+		item := c.DirtyItem(names[i])
+		if item == nil {
+			continue
+		}
+		item.mu.Lock()
+		if item.admissionChanging {
+			// Start again with nothing held: who changes this one can be another
+			// rename, which got to a file that this pause has.
+			item.mu.Unlock()
+			pause.resumeItems()
+			item.mu.Lock()
+			for item.admissionChanging {
+				item.cond.Wait()
+			}
+			item.mu.Unlock()
+			pause.items, stopped, ids = nil, nil, nil
+			i = -1
+			continue
+		}
+		item.admissionChanging, item.pause = true, pause
+		ids = append(ids, item.writeBackID)
+		item.mu.Unlock()
+		pause.items, stopped = append(pause.items, item), append(stopped, clean(names[i]))
+	}
+	for _, id := range ids {
+		c.writeback.Cancel(id) // each before the first wait, as a wait can take seconds
+	}
+	for i, item := range pause.items {
+		item.stopStore(stopped[i])
+	}
+	return pause
+}
+
+// Covers reports whether no upload of name can run: the pause has it, or it has
+// no changes.
+func (pause *Pause) Covers(name string) bool {
+	item := pause.c.DirtyItem(name)
+	if item == nil {
+		return true
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.pause == pause
+}
+
+// PauseDirUploads is PauseUploads for all files below the directory dir. Those
+// that get changes later wait for the end of the pause as well.
+func (c *Cache) PauseDirUploads(dir string) *Pause {
+	dir = clean(dir) + "/"
+	own := &Pause{c: c, dir: dir, ended: make(chan struct{})}
+	c.pausedMu.Lock()
+	c.paused = append(c.paused, own)
+	c.pausedMu.Unlock()
+	return c.pauseUploads(own, c.below(dir)...)
+}
+
+// Arrive has to be called before the files in the directory are found under their
+// new names, and done after DirRename.
+func (pause *Pause) Arrive(newDir string) (done func()) {
+	arrived := make(chan struct{})
+	set := func(dir string) {
+		pause.c.pausedMu.Lock()
+		defer pause.c.pausedMu.Unlock()
+		pause.newDir, pause.arrived = dir, arrived
+	}
+	set(clean(newDir) + "/")
+	return func() {
+		set("")
+		close(arrived)
+	}
+}
+
+// Arriving returns a channel to wait on before name is opened, or nil. The item of
+// the file still has the name from before the rename of a directory above. Another
+// one would lose what is written to it when the first one gets the name. As that
+// needs the locks of files and directories, wait with none of them held.
+func (c *Cache) Arriving(name string) (arrived <-chan struct{}) {
+	name = clean(name)
+	c.pausedMu.Lock()
+	for _, pause := range c.paused {
+		if rest, ok := strings.CutPrefix(name, pause.newDir); ok && pause.newDir != "" {
+			name, arrived = pause.dir+rest, pause.arrived
+			break
+		}
+	}
+	c.pausedMu.Unlock()
+	if arrived == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.item[name] == nil {
+		return nil
+	}
+	return arrived
+}
+
+// pausedDir returns the pause of a directory above name, or nil.
+func (c *Cache) pausedDir(name string) *Pause {
+	c.pausedMu.Lock()
+	defer c.pausedMu.Unlock()
+	for _, pause := range c.paused {
+		if strings.HasPrefix(name, pause.dir) {
+			return pause
+		}
+	}
+	return nil
+}
+
+// Resume ends the pause.
+func (pause *Pause) Resume() {
+	pause.dropRecord()
+	pause.c.removeRecord(pause.dirRecord)
+	pause.dirRecord = ""
+	pause.resumeItems()
+	if pause.dir == "" {
+		return
+	}
+	pause.c.pausedMu.Lock()
+	defer pause.c.pausedMu.Unlock()
+	if i := slices.Index(pause.c.paused, pause); i >= 0 {
+		pause.c.paused = slices.Delete(pause.c.paused, i, i+1)
+		close(pause.ended)
+	}
+}
+
+func (pause *Pause) resumeItems() {
+	for _, item := range pause.items {
+		item.mu.Lock()
+		item._resume(pause)
+		item.mu.Unlock()
+	}
+}
+
+// SetModTime should be called to set the modification time of the cache file. o
+// is the file on the remote now, if there is one: the item can have an object
+// with the name from before a move, and that can't be read any more.
+func (c *Cache) SetModTime(name string, modTime time.Time, o fs.Object) {
 	item, _ := c.get(name)
-	item.setModTime(modTime)
+	item.setModTime(modTime, o)
 }
 
 // CleanUp empties the cache of everything
@@ -546,6 +1802,27 @@ func (c *Cache) reload(ctx context.Context) error {
 			if fi.IsDir() {
 				return nil
 			}
+			if dir == c.root && keptUnreadableName.MatchString(fi.Name()) {
+				c.addPreserved(osPath)
+				return nil
+			}
+			if c.isUnsettled(name) {
+				return nil // until settleMoves
+			}
+			// A temp-named metadata file without a data file is an interrupted save of an older fork build.
+			if dir == c.metaRoot && metaTempName.MatchString(fi.Name()) {
+				if _, err := os.Stat(c.toOSPath(name)); os.IsNotExist(err) {
+					if err := os.Remove(osPath); err != nil {
+						fs.Errorf(name, "vfs cache: failed to remove interrupted metadata save: %v", err)
+					}
+					return nil
+				}
+			}
+			if dir == c.root && fi.Size() > 0 && !c.guarded() {
+				if _, err := os.Stat(c.toOSPathMeta(name)); os.IsNotExist(err) {
+					c.keepOrphan(ctx, osPath, name, fi)
+				}
+			}
 			item, found := c.get(name)
 			if !found {
 				err := item.reload(ctx)
@@ -559,16 +1836,17 @@ func (c *Cache) reload(ctx context.Context) error {
 			return fmt.Errorf("failed to walk cache %q: %w", dir, err)
 		}
 	}
+	c.logPreserved()
 	return nil
 }
 
 // KickCleaner kicks cache cleaner upon out of space situation
 //
-// This does nothing when the cleaner is disabled. Only the cleaner clears the
-// out of space condition, so with no cleaner running the wait below would never
-// return.
+// This does nothing when the cleaner is disabled or not running yet, as while
+// the cache reloads. Only the cleaner clears the out of space condition, so with
+// no cleaner running the wait below would never return.
 func (c *Cache) KickCleaner() {
-	if c.opt.CachePollInterval <= 0 {
+	if c.opt.CachePollInterval <= 0 || !c.hasCleaner.Load() {
 		return
 	}
 
@@ -589,7 +1867,7 @@ func (c *Cache) KickCleaner() {
 	c.kickerMu.Unlock()
 
 	c.mu.Lock()
-	for c.outOfSpace {
+	for c.outOfSpace && c.ctx.Err() == nil { // without the cleaner nobody makes room
 		fs.Debugf(c.fremote, "vfs cache: in KickCleaner, looping on c.outOfSpace")
 		c.cond.Wait()
 	}
@@ -607,14 +1885,28 @@ func (c *Cache) removeNotInUse(item *Item, maxAge time.Duration, emptyOnly bool)
 	if removed {
 		fs.Infof(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s was removed, freed %d bytes", maxAge, emptyOnly, item.GetName(), spaceFreed)
 		// Remove the entry
-		delete(c.item, item.name)
+		c._drop(item)
 	} else {
 		fs.Debugf(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s not removed, freed %d bytes", maxAge, emptyOnly, item.GetName(), spaceFreed)
 	}
 }
 
+// _drop forgets an item whose files were removed to free space, unless a file
+// handle holds it.
+//
+// call with cache mutex locked
+func (c *Cache) _drop(item *Item) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.handles == 0 {
+		delete(c.item, item.name)
+	}
+}
+
 // Retry failed resets during purgeClean()
 func (c *Cache) retryFailedResets() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	// Some items may have failed to reset because there was not enough space
 	// for saving the cache item's metadata.  Redo the Reset()'s here now that
 	// we may have some available space.
@@ -659,7 +1951,7 @@ func (c *Cache) purgeClean() {
 
 	// Reset items until the quota is OK
 	for _, item := range items {
-		if c.quotasOK() {
+		if c.quotasOK() || c.ctx.Err() != nil {
 			break
 		}
 		resetResult, spaceFreed, err := item.Reset()
@@ -668,7 +1960,7 @@ func (c *Cache) purgeClean() {
 		c.used -= spaceFreed
 		fs.Infof(c.fremote, "vfs cache purgeClean item.Reset %s: %s, freed %d bytes", item.GetName(), resetResult.String(), spaceFreed)
 		if resetResult == RemovedNotInUse {
-			delete(c.item, item.name)
+			c._drop(item)
 		}
 		if err != nil {
 			fs.Errorf(c.fremote, "vfs cache purgeClean item.Reset %s reset failed, err = %v, freed %d bytes", item.GetName(), err, spaceFreed)
@@ -690,6 +1982,9 @@ func (c *Cache) purgeOld(maxAge time.Duration) {
 	defer c.mu.Unlock()
 	// cutoff := time.Now().Add(-maxAge)
 	for _, item := range c.item {
+		if c.ctx.Err() != nil {
+			break // Wait waits for this
+		}
 		c.removeNotInUse(item, maxAge, false)
 	}
 	if c.quotasOK() {
@@ -720,6 +2015,8 @@ func (c *Cache) updateUsed() (used int64) {
 	for _, item := range c.item {
 		newUsed += item.getDiskSize()
 	}
+	c.preservedUsed = c.usedByPreserved()
+	newUsed += c.preservedUsed
 	c.used = newUsed
 	return newUsed
 }
@@ -787,12 +2084,92 @@ func (c *Cache) purgeOverQuota() {
 
 	// Remove items until the quota is OK
 	for _, item := range items {
+		if c.ctx.Err() != nil {
+			break
+		}
 		c.removeNotInUse(item, 0, c.quotasOK())
 	}
 	if c.quotasOK() {
+		c.preservedNote = false
 		c.outOfSpace = false
 		c.cond.Broadcast()
+	} else if c.preservedUsed > 0 && !c.preservedNote {
+		c.preservedNote = true
+		fs.Logf(nil, "vfs cache: over quota; data kept aside in %q holds %d bytes and stays until you move or delete it", c.root, c.preservedUsed)
 	}
+}
+
+// addPreserved tracks a data file kept aside because its metadata was unreadable.
+func (c *Cache) addPreserved(osPath string) {
+	c.preservedMu.Lock()
+	c.preserved[osPath] = struct{}{}
+	c.preservedMu.Unlock()
+}
+
+// guarded reports whether uploads are guarded.
+func (c *Cache) guarded() bool {
+	guard, ok := c.fremote.(fs.GuardedWriteFs)
+	return ok && guard.GuardedWriteEnabled()
+}
+
+// usedByPreserved returns what the data files that are kept aside take on the disk. They
+// can be the only copy of a change, so only a person removes them.
+func (c *Cache) usedByPreserved() (used int64) {
+	c.preservedMu.Lock()
+	defer c.preservedMu.Unlock()
+	for osPath := range c.preserved {
+		fi, err := os.Lstat(osPath)
+		if os.IsNotExist(err) {
+			delete(c.preserved, osPath)
+		} else if err == nil && fi.Mode().IsRegular() {
+			used += sizeOnDisk(fi)
+		}
+	}
+	return used
+}
+
+// logPreserved names the data files that are kept aside.
+func (c *Cache) logPreserved() {
+	c.preservedMu.Lock()
+	defer c.preservedMu.Unlock()
+	for _, osPath := range slices.Sorted(maps.Keys(c.preserved)) {
+		rel, err := filepath.Rel(c.root, osPath)
+		if err != nil {
+			rel = osPath
+		}
+		name := keptUnreadableName.ReplaceAllString(filepath.ToSlash(rel), "")
+		fs.Errorf(name, "vfs cache: cached data without usable metadata is kept until you move or delete it. Delete it if the remote has the file as you want it, else check it, as parts can be missing: %q", osPath)
+	}
+}
+
+// keepOrphan keeps a data file without metadata aside, as a power cut can take the
+// metadata of a file which was not uploaded yet. Only a copy of the version on the
+// remote has its size and, since it was closed, its time, or no data yet, if a kill
+// came before its first metadata.
+func (c *Cache) keepOrphan(ctx context.Context, osPath, name string, fi os.FileInfo) {
+	if o, err := c.fremote.NewObject(ctx, name); err == nil && o.Size() == fi.Size() {
+		if o.ModTime(ctx).Sub(fi.ModTime()).Abs() <= fs.GetModifyWindow(ctx, c.fremote) || hasNoData(osPath, fi.Size()) {
+			return
+		}
+	}
+	kept, err := keepAside(osPath)
+	if err != nil {
+		fs.Errorf(name, "vfs cache: data without metadata: %v", err)
+		return
+	}
+	c.addPreserved(kept)
+}
+
+// hasNoData reports whether nothing was ever written to a file, if the system
+// tells.
+func hasNoData(osPath string, size int64) bool {
+	fd, err := os.Open(osPath)
+	if err != nil {
+		return false
+	}
+	defer fs.CheckClose(fd, &err)
+	found, err := withoutHoles(fd, ranges.Ranges{{Pos: 0, Size: size}})
+	return err == nil && len(found) == 0
 }
 
 // clean empties the cache of stuff if it can
@@ -823,6 +2200,10 @@ func (c *Cache) clean(kicked bool) {
 		c.retryFailedResets()
 	}
 
+	c.reserveMu.Lock()
+	c._fillReserve()
+	c.reserveMu.Unlock()
+
 	// Was kicked?
 	if kicked {
 		c.kickerMu.Lock() // Make sure this is called with cache mutex unlocked
@@ -834,18 +2215,26 @@ func (c *Cache) clean(kicked bool) {
 	// Stats
 	c.mu.Lock()
 	newItems, newUsed := len(c.item), fs.SizeSuffix(c.used)
-	totalInUse := 0
+	var inUse []*Item
 	for _, item := range c.item {
 		if item.inUse() {
-			totalInUse++
+			inUse = append(inUse, item)
 		}
 	}
 	c.mu.Unlock()
+	totalInUse := len(inUse)
+	for _, item := range inUse {
+		item.saveRead()
+	}
 	uploadsInProgress, uploadsQueued := c.writeback.Stats()
 
 	stats := fmt.Sprintf("objects %d (was %d) in use %d, to upload %d, uploading %d, total size %v (was %v)",
 		newItems, oldItems, totalInUse, uploadsQueued, uploadsInProgress, newUsed, oldUsed)
-	fs.Infof(c.fremote, "vfs cache: cleaned: %s", stats)
+	cleaned := [...]int64{int64(newItems), int64(totalInUse), int64(uploadsQueued), int64(uploadsInProgress), int64(newUsed)}
+	if cleaned != c.cleaned || time.Since(c.cleanedAt) >= time.Hour {
+		c.cleaned, c.cleanedAt = cleaned, time.Now()
+		fs.Infof(c.fremote, "vfs cache: cleaned: %s", stats)
+	}
 	if err = systemd.UpdateStatus(fmt.Sprintf("[%s] vfs cache: %s", time.Now().Format("15:04"), stats)); err != nil {
 		fs.Errorf(c.fremote, "vfs cache: updating systemd status with current stats failed: %s", err)
 	}
@@ -859,12 +2248,17 @@ func (c *Cache) cleaner(ctx context.Context) {
 		fs.Debugf(c.fremote, "vfs cache: cleaning thread disabled because poll interval <= 0")
 		return
 	}
+	defer func() {
+		c.mu.Lock()
+		c.cond.Broadcast() // KickCleaner sees the cancel
+		c.mu.Unlock()
+	}()
 	// Start cleaning the cache immediately
 	c.clean(false)
 	// Then every interval specified
 	timer := time.NewTicker(time.Duration(c.opt.CachePollInterval))
 	defer timer.Stop()
-	for {
+	for ctx.Err() == nil { // select may choose any case
 		select {
 		case <-c.kick: // a thread encountering ENOSPC kicked me
 			c.clean(true) // kicked is true

@@ -1,8 +1,11 @@
 package vfs
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"sort"
@@ -10,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/dirtree"
@@ -19,6 +23,7 @@ import (
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/lib/sanitize"
+	"github.com/rclone/rclone/vfs/vfscache"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"golang.org/x/text/unicode/norm"
 )
@@ -35,12 +40,27 @@ type Dir struct {
 	parent  *Dir         // parent, nil for root
 	path    string
 	entry   fs.Directory
-	read    time.Time         // time directory entry last read
-	items   map[string]Node   // directory entries - can be empty but not nil
-	virtual map[string]vState // virtual directory entries - may be nil
+	read    time.Time            // time directory entry last read
+	items   map[string]Node      // directory entries - can be empty but not nil
+	virtual map[string]vState    // virtual directory entries - may be nil
+	local   map[string]struct{}  // local-only entries which shadow the remote
+	listing *dirRead             // the running listing, if any
+	merged  *dirRead             // the listing which items show, nil if they were forgotten
+	seen    bool                 // the root was listed and the VFS did not remove it since
+	removed bool                 // by the VFS, so what has its path is another directory
+	own     map[string]time.Time // when the VFS last changed an entry on the remote - may be nil
+	missing bool                 // the missing root was logged
+	forgot  time.Time            // a listing which started before is not used, as what tells its age was forgotten
+	expired time.Time            // when somebody last asked to read again; an older listing is not fresh
 
-	modTimeMu sync.Mutex // protects the following
-	modTime   time.Time
+	arriving map[string]bool               // names which a rename under way will give to an entry, and whether a listing had them - may be nil, protected by mu
+	dropped  map[string]weak.Pointer[File] // files which are not in items but may be in use - may be nil, protected by mu
+
+	modTimeMu     sync.Mutex // protects the following - leaf lock: take no other locks while holding it
+	modTime       time.Time
+	remoteModTime time.Time // modTime without the changes of the VFS
+
+	moving int // renames of this directory on the remote under way, protected by vfs.virtualMu
 
 	_virtuals atomic.Int32 // number of virtual directory entries in this directory and children
 }
@@ -68,11 +88,19 @@ func newDir(vfs *VFS, f fs.Fs, parent *Dir, fsDir fs.Directory) *Dir {
 		inode:   newInode(),
 		items:   make(map[string]Node),
 	}
+	d.remoteModTime = d.modTime
 	// Set timer up like this to avoid race of d.cacheCleanup being called
 	// before d.cleanupTimer is assigned to
 	d.cleanupTimer = time.AfterFunc(time.Hour, d.cacheCleanup)
-	d.cleanupTimer.Reset(time.Duration(vfs.Opt.DirCacheTime * 2))
+	d.cleanupTimer.Reset(vfs.dirCleanupAfter())
 	return d
+}
+
+// dirCleanupAfter returns when to clean up a directory. A directory which has
+// virtual entries, and with it its parents, starts over each time, so without
+// a minimum a small DirCacheTime keeps the CPU busy.
+func (vfs *VFS) dirCleanupAfter() time.Duration {
+	return max(time.Duration(vfs.Opt.DirCacheTime)*2, time.Second)
 }
 
 func (d *Dir) cacheCleanup() {
@@ -85,9 +113,10 @@ func (d *Dir) cacheCleanup() {
 
 	d.mu.Lock()
 	_, stale := d._age(when)
+	listing := d.listing != nil // which sets the timer again
 	d.mu.Unlock()
 
-	if stale {
+	if stale && !listing {
 		d.ForgetAll()
 	}
 }
@@ -199,10 +228,36 @@ func (d *Dir) hasVirtual() bool {
 
 // addVirtual adds n virtual items to this directory and all of its parents
 func (d *Dir) addVirtual(n int32) {
+	d.vfs.virtualMu.Lock()
+	defer d.vfs.virtualMu.Unlock()
+	d._addVirtual(n)
+}
+
+// call with vfs.virtualMu held
+func (d *Dir) _addVirtual(n int32) {
 	for d != nil {
 		d._virtuals.Add(n)
 		d = d.parent
 	}
+}
+
+// setMoving notes that a rename of d on the remote begins or ends.
+func (d *Dir) setMoving(n int) {
+	d.vfs.virtualMu.Lock()
+	defer d.vfs.virtualMu.Unlock()
+	d.moving += n
+}
+
+// isMoving reports whether d or a directory above it is being renamed.
+func (d *Dir) isMoving() bool {
+	d.vfs.virtualMu.Lock()
+	defer d.vfs.virtualMu.Unlock()
+	for ; d != nil; d = d.parent {
+		if d.moving != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ForgetAll forgets directory entries for this directory and any children.
@@ -210,8 +265,12 @@ func (d *Dir) addVirtual(n int32) {
 // It does not invalidate or clear the cache of the parent directory.
 //
 // It returns true if the directory or any of its children had virtual
-// entries so could not be forgotten. Children which didn't have
-// virtual entries will be forgotten even if true is returned.
+// entries. Such a directory keeps its entries until it is read again.
+//
+// The folders stay in any case: whoever holds one, as the kernel does, may be
+// putting something into it. The next listing drops those that are gone. It also
+// takes back the files which somebody still holds: with a second File for the
+// same name a rename would reach only one of them.
 func (d *Dir) ForgetAll() (hasVirtual bool) {
 	// We run this part with RLock only to avoid deadlocks in the recursion
 
@@ -234,18 +293,42 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	// Purge any unnecessary virtual entries
 	d._purgeVirtual()
 
+	d._forgetListing()
+	d._expire()
+
 	// Don't clear directory entries if there are virtual entries in this
 	// directory or any children
 	hasVirtual = d.hasVirtual()
 	if !hasVirtual {
-		d.read = time.Time{}
-		d.items = make(map[string]Node)
+		if d.merged != nil && d.merged.started.After(d.forgot) {
+			d.forgot = d.merged.started // an older listing is still overtaken
+		}
+		d.merged = nil
+		maps.DeleteFunc(d.items, func(leaf string, node Node) bool {
+			f, ok := node.(*File)
+			if ok {
+				d._drop(leaf, f)
+			}
+			return ok
+		})
+		if len(d.own) != 0 {
+			d.own, d.forgot = nil, time.Now()
+		}
 		d.cleanupTimer.Stop()
 	} else {
-		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+		d.cleanupTimer.Reset(d.vfs.dirCleanupAfter())
 	}
 
 	return hasVirtual
+}
+
+// _drop notes f, which is not in items but may be in use. Call with d.mu
+// held.
+func (d *Dir) _drop(leaf string, f *File) {
+	if d.dropped == nil {
+		d.dropped = make(map[string]weak.Pointer[File])
+	}
+	d.dropped[leaf] = weak.Make(f)
 }
 
 // forgetDirPath clears the cache for itself and all subdirectories if
@@ -268,8 +351,8 @@ func (d *Dir) invalidateDir(absPath string) {
 		dir.mu.Lock()
 		if !dir.read.IsZero() {
 			fs.Debugf(dir.path, "invalidating directory cache")
-			dir.read = time.Time{}
 		}
+		dir._expire()
 		dir.mu.Unlock()
 	}
 }
@@ -359,27 +442,40 @@ func (d *Dir) _age(when time.Time) (age time.Duration, stale bool) {
 
 // renameTree renames the directories under this directory
 //
-// path should be the desired path
-func (d *Dir) renameTree(dirPath string) {
+// path should be the desired path. The files keep theirs, see File.renameDir.
+//
+// Call with the lock of parent held. Another rename can have taken the directory
+// out of it.
+func (d *Dir) renameTree(dirPath string, parent *Dir) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	if d.parent != parent {
+		return
+	}
 
 	// Make sure the path is correct for each node
 	if d.path != dirPath {
 		fs.Debugf(d.path, "Renaming to %q", dirPath)
+		d._forgetListing()
 		delete(d.parent.items, name(d.path))
 		d.path = dirPath
 		d.parent.items[name(d.path)] = d
 		d.entry = fs.NewDirCopy(d.vfs.ctx, d.entry).SetRemote(dirPath)
+		d._expire() // the objects of its files have the old name
 	}
 
-	// Do the same to any child directories and files
+	d._renameDirs()
+}
+
+// _renameDirs gives the directories in d, and those below, their paths after the
+// one of d changed. Call with d.mu held.
+func (d *Dir) _renameDirs() {
 	for leaf, node := range d.items {
 		switch x := node.(type) {
 		case *Dir:
-			x.renameTree(path.Join(dirPath, leaf))
+			x.renameTree(path.Join(d.path, leaf), d)
 		case *File:
-			x.renameDir(dirPath)
 		default:
 			panic("bad dir entry")
 		}
@@ -392,28 +488,54 @@ func (d *Dir) renameTree(dirPath string) {
 // reading everything again
 //
 // The caller must move the entry between the old and the new parent's
-// directory entries itself, holding each parent's lock as it does so.
-func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
-	d.ForgetAll()
-
+// directory entries itself, holding each parent's lock as it does so. pause may
+// hold the uploads of the files and ends for them.
+func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) {
+	if pause != nil {
+		defer pause.Arrive(fsDir.Remote())()
+	}
+	modTime := fsDir.ModTime(d.vfs.ctx)
 	d.modTimeMu.Lock()
-	d.modTime = fsDir.ModTime(d.vfs.ctx)
+	d.modTime, d.remoteModTime = modTime, modTime
 	d.modTimeMu.Unlock()
 	d.mu.Lock()
 	oldPath := d.path
+	d._forgetListing()
+	d.vfs.virtualMu.Lock()
+	virtuals := d._virtuals.Load() // a parent that does not count them would forget their files
+	d.parent._addVirtual(-virtuals)
+	newParent._addVirtual(virtuals)
 	d.parent = newParent
+	d.vfs.virtualMu.Unlock()
 	d.entry = fsDir
 	d.path = fsDir.Remote()
 	newPath := d.path
-	d.read = time.Time{}
+	d._expire()
+	// Rename the tree and keep its nodes: a mount goes on using the ones it
+	// knows, and files may be open.
+	d._renameDirs()
 	d.mu.Unlock()
 
-	// Rename any remaining items in the tree that we couldn't forget
-	d.renameTree(d.path)
+	var files []*File
+	d.walk(func(d *Dir) {
+		for _, node := range d.items {
+			if f, ok := node.(*File); ok {
+				files = append(files, f)
+			}
+		}
+		for _, dropped := range d.dropped {
+			if f := dropped.Value(); f != nil {
+				files = append(files, f)
+			}
+		}
+	})
+	for _, f := range files {
+		f.renameDir(pause)
+	}
 
-	// Rename in the cache
+	// Rename the rest in the cache
 	if d.vfs.cache != nil && d.vfs.cache.DirExists(oldPath) {
-		if err := d.vfs.cache.DirRename(oldPath, newPath); err != nil {
+		if err := d.vfs.cache.DirRename(oldPath, newPath, pause); err != nil {
 			fs.Infof(d, "Dir.Rename failed in Cache: %v", err)
 		}
 	}
@@ -435,9 +557,36 @@ func name(p string) string {
 //
 // note that we add new objects rather than updating old ones
 func (d *Dir) addObject(node Node) {
+	d.addNode(node, false)
+}
+
+// addNode is addObject. changed says that the VFS has just changed the entry
+// on the remote, so that an older listing does not undo it.
+//
+// A file which has left the directory meanwhile is not added.
+func (d *Dir) addNode(node Node, changed bool) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	leaf := node.Name()
+	if f, ok := node.(*File); ok {
+		f.mu.RLock()
+		leaf = f.leaf
+		left := f.gone || f.d != d
+		f.mu.RUnlock()
+		if left {
+			return
+		}
+	}
+	d._addNode(leaf, node, changed)
+}
+
+// _addNode adds node as leaf. Call with d.mu held.
+func (d *Dir) _addNode(leaf string, node Node, changed bool) {
+	if changed {
+		d._ownChange(leaf)
+	}
 	d.items[leaf] = node
+	delete(d.dropped, leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -450,7 +599,6 @@ func (d *Dir) addObject(node Node) {
 	}
 	d.virtual[leaf] = vAdd
 	fs.Debugf(d.path, "Added virtual directory entry %v: %q", vAdd, leaf)
-	d.mu.Unlock()
 }
 
 // AddVirtual adds a virtual object of name and size to the directory
@@ -500,7 +648,47 @@ func (d *Dir) AddVirtual(leaf string, size int64, isDir bool) {
 // from a remote directory listing.
 func (d *Dir) delObject(leaf string) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	d._delObject(leaf)
+}
+
+// delNode is delObject for node, unless leaf is another node by now.
+func (d *Dir) delNode(leaf string, node Node) (gone bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d._delNode(leaf, node)
+}
+
+// _delNode is delNode. Call with d.mu held.
+func (d *Dir) _delNode(leaf string, node Node) (gone bool) {
+	if got, ok := d.items[leaf]; ok && got != node {
+		if _, added := d.virtual[leaf]; !added {
+			// After a forget it may be from a listing older than the change.
+			d._forgetListing()
+			d._expire()
+			d.forgot = time.Now()
+		}
+		return false
+	}
+	d._delObject(leaf)
+	return true
+}
+
+// dropNode removes f, which was removed or replaced, if it is still there.
+func (d *Dir) dropNode(f *File) {
+	leaf := f.Name()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.items[leaf] == Node(f) {
+		d._delObject(leaf)
+	}
+}
+
+// _delObject is delObject. Call with d.mu held.
+func (d *Dir) _delObject(leaf string) {
+	d._ownChange(leaf)
 	delete(d.items, leaf)
+	delete(d.dropped, leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -509,7 +697,6 @@ func (d *Dir) delObject(leaf string) {
 	}
 	d.virtual[leaf] = vDel
 	fs.Debugf(d.path, "Added virtual directory entry %v: %q", vDel, leaf)
-	d.mu.Unlock()
 }
 
 // DelVirtual removes an object from the directory listing
@@ -523,24 +710,85 @@ func (d *Dir) DelVirtual(leaf string) {
 	d.delObject(leaf)
 }
 
-// read the directory and sets d.items - must be called with the lock held
-func (d *Dir) _readDir() error {
-	when := time.Now()
-	if age, stale := d._age(when); stale {
-		if age != 0 {
-			fs.Debugf(d.path, "Re-reading directory (%v old)", age)
+// _readDir reads the directory and sets d.items unless they are fresh. Call with
+// d.mu held; it is released while the remote is asked, so that a slow folder
+// holds up nobody else. Readers of one folder share a listing.
+//
+// If ctx ends the listing goes on for the others.
+func (d *Dir) _readDir(ctx context.Context) error {
+	for {
+		when := time.Now()
+		age, stale, epoch := d._readState(when)
+		if stale && d._waitForRefresh() {
+			when = time.Now()
+			age, stale, epoch = d._readState(when)
 		}
-	} else {
-		return nil
+		if !stale {
+			return nil
+		}
+		read := d.listing
+		if read == nil || !d._joinable(read) {
+			if age != 0 {
+				fs.Debugf(d.path, "Re-reading directory (%v old)", age)
+			}
+			read = &dirRead{path: d.path, epoch: epoch, started: when, done: make(chan struct{})}
+			d.listing = read
+			go d.list(read)
+		}
+		d.mu.Unlock()
+		var err error
+		select {
+		case <-read.done:
+			err = read.err
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-d.vfs.ctx.Done():
+			err = d.vfs.ctx.Err()
+		}
+		d.mu.Lock()
+		if err != nil || d.merged == read {
+			return err
+		}
+		// Forgotten or overtaken before this reader had the lock again.
 	}
-	entries, err := list.DirSorted(d.vfs.ctx, d.f, false, d.path)
-	if err == fs.ErrorDirNotFound {
+}
+
+// list asks the remote for the entries of read and merges them into d.items.
+func (d *Dir) list(read *dirRead) {
+	entries, err := list.DirSorted(d.vfs.ctx, d.f, false, read.path)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	read.err = d._mergeRead(read, entries, err)
+	if d.listing == read {
+		d.listing = nil
+	}
+	close(read.done)
+}
+
+// _mergeRead merges the answer to read into d.items. Call with d.mu held.
+func (d *Dir) _mergeRead(read *dirRead, entries fs.DirEntries, err error) error {
+	if (errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, os.ErrNotExist)) && d.isMoving() || err != nil && d.path != read.path {
+		return errDirReadInvalidated // it has another name there already
+	} else if errors.Is(err, fs.ErrorDirNotFound) && !d.seen {
 		// We treat directory not found as empty because we
 		// create directories on the fly
 	} else if err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			// Not the cause: a mount would translate it to ENOENT, which
+			// programs take for a deletion. Logging d would lock d.mu again.
+			err = errRootMissing
+			if !d.missing { // a scan of the mount would log it for every folder
+				fs.Errorf(nil, "Dir.ReadDir failed: %v", err)
+			}
+			d.missing = true
+		}
 		return err
+	} else {
+		d._sawRoot()
 	}
-
+	if d.path != read.path {
+		return errDirReadInvalidated
+	}
 	if d.vfs.Opt.BlockNormDupes { // do this only if requested, as it will have a performance hit
 		ci := fs.GetConfig(d.vfs.ctx)
 
@@ -570,21 +818,46 @@ func (d *Dir) _readDir() error {
 		entries = filteredEntries
 	}
 
-	err = d._readDirFromEntries(entries, nil, time.Time{})
-	if err != nil {
+	if overtaken, err := d._beginReadPublication(read.started, read.epoch); overtaken || err != nil {
 		return err
 	}
-
-	d.read = time.Now()
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
-
-	return nil
+	if err := d._readDirFromEntries(entries, nil, read.started, read.epoch); err != nil {
+		return err
+	}
+	return d._publishRead(read, time.Now())
 }
 
 // update d.items for each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
-func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time) error {
-	return d._readDirFromEntries(dirTree[d.path], dirTree, when)
+func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time, epoch uint64) error {
+	d._sawRoot()
+	overtaken, err := d._beginReadPublication(when, epoch)
+	if err != nil {
+		return err
+	}
+	if overtaken {
+		// Only for the folders below, if they are still the same.
+		for _, entry := range dirTree[d.path] {
+			item, _ := entry.(fs.Directory)
+			dir, _ := d.items[path.Base(entry.Remote())].(*Dir)
+			if item == nil || dir == nil {
+				continue
+			}
+			dir.mu.Lock()
+			if dir.entry.ID() == item.ID() {
+				err = dir._readDirFromDirTree(dirTree, when, epoch)
+			}
+			dir.mu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := d._readDirFromEntries(dirTree[d.path], dirTree, when, epoch); err != nil {
+		return err
+	}
+	return d._publishRead(&dirRead{path: d.path, epoch: epoch, started: when}, when)
 }
 
 // Remove the virtual directory entry leaf
@@ -615,6 +888,10 @@ func (d *Dir) _deleteVirtual(name string) {
 func (d *Dir) _purgeVirtual() {
 	canHaveEmptyDirectories := d.f.Features().CanHaveEmptyDirectories
 	for name, virtualState := range d.virtual {
+		if _, localOnly := d.local[name]; localOnly {
+			// A local overlay entry is the only copy of held bytes.
+			continue
+		}
 		switch virtualState {
 		case vAddDir:
 			if canHaveEmptyDirectories {
@@ -697,14 +974,22 @@ func (mv manageVirtuals) add(d *Dir, name string) bool {
 func (mv manageVirtuals) end(d *Dir) {
 	// delete unused d.items
 	for name := range d.items {
-		if _, ok := mv[name]; !ok {
+		_, changed := d.own[name] // the listing may be older than the change
+		if _, ok := mv[name]; !ok && !changed {
 			// name was previously in the directory but wasn't found
 			// in the current listing
 			switch d.virtual[name] {
 			case vAddFile, vAddDir:
 				// virtually added so leave virtual item
 			default:
+				if dir, ok := d.items[name].(*Dir); ok && dir.ForgetAll() {
+					// a file in it, not sent yet, makes the folder again
+					continue
+				}
 				// otherwise delete it
+				if f, ok := d.items[name].(*File); ok {
+					d._drop(name, f)
+				}
 				delete(d.items, name)
 			}
 		}
@@ -724,8 +1009,15 @@ func (mv manageVirtuals) end(d *Dir) {
 
 // update d.items and if dirTree is not nil update each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
-func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time) error {
+//
+// when is the time at which the reading of the entries started
+func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time, epoch uint64) error {
 	var err error
+	for leaf, changed := range d.own {
+		if changed.Before(when) {
+			delete(d.own, leaf)
+		}
+	}
 	mv := d._newManageVirtuals()
 	for _, entry := range entries {
 		name := path.Base(entry.Remote())
@@ -737,6 +1029,21 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
+		if _, localOnly := d.local[name]; localOnly {
+			// The local overlay is the readable copy; the remote entry under
+			// the same leaf must not displace it.
+			mv[name] = struct{}{}
+			continue
+		}
+		_, changed := d.own[name]       // the listing may be older than the change
+		_, arriving := d.arriving[name] // a second node for it would get changes which the first one does not know
+		if arriving {
+			d.arriving[name] = true
+		}
+		if changed || arriving {
+			mv[name] = struct{}{}
+			continue
+		}
 		node := d.items[name]
 		if mv.add(d, name) {
 			continue
@@ -745,9 +1052,10 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		case fs.Object:
 			obj := item
 			// Reuse old file value if it exists
-			if file, ok := node.(*File); node != nil && ok {
-				file.setObjectNoUpdate(obj)
-			} else {
+			if f := d.dropped[name].Value(); f != nil && node == nil && f.inDir(d) {
+				node = f
+			}
+			if file, ok := node.(*File); !ok || !file.setObjectNoUpdate(obj) {
 				node = newFile(d, d.path, obj, name)
 			}
 		case fs.Directory:
@@ -756,17 +1064,16 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 				node = newDir(d.vfs, d.f, d, item)
 			}
 			dir := node.(*Dir)
+			modTime := item.ModTime(d.vfs.ctx)
 			dir.mu.Lock()
-			dir.modTime = item.ModTime(d.vfs.ctx)
-			dir.entry = item
+			dir.modTimeMu.Lock()
+			dir.modTime, dir.remoteModTime = modTime, modTime
+			dir.modTimeMu.Unlock()
+			if dir.path == item.Remote() { // or it was moved after the listing
+				dir.entry = item
+			}
 			if dirTree != nil {
-				err = dir._readDirFromDirTree(dirTree, when)
-				if err != nil {
-					dir.read = time.Time{}
-				} else {
-					dir.read = when
-					dir.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
-				}
+				err = dir._readDirFromDirTree(dirTree, when, epoch)
 			}
 			dir.mu.Unlock()
 			if err != nil {
@@ -779,7 +1086,18 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		}
 		d.items[name] = node
 	}
+	if d.isMoving() { // the local backend leaves out what it doesn't find any more
+		for name := range d.items {
+			mv[name] = struct{}{}
+		}
+	}
 	mv.end(d)
+	// The others stay as long as somebody has them: a remote that moves a
+	// directory file by file does not list all of them meanwhile.
+	maps.DeleteFunc(d.dropped, func(leaf string, f weak.Pointer[File]) bool {
+		_, ok := d.items[leaf]
+		return ok || f.Value() == nil
+	})
 	return nil
 }
 
@@ -787,8 +1105,9 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 func (d *Dir) readDirTree() error {
 	d.mu.RLock()
 	f, path := d.f, d.path
-	d.mu.RUnlock()
 	when := time.Now()
+	_, _, epoch := d._readState(when)
+	d.mu.RUnlock()
 	fs.Debugf(path, "Reading directory tree")
 	dt, err := walk.NewDirTree(d.vfs.ctx, f, path, false, -1)
 	if err != nil {
@@ -796,14 +1115,14 @@ func (d *Dir) readDirTree() error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.read = time.Time{}
-	err = d._readDirFromDirTree(dt, when)
+	if d.path != path {
+		return errDirReadInvalidated
+	}
+	err = d._readDirFromDirTree(dt, when, epoch)
 	if err != nil {
 		return err
 	}
-	fs.Debugf(d.path, "Reading directory tree done in %s", time.Since(when))
-	d.read = when
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+	fs.Infof(d.vfs.f, "Refreshed the directory cache below %q: %d folders in %v", d.path, len(dt), time.Since(when).Round(time.Millisecond))
 	return nil
 }
 
@@ -811,8 +1130,8 @@ func (d *Dir) readDirTree() error {
 func (d *Dir) readDir() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.read = time.Time{}
-	return d._readDir()
+	d._expire()
+	return d._readDir(d.vfs.ctx)
 }
 
 // jsonErrorf formats the string according to a format specifier and
@@ -827,8 +1146,8 @@ func jsonErrorf(format string, a ...any) []byte {
 //
 // Returns true if it is a metadata name
 func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
-	// Find original file - note that this is recursing into stat()
-	node, err := d.stat(baseLeaf)
+	// Find original file - note that this is recursing into statOnce()
+	node, err := d.statOnce(baseLeaf)
 	if err != nil {
 		return node, err
 	}
@@ -865,10 +1184,30 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 // returns ENOENT if not found.
 // returns a custom error if directory on a case-insensitive file system
 // contains files with names that differ only by case.
-func (d *Dir) stat(leaf string) (Node, error) {
+//
+// A read of the directory crossed by a namespace event is repeated.
+func (d *Dir) stat(leaf string) (node Node, err error) {
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		node, err = d.statOnce(leaf)
+		if !d.vfs.retryDirRead(attempt, start, err) {
+			return node, err
+		}
+	}
+}
+
+// statOnce is stat without the repetition
+func (d *Dir) statOnce(leaf string) (Node, error) {
 	d.mu.Lock()
-	err := d._readDir()
+	err := d._readDir(d.vfs.ctx)
 	if err != nil {
+		// An exact pending path may resolve from trusted overlay metadata even
+		// when the origin listing fails. The directory itself stays stale and
+		// its listing is never reported as successfully read.
+		if node, ok := d._localStatLocked(leaf); ok {
+			d.mu.Unlock()
+			return node, nil
+		}
 		d.mu.Unlock()
 		return nil, err
 	}
@@ -919,7 +1258,7 @@ func (d *Dir) stat(leaf string) (Node, error) {
 func (d *Dir) isEmpty() (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	err := d._readDir()
+	err := d._readDirRetry(d.vfs.ctx)
 	if err != nil {
 		return false, err
 	}
@@ -932,6 +1271,17 @@ func (d *Dir) ModTime() time.Time {
 	defer d.modTimeMu.Unlock()
 	// fs.Debugf(d.path, "Dir.ModTime %v", d.modTime)
 	return d.modTime
+}
+
+// fileModTime returns the modification time of the files in the directory if
+// NoModTime is set.
+//
+// It is not ModTime, or a change of one file in the directory would look like a
+// change of all of them.
+func (d *Dir) fileModTime() time.Time {
+	d.modTimeMu.Lock()
+	defer d.modTimeMu.Unlock()
+	return d.remoteModTime
 }
 
 // Size of the directory
@@ -998,9 +1348,15 @@ func (d *Dir) Stat(name string) (node Node, err error) {
 
 // ReadDirAll reads the contents of the directory sorted
 func (d *Dir) ReadDirAll() (items Nodes, err error) {
+	return d.ReadDirAllContext(d.vfs.ctx)
+}
+
+// ReadDirAllContext is ReadDirAll for a reader that no longer waits for a
+// server that is away when ctx ends.
+func (d *Dir) ReadDirAllContext(ctx context.Context) (items Nodes, err error) {
 	// fs.Debugf(d.path, "Dir.ReadDirAll")
 	d.mu.Lock()
-	err = d._readDir()
+	err = d._readDirWait(ctx)
 	if err != nil {
 		fs.Debugf(d.path, "Dir.ReadDirAll error: %v", err)
 		d.mu.Unlock()
@@ -1075,7 +1431,11 @@ func (d *Dir) Create(name string, flags int) (*File, error) {
 		return nil, err
 	}
 	// This gets added to the directory when the file is opened for write
-	return newFile(d, d.Path(), nil, name), nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	f := newFile(d, d.path, nil, name)
+	d._drop(name, f) // until then a rename of d takes it along
+	return f, nil
 }
 
 // Mkdir creates a new directory
@@ -1088,7 +1448,11 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 	if err := d.checkName(name); err != nil {
 		return nil, err
 	}
-	path := path.Join(d.path, name)
+	var dirPath string
+	defer d.vfs.beginRename(func() []string {
+		dirPath = path.Join(d.Path(), name)
+		return []string{dirPath}
+	})()
 	node, err := d.stat(name)
 	switch err {
 	case ENOENT:
@@ -1104,20 +1468,20 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 		fs.Errorf(d, "Dir.Mkdir failed to read directory: %v", err)
 		return nil, err
 	}
-	// fs.Debugf(path, "Dir.Mkdir")
-	err = d.f.Mkdir(d.vfs.ctx, path)
+	// fs.Debugf(dirPath, "Dir.Mkdir")
+	err = d.f.Mkdir(d.vfs.ctx, dirPath)
 	if err != nil {
 		fs.Errorf(d, "Dir.Mkdir failed to create directory: %v", err)
 		return nil, err
 	}
-	fsDir := fs.NewDir(path, time.Now())
+	fsDir := fs.NewDir(dirPath, time.Now())
 	dir := newDir(d.vfs, d.f, d, fsDir)
-	d.addObject(dir)
+	d.addNode(dir, true)
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Mkdir failed to set modtime on parent dir: %v", err)
 		return nil, err
 	}
-	// fs.Debugf(path, "Dir.Mkdir OK")
+	// fs.Debugf(dirPath, "Dir.Mkdir OK")
 	return dir, nil
 }
 
@@ -1125,6 +1489,22 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 func (d *Dir) Remove() error {
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
+	}
+	defer d.vfs.keepPath(d.Path)()
+	return d.remove()
+}
+
+// remove is Remove. Call while its path is kept.
+func (d *Dir) remove() error {
+	d.mu.RLock()
+	parent, dirPath, removed := d.parent, d.path, d.removed
+	d.mu.RUnlock()
+	if removed { // and another directory may have its name
+		return ENOENT
+	}
+	if d.vfs.cache != nil && d.vfs.cache.GuardHeldInTree(dirPath) {
+		fs.Errorf(d, "Dir.Remove refused: protected held local ancestry")
+		return EPERM
 	}
 	// Check directory is empty first
 	empty, err := d.isEmpty()
@@ -1137,9 +1517,14 @@ func (d *Dir) Remove() error {
 		return ENOTEMPTY
 	}
 	// remove directory
-	err = d.f.Rmdir(d.vfs.ctx, d.path)
+	done := d.vfs.namespace.removes(parent, dirPath, d.DirEntry())
+	err = d.f.Rmdir(d.vfs.ctx, dirPath)
 	if err != nil {
+		done(false)
 		fs.Errorf(d, "Dir.Remove failed to remove directory: %v", err)
+		if errors.Is(err, fs.ErrorDirectoryNotEmpty) {
+			return ENOTEMPTY
+		}
 		return err
 	}
 	// The directory is gone, so no listing will resolve its virtual
@@ -1150,11 +1535,13 @@ func (d *Dir) Remove() error {
 	for leaf := range d.virtual {
 		d._deleteVirtual(leaf)
 	}
+	d.seen, d.removed = false, parent != nil // the root can come back
 	d.mu.Unlock()
 	// Remove the item from the parent directory listing
-	if d.parent != nil {
-		d.parent.delObject(d.Name())
+	if parent != nil {
+		parent.delObject(d.Name())
 	}
+	done(true)
 	return nil
 }
 
@@ -1181,27 +1568,63 @@ func (d *Dir) RemoveAll() error {
 
 // DirEntry returns the underlying fs.DirEntry
 func (d *Dir) DirEntry() (entry fs.DirEntry) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.entry
 }
 
 // RemoveName removes the entry with the given name from the receiver,
-// which must be a directory.  The entry to be removed may correspond
-// to a file (unlink) or to a directory (rmdir).
-func (d *Dir) RemoveName(name string) error {
+// which must be a directory.  The entry to be removed must be a directory
+// if isDir is set (rmdir), otherwise a file (unlink), as another client may
+// have replaced it by the other kind.
+func (d *Dir) RemoveName(name string, isDir bool) error {
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
 	}
 	// fs.Debugf(path, "Dir.Remove")
+	defer d.vfs.keepPath(func() string { return path.Join(d.Path(), name) })()
 	node, err := d.stat(name)
 	if err != nil {
 		fs.Errorf(d, "Dir.Remove error: %v", err)
 		return err
 	}
+	switch {
+	case isDir && !node.IsDir():
+		return ENOTDIR
+	case !isDir && node.IsDir():
+		return EISDIR
+	}
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Remove failed to set modtime on parent dir: %v", err)
 		return err
 	}
-	return node.Remove()
+	if dir, ok := node.(*Dir); ok {
+		return dir.remove()
+	}
+	return node.(*File).remove()
+}
+
+// expect keeps leaf, which a rename will give to an entry, out of listings until
+// done is called. If the rename failed and a listing had leaf, the next reader
+// lists the directory again. Not otherwise: a rename whose answer was lost is
+// repeated, which works only if the entry is not found under its new name.
+func (d *Dir) expect(leaf string) (done func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.arriving == nil {
+		d.arriving = make(map[string]bool)
+	}
+	d.arriving[leaf] = false
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		listed := d.arriving[leaf]
+		delete(d.arriving, leaf)
+		if listed && d.items[leaf] == nil {
+			d._expire()
+			d.forgot = time.Now()
+		}
+	}
 }
 
 // Rename the file
@@ -1215,8 +1638,11 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	if err := destDir.checkName(newName); err != nil {
 		return err
 	}
-	oldPath := path.Join(d.path, oldName)
-	newPath := path.Join(destDir.path, newName)
+	var oldPath, newPath string
+	defer d.vfs.beginRename(func() []string {
+		oldPath, newPath = path.Join(d.Path(), oldName), path.Join(destDir.Path(), newName)
+		return []string{oldPath, newPath}
+	})()
 	// fs.Debugf(oldPath, "Dir.Rename to %q", newPath)
 	oldNode, err := d.stat(oldName)
 	if err != nil {
@@ -1225,6 +1651,16 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	}
 	// oldName may only match oldNode with case or unicode normalization
 	oldLeaf := oldNode.Name()
+	if d.vfs.cache != nil && d.vfs.cache.GuardHeldInTree(oldPath) {
+		fs.Errorf(oldPath, "Dir.Rename refused: protected held local generation")
+		return EPERM
+	}
+	// Any held item, guarded or not, keeps its name: a rename onto it would
+	// overwrite its cached bytes. One that was cut off waits for a complete file.
+	if d.vfs.cache != nil && (d.vfs.cache.HeldInTree(newPath) && !(oldNode.IsFile() && d.vfs.cache.CompletesCutOff(oldPath, newPath)) || d.vfs.cache.InConflict(newPath)) {
+		fs.Errorf(oldPath, "Dir.Rename refused: target is a held local generation")
+		return EPERM
+	}
 	switch x := oldNode.DirEntry().(type) {
 	case nil:
 		if oldFile, ok := oldNode.(*File); ok {
@@ -1254,8 +1690,32 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 			fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 			return err
 		}
+		// Only an empty directory is replaced, and it goes first: DirMove would
+		// merge both file by file and delete the directory of unsent files.
+		if node, err := destDir.stat(newName); err == nil && node != oldNode {
+			if target, ok := node.(*Dir); ok {
+				if err := target.remove(); err != nil {
+					fs.Errorf(oldPath, "Dir.Rename error: %v", err)
+					return err
+				}
+			}
+		}
+		defer destDir.expect(newName)()
 		srcRemote := x.Remote()
 		dstRemote := newPath
+		var pause *vfscache.Pause
+		if d.vfs.cache != nil {
+			pause = d.vfs.cache.PauseDirUploads(oldPath)
+			defer pause.Resume()
+			if err = pause.RecordDirMove(oldPath, newPath); err != nil {
+				fs.Errorf(oldPath, "Dir.Rename error: %v", err)
+				return err
+			}
+		}
+		if oldDir, ok := oldNode.(*Dir); ok {
+			oldDir.setMoving(1)
+			defer oldDir.setMoving(-1)
+		}
 		err = operations.DirMove(d.vfs.ctx, d.f, srcRemote, dstRemote)
 		if err != nil {
 			fs.Errorf(oldPath, "Dir.Rename error: %v", err)
@@ -1266,21 +1726,23 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		if oldNode != nil {
 			if oldDir, ok := oldNode.(*Dir); ok {
 				fs.Debugf(x, "Updating dir with %v %p", newDir, oldDir)
-				oldDir.rename(destDir, newDir)
+				oldDir.rename(destDir, newDir, pause)
 			}
 		}
 	default:
 		err = fmt.Errorf("unknown type %T", oldNode)
-		fs.Errorf(d.path, "Dir.Rename error: %v", err)
+		fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 		return err
 	}
 
 	// Show moved - delete from old dir and add to new
-	d.delObject(oldLeaf)
-	destDir.addObject(oldNode)
-	if err = d.SetModTime(time.Now()); err != nil {
-		fs.Errorf(d, "Dir.Rename failed to set modtime on parent dir: %v", err)
-		return err
+	d.delNode(oldLeaf, oldNode)
+	destDir.addNode(oldNode, true)
+	now := time.Now()
+	for _, dir := range []*Dir{d, destDir} {
+		if err := dir.SetModTime(now); err != nil { // the rename is done, so don't return it
+			fs.Errorf(dir, "Dir.Rename failed to set modtime on parent dir: %v", err)
+		}
 	}
 
 	// fs.Debugf(newPath, "Dir.Rename renamed from %q", oldPath)

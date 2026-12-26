@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -21,9 +22,11 @@ type failingRangeObject struct {
 	readErr    error
 	delayedEnd bool
 	stall      bool
+	openTime   time.Duration
 }
 
 func (o *failingRangeObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	time.Sleep(o.openTime)
 	if o.openErr != nil {
 		return nil, o.openErr
 	}
@@ -158,4 +161,19 @@ func TestParallelCloseUnblocksRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An error reaches the reader when it happens, not up to a second later.
+func TestParallelFailureIsNoticedAtOnce(t *testing.T) {
+	_ = multipart.NewRW() // the shared pool must not belong to the test bubble
+	synctest.Test(t, func(t *testing.T) {
+		boom := errors.New("source failed")
+		o := &failingRangeObject{Object: mockobject.New("broken").WithContent(make([]byte, multipart.BufferSize*2), mockobject.SeekModeNone), openErr: boom, openTime: 100 * time.Millisecond}
+		cr := New(t.Context(), o, multipart.BufferSize, 0, 4)
+		start := time.Now()
+		_, err := cr.Read(make([]byte, 1))
+		require.ErrorIs(t, err, boom)
+		require.Equal(t, o.openTime, time.Since(start))
+		_ = cr.Close()
+	})
 }

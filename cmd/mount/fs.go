@@ -23,6 +23,8 @@ type FS struct {
 	f      fs.Fs
 	opt    *mountlib.Options
 	server *fusefs.Server
+
+	openFiles openFiles
 }
 
 // Check interface satisfied
@@ -82,6 +84,8 @@ func translateError(err error) error {
 		return nil
 	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
 		return fuse.Errno(syscall.ENOENT)
+	case fs.ErrorContentLost: // the file is there, so not ENOENT
+		return fuse.Errno(syscall.EIO)
 	case vfs.EEXIST, fs.ErrorDirExists:
 		return fuse.Errno(syscall.EEXIST)
 	case vfs.EPERM, fs.ErrorPermissionDenied:
@@ -102,7 +106,16 @@ func translateError(err error) error {
 		return fuse.Errno(syscall.EINVAL)
 	case vfs.ELOOP:
 		return fuse.Errno(syscall.ELOOP)
+	case vfs.ESTALE:
+		return fuse.Errno(syscall.ESTALE)
+	case vfs.ENOTDIR:
+		return fuse.Errno(syscall.ENOTDIR)
+	case vfs.EISDIR:
+		return fuse.Errno(syscall.EISDIR)
 	}
 	fs.Errorf(nil, "IO error: %v", err)
+	if fserrors.IsErrNoSpace(err) { // in the cache
+		return fuse.Errno(syscall.ENOSPC)
+	}
 	return err
 }

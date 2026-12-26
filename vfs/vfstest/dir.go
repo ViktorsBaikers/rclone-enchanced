@@ -137,6 +137,40 @@ func TestDirRenameFullDir(t *testing.T) {
 	run.checkDir(t, "")
 }
 
+// TestDirRenameKnownFiles tests that files which were used before their
+// directory was renamed are usable at once afterwards
+func TestDirRenameKnownFiles(t *testing.T) {
+	run.skipIfNoFUSE(t)
+
+	files := map[string]string{"potato.txt": "maris piper", "sub/carrot.txt": "nantes"}
+	run.mkdir(t, "dir")
+	run.mkdir(t, "dir/sub")
+	for name, content := range files {
+		run.createFile(t, "dir/"+name, content)
+	}
+	run.waitForWriters()
+
+	from, to := "dir/", "dir2/"
+	for range 10 {
+		for name, content := range files {
+			assert.Equal(t, content, run.readFile(t, from+name))
+		}
+		require.NoError(t, run.os.Rename(run.path(from), run.path(to)))
+		for name, content := range files {
+			assert.Equal(t, content, run.readFile(t, to+name))
+			require.NoError(t, run.os.Chtimes(run.path(to+name), time.Now(), time.Now()))
+		}
+		from, to = to, from
+	}
+
+	for name := range files {
+		run.rm(t, from+name)
+	}
+	run.rmdir(t, from+"sub")
+	run.rmdir(t, from)
+	run.checkDir(t, "")
+}
+
 // TestDirModTime tests mod times
 func TestDirModTime(t *testing.T) {
 	run.skipIfNoFUSE(t)

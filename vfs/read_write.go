@@ -28,6 +28,7 @@ type RWFileHandle struct {
 	closed      bool  // set if handle has been closed
 	opened      bool
 	writeCalled bool // if any Write() methods have been called
+	changed     bool // if the file was written or cut through it
 }
 
 // Lock performs Unix locking, not supported
@@ -42,31 +43,41 @@ func (fh *RWFileHandle) Unlock() error {
 
 func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	defer log.Trace(f.Path(), "")("err=%v", &err)
-	// get an item to represent this from the cache
-	item := d.vfs.cache.Item(f.CachePath())
-
-	exists := f.exists() || (item.Exists() && !item.WrittenBack())
-
-	// if O_CREATE and O_EXCL are set and if path already exists, then return EEXIST
-	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {
-		return nil, EEXIST
+	if flags&accessModeMask != os.O_RDONLY {
+		f.nwriters.Add(1) // until it has the writer, see _onlyRead
+		defer f.nwriters.Add(-1)
 	}
-
-	fh = &RWFileHandle{
+	if err := f.findObject(); err != nil && (err != ENOENT || flags&os.O_CREATE == 0) {
+		return nil, err
+	}
+	item, exists, err := f.handleItem(flags)
+	if err != nil {
+		return nil, err
+	}
+	opening := &RWFileHandle{
 		file:  f,
 		d:     d,
 		flags: flags,
 		item:  item,
 	}
+	fh = opening
+	defer func() {
+		if err != nil { // fh is nil then
+			opening.abandon(!exists)
+		}
+	}()
 
 	// truncate immediately if O_TRUNC is set or O_CREATE is set and file doesn't exist
 	if !fh.readOnly() && (fh.flags&os.O_TRUNC != 0 || (fh.flags&os.O_CREATE != 0 && !exists)) {
 		err = fh.Truncate(0)
 		if err != nil {
-			return nil, fmt.Errorf("cache open with O_TRUNC: failed to truncate: %w", err)
+			err = fmt.Errorf("cache open with O_TRUNC: failed to truncate: %w", err)
+			return nil, err
 		}
 		// we definitely need to write back the item even if we don't write to it
-		item.Dirty()
+		if err = fh.item.Dirty(); err != nil {
+			return nil, fmt.Errorf("cache open failed to create file: %w", err)
+		}
 	}
 
 	if !fh.readOnly() {
@@ -74,6 +85,50 @@ func newRWFileHandle(d *Dir, f *File, flags int) (fh *RWFileHandle, err error) {
 	}
 
 	return fh, nil
+}
+
+// abandon undoes what an open which failed has done so far, and the creation of
+// the file.
+func (fh *RWFileHandle) abandon(created bool) {
+	cache := fh.d.vfs.cache
+	if created && cache.RemoveCreated(fh.item) {
+		fh.d.dropNode(fh.file)
+	}
+	if fh.opened {
+		if err := fh.item.Close(fh.file.setObject); err != nil {
+			fs.Errorf(fh.logPrefix(), "RWFileHandle: failed to close after a failed open: %v", err)
+		}
+	}
+	cache.ReleaseHandle(fh.item)
+}
+
+// handleItem gets the cache item for a new handle of f. It also returns whether
+// the file exists.
+func (f *File) handleItem(flags int) (item *vfscache.Item, exists bool, err error) {
+	// With the lock held the path does not change before the handle has its item
+	f.mu.RLock()
+	for {
+		arrived := f.d.vfs.cache.Arriving(f._cachePath())
+		if arrived == nil {
+			break
+		}
+		f.mu.RUnlock()
+		<-arrived
+		f.mu.RLock()
+	}
+	defer f.mu.RUnlock()
+	if f.gone {
+		return nil, false, ESTALE
+	}
+	cache, name := f.d.vfs.cache, f._cachePath()
+	item = cache.Item(name)
+	exists = f.o != nil || item.Exists() && (item.IsDirty() || !item.WrittenBack())
+
+	// if O_CREATE and O_EXCL are set and if path already exists, then return EEXIST
+	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {
+		return nil, true, EEXIST
+	}
+	return cache.HandleItem(name, f, flags&os.O_CREATE != 0 && !exists), exists, nil
 }
 
 // readOnly returns whether flags say fh is read only
@@ -95,11 +150,18 @@ func (fh *RWFileHandle) openPending() (err error) {
 	}
 	defer log.Trace(fh.logPrefix(), "")("err=%v", &err)
 
+	_ = fh.file.refresh() // by its old name the object looks like another version or can't be read
+	if err := fh.file.findObject(); err != nil && (err != ENOENT || fh.flags&os.O_CREATE == 0) {
+		return err
+	}
+
 	fh.file.muRW.Lock()
 	defer fh.file.muRW.Unlock()
 
-	o := fh.file.getObject()
-	err = fh.item.Open(o)
+	fh.item, err = fh.d.vfs.cache.OpenHandle(fh.item, fh.file.getObject, func() (*vfscache.Item, error) {
+		item, _, err := fh.file.handleItem(0)
+		return item, err
+	})
 	if err != nil {
 		return fmt.Errorf("open RW handle failed to open cache file: %w", err)
 	}
@@ -112,7 +174,9 @@ func (fh *RWFileHandle) openPending() (err error) {
 		fh.offset = 0
 	}
 	fh.opened = true
-	fh.d.addObject(fh.file) // make sure the directory has this object in it now
+	if !fh.readOnly() && !fh.item.Unlinked() { // the first read can be late, when another file has the name
+		fh.file.Dir().addObject(fh.file) // make sure the directory has this object in it now
+	}
 	return nil
 }
 
@@ -155,22 +219,23 @@ func (fh *RWFileHandle) updateSize() {
 // to give the user a chance to recover it.
 func (fh *RWFileHandle) close() (err error) {
 	defer log.Trace(fh.logPrefix(), "")("err=%v", &err)
-	fh.file.muRW.Lock()
-	defer fh.file.muRW.Unlock()
-
+	if !fh.readOnly() {
+		defer fh.file.applyPendingRename() // after muRW is unlocked
+	}
 	if fh.closed {
 		return ECLOSED
 	}
+	defer func(opened bool) { _ = fh.file.applyPendingModTime(opened) }(fh.opened) // before that
+	fh.file.muRW.Lock()
+	defer fh.file.muRW.Unlock()
 
 	fh.closed = true
 	fh.updateSize()
 	if fh.opened {
 		err = fh.item.Close(fh.file.setObject)
 		fh.opened = false
-	} else {
-		// apply any pending mod times if any
-		_ = fh.file.applyPendingModTime()
 	}
+	fh.d.vfs.cache.ReleaseHandle(fh.item)
 
 	if !fh.readOnly() {
 		fh.file.delWriter(fh)
@@ -193,7 +258,11 @@ func (fh *RWFileHandle) Flush() error {
 	fh.mu.Lock()
 	fs.Debugf(fh.logPrefix(), "RWFileHandle.Flush")
 	fh.updateSize()
+	item, changed := fh.item, fh.changed
 	fh.mu.Unlock()
+	if changed { // the close of another handle says nothing about what a program is writing
+		item.Flush()
+	}
 	return nil
 }
 
@@ -262,11 +331,11 @@ func (fh *RWFileHandle) _readAt(b []byte, off int64, release bool) (n int, err e
 	if fh.writeOnly() {
 		return n, EBADF
 	}
-	if off >= fh._size() {
-		return n, io.EOF
-	}
 	if err = fh.openPending(); err != nil {
 		return n, err
+	}
+	if off >= fh._size() { // only after the open, as the cache may have had another version
+		return n, io.EOF
 	}
 	if release {
 		// Do the writing with fh.mu unlocked
@@ -337,21 +406,23 @@ func (fh *RWFileHandle) _writeAt(b []byte, off int64, release bool) (n int, err 
 	if err = fh.openPending(); err != nil {
 		return n, err
 	}
-	if fh.flags&os.O_APPEND != 0 {
-		// From open(2): Before each write(2), the file offset is
-		// positioned at the end of the file, as if with lseek(2).
-		size := fh._size()
-		fh.offset = size
-		off = fh.offset
-	}
-	fh.writeCalled = true
+	fh.writeCalled, fh.changed = true, true
 	if release {
 		// Do the writing with fh.mu unlocked
 		fh.mu.Unlock()
 	}
-	n, err = fh.item.WriteAt(b, off)
+	if fh.flags&os.O_APPEND != 0 {
+		// From open(2): Before each write(2), the file offset is
+		// positioned at the end of the file, as if with lseek(2).
+		n, off, err = fh.item.Append(b)
+	} else {
+		n, err = fh.item.WriteAt(b, off)
+	}
 	if release {
 		fh.mu.Lock()
+	}
+	if fh.flags&os.O_APPEND != 0 {
+		fh.offset = off
 	}
 	if err != nil {
 		return n, err
@@ -390,6 +461,7 @@ func (fh *RWFileHandle) WriteString(s string) (n int, err error) {
 //
 // Call with mutex held
 func (fh *RWFileHandle) _truncate(size int64) (err error) {
+	fh.changed = true
 	if size == fh._size() {
 		return nil
 	}
@@ -419,11 +491,8 @@ func (fh *RWFileHandle) Sync() error {
 	if fh.closed {
 		return ECLOSED
 	}
-	if !fh.opened {
-		return nil
-	}
-	if fh.readOnly() {
-		return nil
+	if !fh.opened || fh.readOnly() {
+		return fh.file.Sync() // other handles may have changed it
 	}
 	return fh.item.Sync()
 }

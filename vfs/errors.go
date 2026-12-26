@@ -21,6 +21,9 @@ const (
 	EROFS
 	ENOSYS
 	ELOOP
+	ESTALE
+	ENOTDIR
+	EISDIR
 )
 
 // Errors which have exact counterparts in os
@@ -40,6 +43,9 @@ var errorNames = []string{
 	EROFS:     "Read only file system",
 	ENOSYS:    "Function not implemented",
 	ELOOP:     "Too many symbolic links",
+	ESTALE:    "Stale file handle",
+	ENOTDIR:   "Not a directory",
+	EISDIR:    "Is a directory",
 }
 
 // Error renders the error as a string

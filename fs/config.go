@@ -2,12 +2,14 @@ package fs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -162,6 +164,7 @@ var ConfigOptionsInfo = Options{{
 	Default: SpaceSepList{},
 	Help:    "Command for supplying password for encrypted configuration",
 	Groups:  "Config",
+	Exec:    true,
 }, {
 	Name:    "max_delete",
 	Default: int64(-1),
@@ -308,11 +311,13 @@ var ConfigOptionsInfo = Options{{
 	Default: 0.0,
 	Help:    "Limit HTTP transactions per second to this",
 	Groups:  "Networking",
+	Global:  true,
 }, {
 	Name:    "tpslimit_burst",
 	Default: 1,
 	Help:    "Max burst of transactions for --tpslimit",
 	Groups:  "Networking",
+	Global:  true,
 }, {
 	Name:    "user_agent",
 	Default: "rclone/" + Version,
@@ -353,6 +358,7 @@ var ConfigOptionsInfo = Options{{
 	Default: BwTimetable{},
 	Help:    "Bandwidth limit in KiB/s, or use suffix B|K|M|G|T|P or a full timetable",
 	Groups:  "Networking",
+	Global:  true,
 }, {
 	Name:    "bwlimit_file",
 	Default: BwTimetable{},
@@ -384,9 +390,14 @@ var ConfigOptionsInfo = Options{{
 	Help:    "Maximum duration rclone will transfer data for",
 	Groups:  "Copy",
 }, {
+	Name:    "max_errors",
+	Default: 0,
+	Help:    "Stop transferring after this many errors (0 for off)",
+	Groups:  "Copy",
+}, {
 	Name:    "cutoff_mode",
 	Default: CutoffMode(0),
-	Help:    "Mode to stop transfers when reaching the max transfer limit HARD|SOFT|CAUTIOUS",
+	Help:    "Mode to stop transfers when reaching the max transfer, duration or errors limit HARD|SOFT|CAUTIOUS",
 	Groups:  "Copy",
 }, {
 	Name:    "max_backlog",
@@ -439,26 +450,31 @@ var ConfigOptionsInfo = Options{{
 	Default: false,
 	Help:    "Use mmap allocator (see docs)",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "max_buffer_memory",
 	Default: SizeSuffix(-1),
 	Help:    "If set, don't allocate more than this amount of memory as buffers",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "ca_cert",
 	Default: []string{},
 	Help:    "CA certificate used to verify servers",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:    "client_cert",
 	Default: "",
 	Help:    "Client SSL certificate (PEM) for mutual TLS auth",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:    "client_key",
 	Default: "",
 	Help:    "Client SSL private key (PEM) for mutual TLS auth",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:       "client_pass",
 	Default:    "",
@@ -510,11 +526,13 @@ var ConfigOptionsInfo = Options{{
 	Default: 300 * time.Second,
 	Help:    "Cache remotes for this long (0 to disable caching)",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "fs_cache_expire_interval",
 	Default: 60 * time.Second,
 	Help:    "Interval to check for expired remotes",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "disable_http2",
 	Default: false,
@@ -566,6 +584,7 @@ var ConfigOptionsInfo = Options{{
 	Default: SpaceSepList{},
 	Help:    "Program to run to transforming metadata before upload",
 	Groups:  "Metadata",
+	Exec:    true,
 }, {
 	Name:    "partial_suffix",
 	Default: ".partial",
@@ -591,6 +610,8 @@ var ConfigOptionsInfo = Options{{
 
 // ConfigInfo is filesystem config options
 type ConfigInfo struct {
+	// CommandRunID identifies one retrying CLI invocation, never a public option.
+	CommandRunID               uint64            `config:"-" json:"-"`
 	LogLevel                   LogLevel          `config:"log_level"`
 	StatsLogLevel              LogLevel          `config:"stats_log_level"`
 	UseJSONLog                 bool              `config:"use_json_log"`
@@ -657,6 +678,7 @@ type ConfigInfo struct {
 	UseServerModTime           bool              `config:"use_server_modtime"`
 	MaxTransfer                SizeSuffix        `config:"max_transfer"`
 	MaxDuration                Duration          `config:"max_duration"`
+	MaxErrors                  int               `config:"max_errors"`
 	CutoffMode                 CutoffMode        `config:"cutoff_mode"`
 	MaxBacklog                 int               `config:"max_backlog"`
 	MaxStatsGroups             int               `config:"max_stats_groups"`
@@ -806,10 +828,225 @@ func (ci *ConfigInfo) TimeoutOrInfinite() time.Duration {
 	return ModTimeNotSupported
 }
 
+var commandRunSequence atomic.Uint64
+
+// NewCommandRunID allocates a process-local, nonzero invocation identity.
+func NewCommandRunID() uint64 {
+	for {
+		previous := commandRunSequence.Load()
+		if previous == ^uint64(0) {
+			panic("command run identity exhausted")
+		}
+		if commandRunSequence.CompareAndSwap(previous, previous+1) {
+			return previous + 1
+		}
+	}
+}
+
 type configContextKeyType struct{}
 
 // Context key for config
 var configContextKey = configContextKeyType{}
+
+// UploadAdmissionState is private dirty-cache evidence, not backend configuration.
+type UploadAdmissionState struct {
+	Generation        string
+	RequestKey        string
+	IntentFingerprint string
+	Request           json.RawMessage `json:",omitempty"`
+	PartSize          int64           `json:",omitempty"` // to ask for instead of the one in Request, if a restart cut its parts off
+	UploadID          string
+	Ended             string `json:"-"` // UploadID that this state replaces, or its RequestKey if there was none
+}
+
+// UploadAdmissionStore durably compares and saves one dirty generation.
+type UploadAdmissionStore interface {
+	LoadUploadAdmission(context.Context) (UploadAdmissionState, error)
+	StoreUploadAdmission(context.Context, UploadAdmissionState) error
+}
+
+type uploadAdmissionStoreKey struct{}
+
+// WithUploadAdmissionStore attaches the optional per-item journal.
+func WithUploadAdmissionStore(ctx context.Context, store UploadAdmissionStore) context.Context {
+	return context.WithValue(ctx, uploadAdmissionStoreKey{}, store)
+}
+
+// UploadAdmissionStoreFromContext returns the optional per-item journal.
+func UploadAdmissionStoreFromContext(ctx context.Context) (UploadAdmissionStore, bool) {
+	store, ok := ctx.Value(uploadAdmissionStoreKey{}).(UploadAdmissionStore)
+	return store, ok
+}
+
+type uploadAdmissionJobContextKey struct{}
+
+// UploadAdmissionJobContext preserves only the actual job's private identity lookup.
+// Cancellation and all IO must continue to use the current request context.
+func UploadAdmissionJobContext(ctx context.Context) context.Context {
+	if original, ok := ctx.Value(uploadAdmissionJobContextKey{}).(context.Context); ok {
+		return original
+	}
+	return ctx
+}
+
+// WithoutUploadAdmissionJob detaches ctx from the job that created it, for work
+// that outlives the job. Everything else in ctx stays.
+func WithoutUploadAdmissionJob(ctx context.Context) context.Context {
+	return context.WithValue(ctx, uploadAdmissionJobContextKey{}, context.Background())
+}
+
+// UploadAdmissionIntent retains the original source and primary requested target.
+type UploadAdmissionIntent struct {
+	Source            Object
+	Destination       Info
+	DestinationRemote string
+}
+
+type uploadAdmissionIntentKey struct{}
+
+// WithUploadAdmissionIntent carries original intent across transfer wrappers.
+func WithUploadAdmissionIntent(ctx context.Context, intent UploadAdmissionIntent) context.Context {
+	return context.WithValue(ctx, uploadAdmissionIntentKey{}, intent)
+}
+
+// UploadAdmissionIntentFromContext returns the original transfer intent.
+func UploadAdmissionIntentFromContext(ctx context.Context) (UploadAdmissionIntent, bool) {
+	intent, ok := ctx.Value(uploadAdmissionIntentKey{}).(UploadAdmissionIntent)
+	return intent, ok
+}
+
+type completeListingKey struct{}
+type completeListing struct {
+	f          Fs
+	unreadable func(remote string, err error)
+}
+
+// WithCompleteListing makes List return an error for what can't be read
+// instead of leaving it out: a sync overwrites what is missing in the listing
+// of the destination. f itself may leave out an entry it tells unreadable
+// about, so that one entry doesn't stop its whole directory.
+func WithCompleteListing(ctx context.Context, f Fs, unreadable func(remote string, err error)) context.Context {
+	return context.WithValue(ctx, completeListingKey{}, completeListing{f: f, unreadable: unreadable})
+}
+
+// CompleteListing reports whether ctx is from WithCompleteListing.
+func CompleteListing(ctx context.Context) bool {
+	return ctx.Value(completeListingKey{}) != nil
+}
+
+// LeaveOutUnreadable reports whether f may leave the entry remote, which can't
+// be read, out of a listing, and tells the caller of the listing about it.
+func LeaveOutUnreadable(ctx context.Context, f Fs, remote string, err error) bool {
+	c, ok := ctx.Value(completeListingKey{}).(completeListing)
+	if !ok {
+		return true
+	}
+	if c.f != f { // a wrapper may have the entry under another name
+		return false
+	}
+	c.unreadable(remote, err)
+	return true
+}
+
+type uploadAdmissionDiscoveryKey struct{}
+type uploadAdmissionDiscovery struct {
+	source Info
+	remote *string
+}
+
+// WithUploadAdmissionDiscovery marks only destination-role discovery.
+// A nil remote denotes enumeration; a non-nil remote identifies one exact source.
+func WithUploadAdmissionDiscovery(ctx context.Context, source Info, remote *string) context.Context {
+	return context.WithValue(ctx, uploadAdmissionDiscoveryKey{}, uploadAdmissionDiscovery{source, remote})
+}
+
+// UploadAdmissionDiscoveryFromContext returns destination discovery's source binding.
+func UploadAdmissionDiscoveryFromContext(ctx context.Context) (Info, *string, bool) {
+	discovery, ok := ctx.Value(uploadAdmissionDiscoveryKey{}).(uploadAdmissionDiscovery)
+	return discovery.source, discovery.remote, ok
+}
+
+// UploadAdmissionChecker reconciles original work before equality or fallback.
+// Only false, nil positively establishes that no admitted work has changed the
+// destination or still can, except as part of the next attempt.
+type UploadAdmissionChecker interface {
+	CheckUploadAdmission(context.Context, Object, string) (bool, error)
+}
+
+// ErrUploadAdmissionOutdated reports that the stored admission was made for other
+// data or with other options, so that no attempt can go on with it.
+var ErrUploadAdmissionOutdated = errors.New("the file, its folder or the options have changed since its upload began")
+
+// UploadAdmissionEnder ends the upload to remote of the admission stored in the
+// context. Only nil says that it can not change the destination any more.
+type UploadAdmissionEnder interface {
+	EndUploadAdmission(ctx context.Context, remote string) error
+}
+
+// UploadAdmissionError prevents fallback and cleanup from discarding uncertain work.
+type UploadAdmissionError struct {
+	Err error
+}
+
+func (e *UploadAdmissionError) Error() string { return e.Err.Error() }
+func (e *UploadAdmissionError) Unwrap() error { return e.Err }
+
+// IsUploadAdmissionError reports source-preserving admission failures through wrappers.
+func IsUploadAdmissionError(err error) bool {
+	var admission *UploadAdmissionError
+	return errors.As(err, &admission)
+}
+
+type uploadAdmissionTransientKey struct{}
+type uploadAdmissionTransientScope struct {
+	id       uint64
+	lifetime context.Context
+}
+
+// WithUploadAdmissionTransientScope owns one rewindable stream's retry lifetime.
+func WithUploadAdmissionTransientScope(ctx context.Context) (context.Context, context.CancelFunc) {
+	lifetime, release := context.WithCancel(ctx)
+	scope := uploadAdmissionTransientScope{NewCommandRunID(), lifetime}
+	return context.WithValue(lifetime, uploadAdmissionTransientKey{}, scope), release
+}
+
+// UploadAdmissionTransientScopeFromContext returns private retry ownership.
+func UploadAdmissionTransientScopeFromContext(ctx context.Context) (uint64, context.Context, bool) {
+	scope, ok := ctx.Value(uploadAdmissionTransientKey{}).(uploadAdmissionTransientScope)
+	return scope.id, scope.lifetime, ok
+}
+
+// MoveAdvice follows "check the file at the destination" in the messages of a
+// move. A new command knows nothing of an unknown outcome in this one.
+const MoveAdvice = " before a new move: it deletes the source file if the destination file looks equal in size and time (or is newer, with --update), so first remove or rename a wrong destination file"
+
+type moveKey struct{}
+
+// WithMove marks a command that deletes the source of each file it transfers.
+func WithMove(ctx context.Context) context.Context {
+	return context.WithValue(ctx, moveKey{}, true)
+}
+
+// NextCommandAdvice follows "check the file at the destination" in a message.
+func NextCommandAdvice(ctx context.Context) string {
+	if ctx.Value(moveKey{}) != nil {
+		return MoveAdvice
+	}
+	return ", then run the command again"
+}
+
+type mountStreamKey struct{}
+
+// WithMountStream marks an upload that a mount without a cache streams. Its
+// writer has seen the folder of the file, so the backend must not create one.
+func WithMountStream(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mountStreamKey{}, true)
+}
+
+// IsMountStream reports whether ctx was marked by WithMountStream.
+func IsMountStream(ctx context.Context) bool {
+	return ctx.Value(mountStreamKey{}) != nil
+}
 
 // GetConfig returns the global or context sensitive context
 func GetConfig(ctx context.Context) *ConfigInfo {
@@ -823,15 +1060,30 @@ func GetConfig(ctx context.Context) *ConfigInfo {
 	return c.(*ConfigInfo)
 }
 
-// CopyConfig copies the global config (if any) from srcCtx into
-// dstCtx returning the new context. It also copies the rc request
-// marker if present.
+// CopyConfig copies config and private transfer ownership markers into dstCtx.
+// It preserves dstCtx cancellation, not the original job's cancellation.
 func CopyConfig(dstCtx, srcCtx context.Context) context.Context {
 	if srcCtx == nil {
 		return dstCtx
 	}
 	if IsRCRequest(srcCtx) {
 		dstCtx = WithRCRequest(dstCtx)
+		dstCtx = context.WithValue(dstCtx, uploadAdmissionJobContextKey{}, UploadAdmissionJobContext(srcCtx))
+	}
+	if store, ok := UploadAdmissionStoreFromContext(srcCtx); ok {
+		dstCtx = WithUploadAdmissionStore(dstCtx, store)
+	}
+	if intent, ok := UploadAdmissionIntentFromContext(srcCtx); ok {
+		dstCtx = WithUploadAdmissionIntent(dstCtx, intent)
+	}
+	if source, remote, ok := UploadAdmissionDiscoveryFromContext(srcCtx); ok {
+		dstCtx = WithUploadAdmissionDiscovery(dstCtx, source, remote)
+	}
+	if scope, ok := srcCtx.Value(uploadAdmissionTransientKey{}).(uploadAdmissionTransientScope); ok {
+		dstCtx = context.WithValue(dstCtx, uploadAdmissionTransientKey{}, scope)
+	}
+	if IsMountStream(srcCtx) {
+		dstCtx = WithMountStream(dstCtx)
 	}
 	c := srcCtx.Value(configContextKey)
 	if c == nil {

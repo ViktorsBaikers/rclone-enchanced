@@ -74,6 +74,7 @@ type syncCopyMove struct {
 	errorMu                sync.Mutex             // Mutex covering the errors variables
 	err                    error                  // normal error from copy process
 	noRetryErr             error                  // error with NoRetry set
+	notDeletingErr         error                  // set if files or directories weren't deleted because of another error
 	fatalErr               error                  // fatal error
 	commonHash             hash.Type              // common hash type between src and dst
 	modifyWindow           time.Duration          // modify window between fsrc, fdst
@@ -87,6 +88,7 @@ type syncCopyMove struct {
 	backupDir              fs.Fs                  // place to store overwrites/deletes
 	checkFirst             bool                   // if set run all the checkers before starting transfers
 	maxDurationEndTime     time.Time              // end time if --max-duration is set
+	notDeleting            sync.Once              // for logging once that files aren't being deleted because of errors
 	logger                 operations.LoggerFn    // LoggerFn used to report the results of a sync (or bisync) to an io.Writer
 	usingLogger            bool                   // whether we are using logger
 	setDirMetadata         bool                   // if set we set the directory metadata
@@ -295,7 +297,7 @@ func (s *syncCopyMove) processError(err error) {
 	}
 	if err == context.DeadlineExceeded {
 		err = fserrors.NoRetryError(err)
-	} else if err == accounting.ErrorMaxTransferLimitReachedGraceful {
+	} else if err == accounting.ErrorMaxTransferLimitReachedGraceful || err == accounting.ErrorMaxErrorsReachedGraceful {
 		if s.inCtx.Err() == nil {
 			fs.LogfCtx(s.ctx, nil, "%v - stopping transfers", err)
 			// Cancel the march and stop the pipes
@@ -307,6 +309,9 @@ func (s *syncCopyMove) processError(err error) {
 	}
 	s.errorMu.Lock()
 	defer s.errorMu.Unlock()
+	if fs.IsUploadAdmissionError(err) && s.deletesEarly() && !s.aborting() {
+		s.cancel()
+	}
 	switch {
 	case fserrors.IsFatalError(err):
 		if !s.aborting() {
@@ -316,6 +321,11 @@ func (s *syncCopyMove) processError(err error) {
 		s.fatalErr = err
 	case fserrors.IsNoRetryError(err):
 		s.noRetryErr = err
+	case err == fs.ErrorNotDeleting || err == fs.ErrorNotDeletingDirs:
+		// Follows from another error, which must decide the exit code
+		s.notDeletingErr = err
+	case errors.Is(err, context.Canceled) && fs.IsUploadAdmissionError(s.err):
+		// Keep the error that names the file and caused the cancel
 	default:
 		s.err = err
 	}
@@ -326,6 +336,7 @@ func (s *syncCopyMove) processError(err error) {
 //	fatalErr
 //	normal error
 //	noRetryErr
+//	notDeletingErr
 func (s *syncCopyMove) currentError() error {
 	s.errorMu.Lock()
 	defer s.errorMu.Unlock()
@@ -335,7 +346,33 @@ func (s *syncCopyMove) currentError() error {
 	if s.err != nil {
 		return s.err
 	}
-	return s.noRetryErr
+	if s.noRetryErr != nil {
+		return s.noRetryErr
+	}
+	return s.notDeletingErr
+}
+
+// deletesEarly reports that files are deleted before all transfers have ended,
+// when a file with an unknown outcome may not have been found yet.
+func (s *syncCopyMove) deletesEarly() bool {
+	return s.deleteMode == fs.DeleteModeDuring || s.deleteMode == fs.DeleteModeOnly
+}
+
+// countHeld tells the user what to do about src if err says that the outcome of
+// its transfer is unknown.
+func (s *syncCopyMove) countHeld(src fs.Object, err error) error {
+	if !fs.IsUploadAdmissionError(err) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return fs.CountError(s.ctx, err) // the check was stopped, so nothing is known about src
+	}
+	outcome, check := "The outcome of the transfer is unknown", "it"
+	if errors.Is(err, fs.ErrGuardedRefused) {
+		outcome, check = "The transfer was refused because the destination changed", "the file or its folder"
+	}
+	fs.ErrorfCtx(s.ctx, src, "%s, so this command does not change the file again: check %s at the destination%s", outcome, check, fs.NextCommandAdvice(s.ctx))
+	return fs.CountError(s.ctx, err)
 }
 
 // pairChecker reads Objects~s on in send to out if they need transferring.
@@ -351,14 +388,32 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 		src := pair.Src
 		var err error
 		tr := accounting.Stats(s.ctx).NewCheckingTransfer(src, "checking")
+		err = operations.CheckUploadAdmission(s.ctx, s.fdst, pair.Src, pair.Src.Remote())
+		if err != nil {
+			err = s.countHeld(src, err)
+			s.processError(err)
+			s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, err)
+			tr.Done(s.ctx, err)
+			continue
+		}
 		// Check to see if can store this
 		if src.Storable() {
-			needTransfer := operations.NeedTransfer(s.ctx, pair.Dst, pair.Src)
-			if needTransfer {
-				NoNeedTransfer, err := operations.CompareOrCopyDest(s.ctx, s.fdst, pair.Dst, pair.Src, s.compareCopyDest, s.backupDir)
+			unverified, replace := false, false
+			if s.DoMove {
+				unverified, replace = operations.UnverifiedMove(s.ctx, s.fdst, pair.Dst, pair.Src, pair.Src.Remote())
+			}
+			needTransfer := replace || operations.NeedTransfer(s.ctx, pair.Dst, pair.Src)
+			if needTransfer && !unverified {
+				var NoNeedTransfer bool
+				NoNeedTransfer, err = operations.CompareOrCopyDest(s.ctx, s.fdst, pair.Dst, pair.Src, s.compareCopyDest, s.backupDir, pair.Src.Remote())
 				if err != nil {
+					err = s.countHeld(src, err)
 					s.processError(err)
 					s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, err)
+					if fs.IsUploadAdmissionError(err) {
+						tr.Done(s.ctx, err)
+						continue
+					}
 				}
 				if NoNeedTransfer {
 					needTransfer = false
@@ -428,6 +483,11 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 						fs.LogfCtx(s.ctx, src, "Not removing source file as it is the same file as the destination")
 					} else if s.ci.IgnoreExisting {
 						fs.DebugfCtx(s.ctx, src, "Not removing source file as destination file exists and --ignore-existing is set")
+					} else if unverified {
+						fs.ErrorfCtx(s.ctx, src, "%v", operations.ErrorNotVerified)
+						err = fs.CountError(s.ctx, fmt.Errorf("%s: %w", src.Remote(), operations.ErrorNotVerified))
+						s.processError(err)
+						s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, err)
 					} else if s.checkFirst && s.ci.OrderBy != "" {
 						// If we want perfect ordering then use the transfers to delete the file
 						//
@@ -490,6 +550,7 @@ func (s *syncCopyMove) pairCopyOrMove(ctx context.Context, in *pipe, fdst fs.Fs,
 		} else {
 			_, err = operations.Copy(ctx, fdst, dst, src.Remote(), src)
 		}
+		err = s.countHeld(src, err)
 		s.processError(err)
 		if err != nil {
 			s.logger(ctx, operations.TransferError, src, dst, err)
@@ -817,6 +878,7 @@ func (s *syncCopyMove) run() error {
 		Callback:               s,
 		DstIncludeAll:          s.fi.Opt.DeleteExcluded,
 		NoCheckDest:            s.noCheckDest,
+		AllowHeld:              !s.deletesEarly(),
 		NoUnicodeNormalization: s.noUnicodeNormalization,
 		NoProcessDstOnly:       s.deleteMode == fs.DeleteModeOff && !s.usingLogger,
 	}
@@ -923,6 +985,16 @@ func (s *syncCopyMove) DstOnly(dst fs.DirEntry) (recurse bool) {
 			s.dstFiles[x.Remote()] = x
 			s.dstFilesMu.Unlock()
 		case fs.DeleteModeDuring, fs.DeleteModeOnly:
+			if accounting.Stats(s.ctx).Errored() && !s.ci.IgnoreErrors {
+				// As when deleting after, the file may only be missing
+				// from the source because the source couldn't be read
+				s.notDeleting.Do(func() {
+					fs.ErrorfCtx(s.ctx, s.fdst, "%v", fs.ErrorNotDeleting)
+					s.processError(fs.ErrorNotDeleting)
+				})
+				s.logger(s.ctx, operations.TransferError, nil, x, fs.ErrorNotDeleting)
+				return false
+			}
 			select {
 			case <-s.ctx.Done():
 				return
@@ -1112,6 +1184,12 @@ func (s *syncCopyMove) SrcOnly(src fs.DirEntry) (recurse bool) {
 	case fs.Object:
 		s.logger(s.ctx, operations.MissingOnDst, x, nil, nil)
 		s.markParentNotEmpty(src)
+		if err := operations.CheckUploadAdmission(s.ctx, s.fdst, x, x.Remote()); err != nil {
+			err = s.countHeld(x, err)
+			s.processError(err)
+			s.logger(s.ctx, operations.TransferError, x, nil, err)
+			return false
+		}
 
 		if s.trackRenames {
 			// Save object to check for a rename later
@@ -1122,10 +1200,14 @@ func (s *syncCopyMove) SrcOnly(src fs.DirEntry) (recurse bool) {
 			}
 		} else {
 			// Check CompareDest && CopyDest
-			NoNeedTransfer, err := operations.CompareOrCopyDest(s.ctx, s.fdst, nil, x, s.compareCopyDest, s.backupDir)
+			NoNeedTransfer, err := operations.CompareOrCopyDest(s.ctx, s.fdst, nil, x, s.compareCopyDest, s.backupDir, x.Remote())
 			if err != nil {
+				err = s.countHeld(x, err)
 				s.processError(err)
 				s.logger(s.ctx, operations.TransferError, x, nil, err)
+				if fs.IsUploadAdmissionError(err) {
+					return false
+				}
 			}
 			if !NoNeedTransfer {
 				// No need to check since doesn't exist
@@ -1222,6 +1304,9 @@ func (s *syncCopyMove) Match(ctx context.Context, dst, src fs.DirEntry) (recurse
 // dir is the start directory, "" for root
 func runSyncCopyMove(ctx context.Context, fdst, fsrc fs.Fs, deleteMode fs.DeleteMode, DoMove bool, deleteEmptySrcDirs bool, copyEmptySrcDirs bool, allowOverlap bool) error {
 	ci := fs.GetConfig(ctx)
+	if DoMove {
+		ctx = fs.WithMove(ctx)
+	}
 	if deleteMode != fs.DeleteModeOff && DoMove {
 		return fserrors.FatalError(errors.New("can't delete and move at the same time"))
 	}
@@ -1278,13 +1363,13 @@ func MoveDir(ctx context.Context, fdst, fsrc fs.Fs, deleteEmptySrcDirs bool, cop
 		return nil
 	}
 
-	// First attempt to use DirMover if exists, same Fs and no filters are active
-	if fdstDirMove := fdst.Features().DirMove; fdstDirMove != nil && operations.SameConfig(fsrc, fdst) && fi.InActive() {
+	// First attempt to use DirMover if exists, same Fs and no filters or name transforms are active
+	if fdstDirMove := fdst.Features().DirMove; fdstDirMove != nil && operations.SameConfig(fsrc, fdst) && fi.InActive() && !transform.Transforming(ctx) {
 		if operations.SkipDestructive(ctx, fdst, "server-side directory move") {
 			return nil
 		}
 		fs.DebugfCtx(ctx, fdst, "Using server-side directory move")
-		err := fdstDirMove(ctx, fsrc, "", "")
+		err := fdstDirMove(fs.WithMove(ctx), fsrc, "", "")
 		switch err {
 		case fs.ErrorCantDirMove, fs.ErrorDirExists:
 			fs.InfofCtx(ctx, fdst, "Server side directory move failed - fallback to file moves: %v", err)

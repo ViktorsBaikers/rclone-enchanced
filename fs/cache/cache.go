@@ -169,6 +169,8 @@ var (
 	JobGetJobID func(context.Context) (int64, bool)
 	// JobOnFinish for internal use only
 	JobOnFinish func(int64, func()) (func(), error)
+	// JobIsRunning reports whether a retained RC job has not finished.
+	JobIsRunning func(int64) bool
 )
 
 // Get gets an fs.Fs named fsString either from the cache or creates it afresh
@@ -232,8 +234,13 @@ func Put(fsString string, f fs.Fs) {
 // Returns number of entries deleted
 func ClearConfig(name string) (deleted int) {
 	createOnFirstUse()
-	ClearMappingsPrefix(name)
-	return c.DeletePrefix(name + ":")
+	// Remotes with overridden config are cached as name{hash}:
+	// and { isn't valid in a remote name so can't match another one
+	for _, prefix := range []string{name + ":", name + "{"} {
+		ClearMappingsPrefix(prefix)
+		deleted += c.DeletePrefix(prefix)
+	}
+	return deleted
 }
 
 // Clear removes everything from the cache

@@ -40,6 +40,7 @@ type Features struct {
 	Overlay                  bool // this wraps one or more backends to add functionality
 	ChunkWriterDoesntSeek    bool // set if the chunk writer doesn't need to read the data more than once
 	DoubleSlash              bool // set if backend supports double slashes in paths
+	UniqueIDs                bool // set if two paths with the same object ID are always the same file, so removing one removes both
 
 	// Purge all files in the directory specified
 	//
@@ -94,6 +95,9 @@ type Features struct {
 	// that has had changes. If the implementation
 	// uses polling, it should adhere to the given interval.
 	ChangeNotify func(context.Context, func(string, EntryType), <-chan time.Duration)
+
+	// ScopedChangeNotify acknowledges a batch only after its memory stale barrier.
+	ScopedChangeNotify func(context.Context, func(ChangeScope) error, <-chan time.Duration)
 
 	// UnWrap returns the Fs that this Fs is wrapping
 	UnWrap func() Fs
@@ -310,6 +314,9 @@ func (ft *Features) Fill(ctx context.Context, f Fs) *Features {
 	if do, ok := f.(ChangeNotifier); ok {
 		ft.ChangeNotify = do.ChangeNotify
 	}
+	if do, ok := f.(ScopedChangeNotifier); ok {
+		ft.ScopedChangeNotify = do.ScopedChangeNotify
+	}
 	if do, ok := f.(UnWrapper); ok {
 		ft.UnWrap = do.UnWrap
 	}
@@ -396,14 +403,15 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	ft.GetTier = ft.GetTier && mask.GetTier
 	ft.ServerSideAcrossConfigs = ft.ServerSideAcrossConfigs && mask.ServerSideAcrossConfigs
 	// ft.IsLocal = ft.IsLocal && mask.IsLocal Don't propagate IsLocal
-	ft.SlowModTime = ft.SlowModTime && mask.SlowModTime
+	ft.SlowModTime = ft.SlowModTime || mask.SlowModTime // a restriction, so either Fs having it applies
 	ft.SlowHash = ft.SlowHash && mask.SlowHash
 	ft.FilterAware = ft.FilterAware && mask.FilterAware
 	ft.PartialUploads = ft.PartialUploads && mask.PartialUploads
-	ft.NoMultiThreading = ft.NoMultiThreading && mask.NoMultiThreading
+	ft.NoMultiThreading = ft.NoMultiThreading || mask.NoMultiThreading // a restriction, so either Fs having it applies
 	// ft.Overlay = ft.Overlay && mask.Overlay don't propagate Overlay
 	ft.ChunkWriterDoesntSeek = ft.ChunkWriterDoesntSeek && mask.ChunkWriterDoesntSeek
 	ft.DoubleSlash = ft.DoubleSlash && mask.DoubleSlash
+	ft.UniqueIDs = ft.UniqueIDs && mask.UniqueIDs
 
 	if mask.Purge == nil {
 		ft.Purge = nil
@@ -422,6 +430,9 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	}
 	if mask.ChangeNotify == nil {
 		ft.ChangeNotify = nil
+	}
+	if mask.ScopedChangeNotify == nil {
+		ft.ScopedChangeNotify = nil
 	}
 	// if mask.UnWrap == nil {
 	// 	ft.UnWrap = nil
@@ -489,6 +500,11 @@ func (ft *Features) Wrap(f Fs) *Features {
 	if do, ok := f.(Wrapper); ok {
 		ftCopy.WrapFs = do.WrapFs
 		ftCopy.SetWrapper = do.SetWrapper
+	}
+	// A wrapper must implement its own path mapping and acknowledgment.
+	ftCopy.ScopedChangeNotify = nil
+	if do, ok := f.(ScopedChangeNotifier); ok && ft.ScopedChangeNotify != nil {
+		ftCopy.ScopedChangeNotify = do.ScopedChangeNotify
 	}
 	return ftCopy
 }
@@ -578,6 +594,23 @@ type ChangeNotifier interface {
 	// regularly. When the channel gets closed, the implementation
 	// should stop polling and release resources.
 	ChangeNotify(context.Context, func(string, EntryType), <-chan time.Duration)
+}
+
+// ChangeScope identifies cached listings to stale without visiting the origin.
+// An empty path in Parents is the known mount root.
+type ChangeScope struct {
+	All      bool
+	Parents  []string
+	Subtrees []string
+	// RemovedID and RemovedPath are set if the removal of this one entry is
+	// the whole change.
+	RemovedID, RemovedPath string
+}
+
+// ScopedChangeNotifier is an optional Fs interface for acknowledged changes.
+// Its poll channel has the same lifetime and pause semantics as ChangeNotify.
+type ScopedChangeNotifier interface {
+	ScopedChangeNotify(context.Context, func(ChangeScope) error, <-chan time.Duration)
 }
 
 // EntryType can be associated with remote paths to identify their type
@@ -859,7 +892,11 @@ func UnWrapObject(o Object) Object {
 func UnWrapObjectInfo(oi ObjectInfo) Object {
 	o, ok := oi.(Object)
 	if !ok {
-		return nil
+		u, wraps := oi.(ObjectUnWrapper)
+		if !wraps {
+			return nil
+		}
+		o = u.UnWrap()
 	}
 	return UnWrapObject(o)
 }

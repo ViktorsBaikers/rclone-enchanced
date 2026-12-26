@@ -37,9 +37,9 @@ type Fs struct {
 	cacheExpiry atomic.Int64  // usage cache expiry time
 	cacheMutex  sync.RWMutex
 	cacheOnce   sync.Once
-	cacheUpdate bool // if the cache is updating
-	writeback   bool // writeback to this upstream
-	writebackFs *Fs  // if non zero, writeback to this upstream
+	cacheUpdate atomic.Bool // if the cache is updating
+	writeback   bool        // writeback to this upstream
+	writebackFs *Fs         // if non zero, writeback to this upstream
 }
 
 // Directory describes a wrapped Directory
@@ -467,11 +467,10 @@ func (f *Fs) updateUsage() (err error) {
 	if done {
 		return err
 	}
-	if !f.cacheUpdate {
-		f.cacheUpdate = true
+	if f.cacheUpdate.CompareAndSwap(false, true) {
 		go func() {
 			_ = f.updateUsageCore(true)
-			f.cacheUpdate = false
+			f.cacheUpdate.Store(false)
 		}()
 	}
 	return nil
@@ -483,7 +482,6 @@ func (f *Fs) updateUsageCore(lock bool) error {
 	defer cancel()
 	usage, err := f.RootFs.Features().About(ctx)
 	if err != nil {
-		f.cacheUpdate = false
 		if errors.Is(err, fs.ErrorDirNotFound) {
 			err = nil
 		}

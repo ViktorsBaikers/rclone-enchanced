@@ -20,9 +20,11 @@ import (
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/mockdir"
+	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -846,3 +848,157 @@ func TestMatchListingsNoProcessDstOnly(t *testing.T) {
 		})
 	}
 }
+
+// failingLookupFs fails NewObject for the named remotes and delegates the rest.
+type failingLookupFs struct {
+	fs.Fs
+	errs map[string]error
+}
+
+func (f *failingLookupFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	if err, ok := f.errs[remote]; ok {
+		return nil, err
+	}
+	return f.Fs.NewObject(ctx, remote)
+}
+
+// noopMarcher ignores every entry.
+type noopMarcher struct{}
+
+func (noopMarcher) SrcOnly(fs.DirEntry) bool                             { return false }
+func (noopMarcher) DstOnly(fs.DirEntry) bool                             { return false }
+func (noopMarcher) Match(context.Context, fs.DirEntry, fs.DirEntry) bool { return false }
+
+// TestMarchJoinsLookupErrors proves no destination error masks another.
+func TestMarchJoinsLookupErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	lookupA := errors.New("lookup failure a")
+	lookupB := errors.New("lookup failure b")
+	listingErr := errors.New("destination listing failure")
+
+	// Both a listing error and every lookup error survive the join.
+	err := joinDestinationErrors(listingErr, []error{lookupA, lookupB})
+	require.ErrorIs(t, err, listingErr)
+	require.ErrorIs(t, err, lookupA)
+	require.ErrorIs(t, err, lookupB)
+
+	newMarch := func(dst fs.Fs) *March {
+		srcFs, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		return &March{
+			Ctx:          ctx,
+			Fsrc:         srcFs,
+			Fdst:         dst,
+			NoTraverse:   true,
+			Callback:     noopMarcher{},
+			newObjectSem: semaphore.NewWeighted(2),
+			srcListDir: func(_ context.Context, _ string, callback fs.ListRCallback) error {
+				return callback(fs.DirEntries{mockobject.Object("a"), mockobject.Object("b")})
+			},
+			dstListDir: func(_ context.Context, _ string, _ fs.ListRCallback) error {
+				return listingErr
+			},
+		}
+	}
+
+	t.Run("every lookup error survives", func(t *testing.T) {
+		dstFs, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		m := newMarch(&failingLookupFs{Fs: dstFs, errs: map[string]error{
+			"a": lookupA,
+			"b": lookupB,
+		}})
+		_, err = m.processJob(listDirJob{srcDepth: 1, dstDepth: 1})
+		require.ErrorIs(t, err, lookupA)
+		require.ErrorIs(t, err, lookupB)
+	})
+
+	t.Run("listing error survives", func(t *testing.T) {
+		dstFs, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		m := newMarch(dstFs)
+		m.NoTraverse = false
+		_, err = m.processJob(listDirJob{srcDepth: 1, dstDepth: 1})
+		require.ErrorIs(t, err, listingErr)
+	})
+
+	t.Run("a missing file is not an error", func(t *testing.T) {
+		dstFs, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		for _, missing := range []error{fs.ErrorObjectNotFound, fs.ErrorDirNotFound, fs.ErrorIsDir} {
+			m := newMarch(&failingLookupFs{Fs: dstFs, errs: map[string]error{
+				"a": missing,
+				"b": fmt.Errorf("lookup: %w", missing),
+			}})
+			m.dstListDir = func(context.Context, string, fs.ListRCallback) error { return nil }
+			_, err = m.processJob(listDirJob{srcDepth: 1, dstDepth: 1})
+			require.NoError(t, err)
+		}
+	})
+
+	t.Run("missing destination directory is not an error", func(t *testing.T) {
+		dstFs, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		m := newMarch(dstFs)
+		m.NoTraverse = false
+		m.dstListDir = func(_ context.Context, _ string, _ fs.ListRCallback) error {
+			return fs.ErrorDirNotFound
+		}
+		_, err = m.processJob(listDirJob{srcDepth: 1, dstDepth: 1})
+		require.NoError(t, err)
+	})
+}
+
+// partialFs can't read the entries in unreadable.
+type partialFs struct {
+	*mockfs.Fs
+	unreadable []string
+}
+
+func (f *partialFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	for _, remote := range f.unreadable {
+		if !fs.LeaveOutUnreadable(ctx, f, remote, fs.ErrorPermissionDenied) {
+			return nil, fs.ErrorPermissionDenied
+		}
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+type srcOnlyMarcher struct {
+	noopMarcher
+	remotes []string
+}
+
+func (m *srcOnlyMarcher) SrcOnly(src fs.DirEntry) bool {
+	m.remotes = append(m.remotes, src.Remote())
+	return false
+}
+
+// An unreadable destination entry keeps only the source entry of its name back.
+func TestMarchUnreadableDestination(t *testing.T) {
+	ctx := context.Background()
+	newFs := func(names ...string) *mockfs.Fs {
+		f, err := mockfs.NewFs(ctx, "mock", "", nil)
+		require.NoError(t, err)
+		for _, name := range names {
+			f.(*mockfs.Fs).AddObject(mockobject.Object(name))
+		}
+		return f.(*mockfs.Fs)
+	}
+	dst := &partialFs{Fs: newFs(), unreadable: []string{"B", "link", "other"}}
+	dst.Features().CaseInsensitive = true
+	callback := &srcOnlyMarcher{}
+	m := &March{Ctx: ctx, Fsrc: newFs("a", "b", "c", "link.rclonelink"), Fdst: dst, Callback: callback}
+	require.ErrorIs(t, m.Run(ctx), fs.ErrorPermissionDenied)
+	assert.Equal(t, []string{"a", "c"}, callback.remotes)
+
+	// Below a wrapper the name isn't known, so the directory is kept back
+	callback = &srcOnlyMarcher{}
+	m = &March{Ctx: ctx, Fsrc: newFs("a", "b"), Fdst: &wrapperFs{dst}, Callback: callback}
+	require.ErrorIs(t, m.Run(ctx), fs.ErrorPermissionDenied)
+	assert.Empty(t, callback.remotes)
+}
+
+type wrapperFs struct{ fs.Fs }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -437,6 +438,9 @@ type Object struct {
 	mode    os.FileMode
 	modTime time.Time
 	hashes  map[hash.Type]string // Hashes
+	info    os.FileInfo          // identity and metadata of the last observed file
+	read    os.FileInfo          // state of the file behind every read so far, nil if unproven
+	mixed   bool                 // reads saw different states, or one that proves nothing
 	// these are read only and don't need the mutex held
 	translatedLink bool // Is this object a translated link
 }
@@ -455,6 +459,8 @@ var (
 	errSymlinkLoop       = errors.New("loop detected: points to a parent directory")
 	errLinkTargetTooLong = errors.New("symlink target is too long to be a path")
 	errLinkNameInvalid   = errors.New("translated link needs a file name before the \"" + fs.LinkSuffix + "\" suffix")
+	errWriteSymlink      = errors.New("can't write through symlink without -L/--copy-links")
+	errReadSymlink       = errors.New("can't read through symlink without -L/--copy-links")
 )
 
 // NewFs constructs an Fs from the path
@@ -631,8 +637,10 @@ func (f *Fs) newObjectWithInfo(remote string, info os.FileInfo) (fs.Object, erro
 			}
 			return nil, err
 		}
-		// Handle the odd case, that a symlink was specified by name without the link suffix
-		if o.fs.opt.TranslateSymlinks && o.mode&os.ModeSymlink != 0 && !o.translatedLink {
+		// A symlink named without the link suffix with -l/--links, or
+		// any symlink without -L/--copy-links (in which case it is
+		// skipped when listing), isn't an object.
+		if o.mode&os.ModeSymlink != 0 && !o.translatedLink {
 			return nil, fs.ErrorObjectNotFound
 		}
 
@@ -685,18 +693,41 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	if err != nil {
 		return nil, err
 	}
-	_, err = os.Stat(fsDirPath)
-	if err != nil {
-		return nil, fs.ErrorDirNotFound
+	open := os.Open
+	lstatEntry := func(name string) (os.FileInfo, error) {
+		return os.Lstat(filepath.Join(fsDirPath, name))
+	}
+	if f.confineReads() && fsDirPath != f.root {
+		// Read the directory through os.Root so a symlink planted at any
+		// parent can't make a directory outside f.root appear inside it.
+		dirRoot, openErr := f.openDirRoot(fsDirPath)
+		if errors.Is(openErr, fs.ErrorDirNotFound) {
+			return nil, openErr
+		}
+		if dirRoot != nil {
+			defer fs.CheckClose(dirRoot, &err)
+			lstatEntry = dirRoot.Lstat
+		}
+		open = func(string) (*os.File, error) {
+			if openErr != nil {
+				return nil, openErr
+			}
+			return dirRoot.Open(".")
+		}
+	} else {
+		_, err = os.Stat(fsDirPath)
+		if err != nil {
+			return nil, dirStatError(err)
+		}
 	}
 	var parents []os.FileInfo // fsDirPath and its parents, read on first use
 
-	fd, err := os.Open(fsDirPath)
+	fd, err := open(fsDirPath)
 	if err != nil {
 		isPerm := os.IsPermission(err)
 		err = fmt.Errorf("failed to open directory %q: %w", dir, err)
 		fs.Errorf(dir, "%v", err)
-		if isPerm {
+		if isPerm && !fs.CompleteListing(ctx) {
 			_ = accounting.Stats(ctx).Error(fserrors.NoRetryError(err))
 			err = nil // ignore error but fail sync
 		}
@@ -732,7 +763,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			if err == nil {
 				for _, name := range names {
 					namepath := filepath.Join(fsDirPath, name)
-					fi, fierr := os.Lstat(namepath)
+					fi, fierr := lstatEntry(name)
 					if os.IsNotExist(fierr) {
 						// skip entry removed by a concurrent goroutine
 						continue
@@ -746,6 +777,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 							}
 						}
 						fierr = fmt.Errorf("failed to get info about directory entry %q: %w", namepath, fierr)
+						if !fs.LeaveOutUnreadable(ctx, f, f.cleanRemote(dir, name), fierr) {
+							return nil, fierr
+						}
 						fs.Errorf(dir, "%v", fierr)
 						_ = accounting.Stats(ctx).Error(fserrors.NoRetryError(fierr)) // fail the sync
 						continue
@@ -1143,8 +1177,14 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, fmt.Errorf("move: failed to read metadata: %w", err)
 	}
 
+	// Check the source is still inside its root
+	err = srcObj.fs.checkSource(srcObj.path)
+	if err != nil {
+		return nil, err
+	}
+
 	// Do the move
-	err = os.Rename(srcObj.path, dstObj.path)
+	err = f.rename(srcObj.path, dstObj.path)
 	if os.IsNotExist(err) {
 		// race condition, source was deleted in the meantime
 		return nil, err
@@ -1214,8 +1254,14 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		return err
 	}
 
+	// Check the source is still inside its root
+	err = srcFs.checkSource(srcPath)
+	if err != nil {
+		return err
+	}
+
 	// Do the move
-	err = os.Rename(srcPath, dstPath)
+	err = f.rename(srcPath, dstPath)
 	if os.IsNotExist(err) {
 		// race condition, source was deleted in the meantime
 		return err
@@ -1318,79 +1364,42 @@ func (o *Object) Hash(ctx context.Context, r hash.Type) (string, error) {
 		return "", nil
 	}
 
-	// Check that the underlying file hasn't changed
-	o.fs.objectMetaMu.RLock()
-	oldtime := o.modTime
-	oldsize := o.size
-	o.fs.objectMetaMu.RUnlock()
-	err := o.lstat()
-	var changed bool
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// If file not found then we assume any accumulated
-			// hashes are OK - this will error on Open
-			changed = true
-		} else {
-			return "", fmt.Errorf("hash: failed to stat: %w", err)
-		}
-	} else {
-		o.fs.objectMetaMu.RLock()
-		changed = !o.modTime.Equal(oldtime) || oldsize != o.size
-		o.fs.objectMetaMu.RUnlock()
+	if err := o.lstat(); err != nil {
+		return "", fmt.Errorf("hash: failed to stat: %w", err)
 	}
-
 	o.fs.objectMetaMu.RLock()
 	hashValue, hashFound := o.hashes[r]
 	o.fs.objectMetaMu.RUnlock()
-
-	if changed || !hashFound {
-		var in io.ReadCloser
-
-		if !o.translatedLink {
-			var fd *os.File
-			fd, err = file.Open(o.path)
-			if fd != nil {
-				in = fd
-			}
-		} else {
-			in, err = o.openTranslatedLink(0, -1)
-		}
-		// If not checking for updates, only read size given
-		if o.fs.opt.NoCheckUpdated {
-			in = readers.NewLimitedReadCloser(in, o.size)
-		}
-		if err != nil {
-			return "", fmt.Errorf("hash: failed to open: %w", err)
-		}
-		var hashes map[hash.Type]string
-		hashes, err = hash.StreamTypes(readers.NewContextReader(ctx, in), hash.NewHashSet(r))
-		closeErr := in.Close()
-		if err != nil {
-			return "", fmt.Errorf("hash: failed to read: %w", err)
-		}
-		if closeErr != nil {
-			return "", fmt.Errorf("hash: failed to close: %w", closeErr)
-		}
-		hashValue = hashes[r]
-		o.fs.objectMetaMu.Lock()
-		if o.hashes == nil {
-			o.hashes = hashes
-		} else {
-			o.hashes[r] = hashValue
-		}
-		o.fs.objectMetaMu.Unlock()
+	if hashFound {
+		return hashValue, nil
+	}
+	hashes := hash.NewHashSet(r)
+	if o.translatedLink {
+		hashes = 0
+	}
+	in, err := o.Open(ctx, &fs.HashesOption{Hashes: hashes})
+	if err != nil {
+		return "", fmt.Errorf("hash: failed to open: %w", err)
+	}
+	if reader, ok := in.(*localOpenFile); ok {
+		// Close verifies read provenance without a stat syscall for every hash read.
+		_, err = io.Copy(reader.hash, readers.NewContextReader(ctx, reader.in))
+		reader.sums = reader.hash.Sums()
+		hashValue = reader.sums[r]
+	} else {
+		// Translated links have no opened file identity, so do not cache their hashes.
+		var sums map[hash.Type]string
+		sums, err = hash.StreamTypes(readers.NewContextReader(ctx, in), hash.NewHashSet(r))
+		hashValue = sums[r]
+	}
+	closeErr := in.Close()
+	if err != nil {
+		return "", fmt.Errorf("hash: failed to read: %w", err)
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("hash: failed to close: %w", closeErr)
 	}
 	return hashValue, nil
-}
-
-// SetHash caches a hash calculated while reading this object.
-func (o *Object) SetHash(_ context.Context, ty hash.Type, value string) {
-	o.fs.objectMetaMu.Lock()
-	if o.hashes == nil {
-		o.hashes = make(map[hash.Type]string)
-	}
-	o.hashes[ty] = value
-	o.fs.objectMetaMu.Unlock()
 }
 
 // Size returns the size of an object in bytes
@@ -1463,10 +1472,12 @@ func (o *Object) Storable() bool {
 // localOpenFile wraps an io.ReadCloser and updates the md5sum of the
 // object that is read
 type localOpenFile struct {
-	o    *Object           // object that is open
-	in   io.ReadCloser     // handle we are wrapping
-	hash *hash.MultiHasher // currently accumulating hashes
-	fd   *os.File          // file object reference
+	o     *Object              // object that is open
+	in    io.ReadCloser        // handle we are wrapping
+	hash  *hash.MultiHasher    // currently accumulating hashes
+	fd    *os.File             // file object reference
+	start os.FileInfo          // immutable identity and metadata at read start
+	sums  map[hash.Type]string // finalized hashes, shared with the cache only after verification
 }
 
 // Read bytes from the object - see io.Reader
@@ -1477,10 +1488,8 @@ func (file *localOpenFile) Read(p []byte) (n int, err error) {
 		if err != nil {
 			return 0, fmt.Errorf("can't read status of source file while transferring: %w", err)
 		}
-		file.o.fs.objectMetaMu.RLock()
-		oldtime := file.o.modTime
-		oldsize := file.o.size
-		file.o.fs.objectMetaMu.RUnlock()
+		oldtime := readTime(file.o.fs.opt.TimeType, file.start)
+		oldsize := file.start.Size()
 		if oldsize != fi.Size() {
 			return 0, fserrors.NoLowLevelRetryError(fmt.Errorf("can't copy - source file is being updated (size changed from %d to %d)", oldsize, fi.Size()))
 		}
@@ -1499,21 +1508,84 @@ func (file *localOpenFile) Read(p []byte) (n int, err error) {
 
 // Close the object and update the hashes
 func (file *localOpenFile) Close() (err error) {
+	end, statErr := file.fd.Stat()
+	current, pathErr := file.o.fs.lstat(file.o.path)
 	err = file.in.Close()
-	if err == nil {
-		if file.hash.Size() == file.o.Size() {
-			file.o.fs.objectMetaMu.Lock()
-			file.o.hashes = file.hash.Sums()
-			file.o.fs.objectMetaMu.Unlock()
+	if err == nil && statErr == nil && pathErr == nil && file.hash.Size() == file.start.Size() &&
+		file.o.sameFileInfo(file.start, end) && file.o.sameFileInfo(file.start, current) {
+		file.o.fs.objectMetaMu.Lock()
+		if file.o.sameFileInfo(file.start, file.o.info) {
+			if file.sums == nil {
+				file.sums = file.hash.Sums()
+			}
+			if file.o.hashes == nil {
+				file.o.hashes = file.sums
+			} else {
+				for ty, value := range file.sums {
+					file.o.hashes[ty] = value
+				}
+			}
 		}
+		file.o.fs.objectMetaMu.Unlock()
 	}
 	return err
+}
+
+// noteRead records which state of the file the reads of fd will see. It runs
+// before the first of them.
+func (o *Object) noteRead(fd *os.File) {
+	info, err := fd.Stat()
+	o.fs.objectMetaMu.RLock()
+	first := o.read == nil && !o.mixed
+	o.fs.objectMetaMu.RUnlock()
+	proves := err == nil && first && showsEveryChange(fd, info)
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	if o.read == nil && !o.mixed && proves {
+		o.read = info
+	} else if err != nil || !o.sameFileInfo(o.read, info) {
+		o.read, o.mixed = nil, true
+	}
+}
+
+// AdoptHash caches a hash that the caller made from the bytes it read through
+// o, and reports whether it did. It refuses unless all of them came from the
+// file that is at the path now, and that file has not changed since the first.
+func (o *Object) AdoptHash(ty hash.Type, value string, size int64) bool {
+	if o.fs.opt.NoCheckUpdated {
+		return false
+	}
+	fd, err := o.openRead()
+	if err != nil {
+		return false
+	}
+	now, err := fd.Stat()
+	if err = errors.Join(err, fd.Close(), o.lstat()); err != nil {
+		return false
+	}
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	if o.read == nil || o.read.Size() != size || !o.sameFileInfo(o.read, now) || !o.sameFileInfo(o.read, o.info) {
+		return false
+	}
+	if o.hashes == nil {
+		o.hashes = map[hash.Type]string{}
+	}
+	o.hashes[ty] = value
+	return true
+}
+
+// ForgetReads makes AdoptHash depend only on the reads of o that start after it.
+func (o *Object) ForgetReads() {
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	o.read, o.mixed = nil, false
 }
 
 // Returns a ReadCloser() object that contains the contents of a symbolic link
 func (o *Object) openTranslatedLink(offset, limit int64) (lrc io.ReadCloser, err error) {
 	// Read the link and return the destination  it as the contents of the object
-	linkdst, err := os.Readlink(o.path)
+	linkdst, err := o.fs.readlink(o.path)
 	if err != nil {
 		return nil, err
 	}
@@ -1525,6 +1597,27 @@ func (o *Object) openTranslatedLink(offset, limit int64) (lrc io.ReadCloser, err
 		offset = int64(len(linkdst))
 	}
 	return readers.NewLimitedReadCloser(io.NopCloser(strings.NewReader(linkdst[offset:])), limit), nil
+}
+
+// openRead opens the file at o.path for reading. Without -L/--copy-links it
+// returns errReadSymlink rather than following a symlink there, which the
+// file may have been replaced with since o was last stat-ed. With
+// -l/--links the read is confined to f.root.
+func (o *Object) openRead() (*os.File, error) {
+	if o.fs.opt.FollowSymlinks {
+		return file.Open(o.path)
+	}
+	o.fs.objectMetaMu.RLock()
+	mode := o.mode
+	o.fs.objectMetaMu.RUnlock()
+	if mode&os.ModeSymlink != 0 {
+		return nil, fserrors.NoRetryError(fmt.Errorf("%q: %w", o.path, errReadSymlink))
+	}
+	if o.fs.confineReads() {
+		return o.fs.openRead(o.path)
+	}
+	// oNoFollow closes the race between the stat and the open
+	return file.OpenFile(o.path, os.O_RDONLY|oNoFollow, 0)
 }
 
 // Open an object for read
@@ -1561,7 +1654,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	// file is being extended, readers will read a o.Size() bytes rather
 	// than the new size making for a consistent upload.
 	if limit < 0 && o.fs.opt.NoCheckUpdated {
-		limit = o.size
+		limit = o.Size()
 	}
 
 	// Handle a translated link
@@ -1569,10 +1662,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		return o.openTranslatedLink(offset, limit)
 	}
 
-	fd, err := file.Open(o.path)
+	fd, err := o.openRead()
 	if err != nil {
 		return
 	}
+	o.noteRead(fd)
 	wrappedFd := readers.NewLimitedReadCloser(fd, limit)
 	if offset != 0 {
 		// seek the object
@@ -1584,12 +1678,18 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		// no need to wrap since we don't need checksums
 		return wrappedFd, nil
 	}
+	start, err := fd.Stat()
+	if err != nil {
+		_ = fd.Close()
+		return nil, err
+	}
 	// Update the hashes as we go along
 	in = &localOpenFile{
-		o:    o,
-		in:   wrappedFd,
-		hash: hasher,
-		fd:   fd,
+		o:     o,
+		in:    wrappedFd,
+		hash:  hasher,
+		fd:    fd,
+		start: start,
 	}
 	return in, nil
 }
@@ -1604,11 +1704,17 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 // f.root is the trusted destination the user chose, so it is created (and
 // followed if it is itself a symlink) before being opened.
 func (f *Fs) osRoot(localPath string) (root *os.Root, rel string, err error) {
-	rel, err = filepath.Rel(f.root, localPath)
-	if err != nil {
+	if err = file.MkdirAll(f.root, 0777); err != nil {
 		return nil, "", err
 	}
-	if err = file.MkdirAll(f.root, 0777); err != nil {
+	return f.openRoot(localPath)
+}
+
+// openRoot opens f.root, which must already exist, as an os.Root and returns
+// localPath relative to it.
+func (f *Fs) openRoot(localPath string) (root *os.Root, rel string, err error) {
+	rel, err = filepath.Rel(f.root, localPath)
+	if err != nil {
 		return nil, "", err
 	}
 	root, err = os.OpenRoot(f.root)
@@ -1616,6 +1722,74 @@ func (f *Fs) osRoot(localPath string) (root *os.Root, rel string, err error) {
 		return nil, "", err
 	}
 	return root, rel, nil
+}
+
+// openRead opens localPath for reading. When confining reads it goes through
+// os.Root so a symlink at any parent can't redirect it out of f.root.
+func (f *Fs) openRead(localPath string) (fd *os.File, err error) {
+	if !f.confineReads() || localPath == f.root {
+		return file.Open(localPath)
+	}
+	root, rel, err := f.openRoot(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer fs.CheckClose(root, &err)
+	return root.Open(rel)
+}
+
+// readlink returns the target of the symlink at localPath. When confining
+// reads it goes through os.Root so a symlink at any parent can't redirect it
+// out of f.root.
+func (f *Fs) readlink(localPath string) (target string, err error) {
+	if !f.confineReads() || localPath == f.root {
+		return os.Readlink(localPath)
+	}
+	root, rel, err := f.openRoot(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer fs.CheckClose(root, &err)
+	return root.Readlink(rel)
+}
+
+// openDirRoot opens the directory localPath as an os.Root, resolving it
+// through f.root. It returns fs.ErrorDirNotFound if localPath doesn't exist
+// or lies outside f.root, or the error from opening it.
+func (f *Fs) openDirRoot(localPath string) (*os.Root, error) {
+	root, rel, err := f.openRoot(localPath)
+	if os.IsNotExist(err) {
+		return nil, fs.ErrorDirNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = root.Close()
+	}()
+	if _, err = root.Stat(rel); err != nil {
+		if _, outside := root.Lstat(".."); errors.Is(err, errors.Unwrap(outside)) {
+			return nil, fs.ErrorDirNotFound
+		}
+		return nil, dirStatError(err)
+	}
+	return root.OpenRoot(rel)
+}
+
+// dirStatError returns the error for a directory which Stat failed on. Only
+// one which doesn't exist is missing: a sync overwrites what is in it.
+func dirStatError(err error) error {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return fs.ErrorDirNotFound
+	}
+	return fmt.Errorf("failed to look up directory: %w", err)
+}
+
+// confineReads reports whether paths are resolved through os.Root when
+// looking them up, so a symlink at any parent can't make a path outside
+// f.root appear to be inside it.
+func (f *Fs) confineReads() bool {
+	return f.opt.TranslateSymlinks
 }
 
 // mkdirAll makes localPath and any missing parents. When translating
@@ -1637,14 +1811,14 @@ func (f *Fs) mkdirAll(localPath string) (err error) {
 }
 
 // lstatRoot returns the info for localPath without following a symlink at
-// the leaf. When translating symlinks it goes through os.Root so a symlink
-// planted at any parent can't make a path outside the destination look like
-// it exists, which would let its metadata be written there.
+// the leaf. When confining reads it goes through os.Root so a symlink planted
+// at any parent can't make a path outside the destination look like it
+// exists, which would let it be read or its metadata be written there.
 func (f *Fs) lstatRoot(localPath string) (fi os.FileInfo, err error) {
-	if !f.opt.TranslateSymlinks {
+	if !f.confineReads() || localPath == f.root {
 		return f.lstat(localPath)
 	}
-	root, rel, err := f.osRoot(localPath)
+	root, rel, err := f.openRoot(localPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1652,13 +1826,40 @@ func (f *Fs) lstatRoot(localPath string) (fi os.FileInfo, err error) {
 	return root.Lstat(rel)
 }
 
+// checkSource returns an error if reads are confined and localPath, which is
+// about to be moved, doesn't exist or is outside f.root.
+//
+// FIXME this doesn't stop a parent being swapped for a symlink between the
+// check and the move.
+func (f *Fs) checkSource(localPath string) error {
+	if !f.confineReads() {
+		return nil
+	}
+	_, err := f.lstatRoot(localPath)
+	return err
+}
+
 // openFile opens localPath with the given flags and perm. When translating
 // symlinks it goes through os.Root so a symlink planted at the path, or at any
 // parent, is never followed out of the destination. The returned file is
 // independent of the root, which is closed before returning.
+//
+// Without -L/--copy-links or -l/--links a symlink at localPath is skipped
+// when listing and reading, so it returns errWriteSymlink rather than
+// opening the file the symlink points to.
 func (f *Fs) openFile(localPath string, flags int, perm os.FileMode) (fi *os.File, err error) {
-	if !f.opt.TranslateSymlinks {
+	if f.opt.FollowSymlinks {
 		return file.OpenFile(localPath, flags, perm)
+	}
+	if !f.opt.TranslateSymlinks {
+		// Junctions (os.ModeIrregular on Windows) aren't checked as they
+		// are directories which can't be opened for writing, and other
+		// reparse points such as cloud placeholders are real files.
+		if fi, err := os.Lstat(localPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fserrors.NoRetryError(fmt.Errorf("%q: %w", localPath, errWriteSymlink))
+		}
+		// oNoFollow closes the race between the Lstat and the open
+		return file.OpenFile(localPath, flags|oNoFollow, perm)
 	}
 	root, rel, err := f.osRoot(localPath)
 	if err != nil {
@@ -1669,10 +1870,10 @@ func (f *Fs) openFile(localPath string, flags int, perm os.FileMode) (fi *os.Fil
 }
 
 // symlink creates a symlink with the given target at localPath, removing
-// any existing file or symlink there first. It goes through os.Root, which
-// creates the link verbatim (the target may point anywhere, preserving a
-// faithful backup) but refuses to create it through a planted symlink, and
-// won't remove a directory in the way.
+// any existing file, symlink or empty directory there first. It goes through
+// os.Root, which creates the link verbatim (the target may point anywhere,
+// preserving a faithful backup) but refuses to create it through a planted
+// symlink, and won't remove a directory with anything in it.
 func (f *Fs) symlink(target, localPath string) (err error) {
 	root, rel, err := f.osRoot(localPath)
 	if err != nil {
@@ -1737,6 +1938,24 @@ func (f *Fs) remove(localPath string) (err error) {
 	}
 	defer fs.CheckClose(root, &err)
 	return remove(rel, root.Remove)
+}
+
+// rename renames srcPath to dstPath, replacing any file at dstPath. When
+// translating symlinks dstPath is resolved through os.Root so a parent
+// directory swapped for a symlink after it was checked can't redirect the
+// rename out of the destination.
+//
+// The root itself is trusted, so renaming onto it isn't confined.
+func (f *Fs) rename(srcPath, dstPath string) (err error) {
+	if !f.opt.TranslateSymlinks || dstPath == f.root {
+		return os.Rename(srcPath, dstPath)
+	}
+	root, dstRel, err := f.osRoot(dstPath)
+	if err != nil {
+		return err
+	}
+	defer fs.CheckClose(root, &err)
+	return f.renameInRoot(root, srcPath, dstRel)
 }
 
 // mkdirAll makes all the directories needed to store the object
@@ -1869,13 +2088,6 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 
-	// All successful so update the hashes
-	if hasher != nil {
-		o.fs.objectMetaMu.Lock()
-		o.hashes = hasher.Sums()
-		o.fs.objectMetaMu.Unlock()
-	}
-
 	// Set the mtime
 	err = o.SetModTime(ctx, src.ModTime(ctx))
 	if err != nil {
@@ -1893,7 +2105,17 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 
 	// ReRead info now that we have finished
-	return o.lstat()
+	if err := o.lstat(); err != nil {
+		return err
+	}
+	if hasher != nil {
+		o.fs.objectMetaMu.Lock()
+		if hasher.Size() == o.size {
+			o.hashes = hasher.Sums()
+		}
+		o.fs.objectMetaMu.Unlock()
+	}
+	return nil
 }
 
 var sparseWarning sync.Once
@@ -1965,17 +2187,27 @@ func (f *Fs) OpenWriterAt(ctx context.Context, remote string, size int64) (write
 	}, nil
 }
 
+func (o *Object) sameFileInfo(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() &&
+		a.ModTime().Equal(b.ModTime()) && readTime(o.fs.opt.TimeType, a).Equal(readTime(o.fs.opt.TimeType, b)) &&
+		readTime(cTime, a).Equal(readTime(cTime, b))
+}
+
 // setMetadata sets the file info from the os.FileInfo passed in
 func (o *Object) setMetadata(info os.FileInfo) {
-	// if not checking updated then don't update the stat
+	o.fs.objectMetaMu.Lock()
+	defer o.fs.objectMetaMu.Unlock()
+	if !o.sameFileInfo(o.info, info) {
+		o.hashes = nil
+	}
+	// If not checking updated then keep the original transfer metadata.
 	if o.fs.opt.NoCheckUpdated && !o.modTime.IsZero() {
 		return
 	}
-	o.fs.objectMetaMu.Lock()
+	o.info = info
 	o.size = info.Size()
 	o.modTime = readTime(o.fs.opt.TimeType, info)
 	o.mode = info.Mode()
-	o.fs.objectMetaMu.Unlock()
 	// Read the size of the link.
 	//
 	// The value in info.Size() is not always correct
@@ -1983,7 +2215,7 @@ func (o *Object) setMetadata(info os.FileInfo) {
 	// - Some virtual filesystems (such ash LucidLink) links read as 0 size
 	// - Android - some versions the links are larger than readlink suggests
 	if o.translatedLink {
-		linkdst, err := os.Readlink(o.path)
+		linkdst, err := o.fs.readlink(o.path)
 		if err != nil {
 			fs.Errorf(o, "Failed to read link size: %v", err)
 		} else {
@@ -2001,7 +2233,7 @@ func (o *Object) clearHashCache() {
 
 // Stat an Object into info
 func (o *Object) lstat() error {
-	info, err := o.fs.lstat(o.path)
+	info, err := o.fs.lstatRoot(o.path)
 	if err == nil {
 		o.setMetadata(info)
 	}

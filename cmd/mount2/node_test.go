@@ -4,8 +4,20 @@ package mount2
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	_ "github.com/rclone/rclone/backend/local"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscommon"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestDirStreamSeekdir checks that Seekdir repositions the snapshot directory
@@ -42,4 +54,33 @@ func TestDirStreamSeekdir(t *testing.T) {
 			t.Errorf("Seekdir(%d): HasNext() = %v, want %v", tc.off, got, tc.wantNext)
 		}
 	}
+}
+
+// A listed file whose content is lost is not a missing one.
+func TestTranslateContentLost(t *testing.T) {
+	assert.Equal(t, syscall.EIO, translateError(fmt.Errorf("read: %w", fs.ErrorContentLost)))
+	assert.Equal(t, syscall.ENOSPC, translateError(fmt.Errorf("write: %w", &os.PathError{Op: "write", Err: syscall.ENOSPC})))
+	assert.Equal(t, syscall.ENOENT, translateError(fmt.Errorf("read: %w", fs.ErrorObjectNotFound)))
+}
+
+// Another client replaced a file by a folder and a folder by a file, which the
+// kernel does not know yet.
+func TestRemoveChecksType(t *testing.T) {
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, t.TempDir())
+	require.NoError(t, err)
+	opt := vfscommon.Opt
+	v := vfs.New(ctx, f, &opt)
+	defer v.Shutdown()
+	root, err := v.Root()
+	require.NoError(t, err)
+	n := &Node{node: root}
+	require.NoError(t, f.Mkdir(ctx, "folder"))
+	_, err = f.Put(ctx, strings.NewReader("file"), object.NewStaticObjectInfo("file", time.Now(), 4, true, nil, nil))
+	require.NoError(t, err)
+
+	assert.Equal(t, syscall.ENOTDIR, n.Rmdir(ctx, "file"))
+	assert.Equal(t, syscall.EISDIR, n.Unlink(ctx, "folder"))
+	assert.Zero(t, n.Rmdir(ctx, "folder"))
+	assert.Zero(t, n.Unlink(ctx, "file"))
 }

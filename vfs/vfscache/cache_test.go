@@ -3,15 +3,21 @@ package vfscache
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "github.com/rclone/rclone/backend/local" // import the local backend
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/diskusage"
 	"github.com/rclone/rclone/vfs/vfscache/writeback"
@@ -22,7 +28,40 @@ import (
 
 // TestMain drives the tests
 func TestMain(m *testing.M) {
+	// Set once, as goroutines of earlier tests may still log.
+	fs.GetConfig(context.Background()).LogLevel = fs.LogLevelDebug
+	fs.SetLogger(testLogger{})
 	fstest.TestMain(m)
+}
+
+// testLogger logs to the handler in testLog, or like the default if there is
+// none.
+type testLogger struct{ slog.Handler }
+
+var testLog atomic.Pointer[slog.Handler]
+
+func (testLogger) handler() slog.Handler {
+	if h := testLog.Load(); h != nil {
+		return *h
+	}
+	return slog.Default().Handler()
+}
+
+func (l testLogger) Enabled(ctx context.Context, level slog.Level) bool {
+	return (testLog.Load() != nil || level >= fs.SlogLevelNotice) && l.handler().Enabled(ctx, level)
+}
+
+func (l testLogger) Handle(ctx context.Context, r slog.Record) error {
+	return l.handler().Handle(ctx, r)
+}
+
+// captureLog collects the log lines from level on.
+func captureLog(t *testing.T, level slog.Level) *lockedLog {
+	l := new(lockedLog)
+	var h slog.Handler = slog.NewTextHandler(l, &slog.HandlerOptions{Level: level})
+	testLog.Store(&h)
+	t.Cleanup(func() { testLog.Store(nil) })
+	return l
 }
 
 // convert c.item to a string
@@ -74,10 +113,31 @@ type avInfo struct {
 	IsDir  bool
 }
 
-var avInfos []avInfo
+// avInfoList is what the caches, which upload in the background, passed to
+// addVirtual.
+type avInfoList struct {
+	mu    sync.Mutex
+	infos []avInfo
+}
+
+var avInfos avInfoList
+
+func (l *avInfoList) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.infos = nil
+}
+
+func (l *avInfoList) get() []avInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.infos)
+}
 
 func addVirtual(remote string, size int64, isDir bool) error {
-	avInfos = append(avInfos, avInfo{
+	avInfos.mu.Lock()
+	defer avInfos.mu.Unlock()
+	avInfos.infos = append(avInfos.infos, avInfo{
 		Remote: remote,
 		Size:   size,
 		IsDir:  isDir,
@@ -90,15 +150,16 @@ func newTestCacheOpt(t *testing.T, opt vfscommon.Options) (r *fstest.Run, c *Cac
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	avInfos = nil
+	avInfos.reset()
 	c, err := New(ctx, r.Fremote, &opt, addVirtual)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
+		cancel()
+		c.Wait()
 		err := c.CleanUp()
 		require.NoError(t, err)
 		assertPathNotExist(t, c.root)
-		cancel()
 	})
 
 	return r, c
@@ -695,7 +756,7 @@ func TestCacheSetModTime(t *testing.T) {
 	require.NoError(t, potato.Truncate(5))
 	require.NoError(t, potato.Close(nil))
 
-	c.SetModTime("potato", t1)
+	c.SetModTime("potato", t1, nil)
 	osPath := potato.c.toOSPath("potato")
 	fi, err := os.Stat(osPath)
 	require.NoError(t, err)
@@ -783,4 +844,175 @@ func TestCacheQueueSetExpiry(t *testing.T) {
 	// writeback.
 	err := c.QueueSetExpiry(123123, time.Now(), 0)
 	assert.Equal(t, writeback.ErrorIDNotFound, err)
+}
+
+// The cleaner runs each minute. It says something only if there is news, and once
+// an hour that it is alive.
+func TestCacheCleanedIsLoggedForNews(t *testing.T) {
+	_, c := newTestCache(t)
+	log := captureLog(t, slog.LevelInfo)
+	cleaned := func() int {
+		c.clean(false)
+		return log.count("vfs cache: cleaned: ")
+	}
+	assert.Equal(t, 1, cleaned(), "at the start")
+	assert.Equal(t, 1, cleaned(), "nothing new")
+
+	potato := c.Item("potato")
+	itemWrite(t, potato, "hello")
+	assert.Equal(t, 2, cleaned(), "a new file")
+	assert.Equal(t, 2, cleaned(), "nothing new")
+	require.NoError(t, potato.Truncate(3))
+	assert.Equal(t, 3, cleaned(), "another size")
+
+	c.cleanedAt = c.cleanedAt.Add(-time.Hour)
+	assert.Equal(t, 4, cleaned(), "an hour later")
+	assert.Equal(t, 4, cleaned(), "nothing new")
+}
+
+// Somebody asks for an unsent file under its old name between the rename of the
+// file and that of the rest of the directory.
+func TestCacheDirRenameLateName(t *testing.T) {
+	_, c := newTestCache(t)
+	item, _ := c.get("a/f")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("not sent yet"), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	require.NoError(t, c.DirRenameFile("a/f", "b/f", nil, func(swap func() error) error { return swap() }))
+	require.False(t, c.Exists("a/f"))
+	require.NoError(t, c.DirRename("a", "b", nil))
+	now, found := c.get("b/f")
+	require.True(t, found)
+	require.True(t, now.Exists(), "the data of the unsent file are gone")
+	require.True(t, now == item)
+	size, err := now.GetSize()
+	require.NoError(t, err)
+	require.Equal(t, int64(12), size)
+}
+
+// The rename of a directory never costs a file its changes because there is one
+// with the new name already.
+func TestCacheDirRenameKeepsChanges(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		t.Run(fmt.Sprint("both=", both), func(t *testing.T) {
+			r, c := newTestCache(t)
+			c.opt.WriteBack = fs.Duration(time.Hour)
+			want := map[string]string{"b/f": "changes of b"}
+			if both {
+				want["a/f"] = "changes of a"
+			}
+			for name, contents := range want {
+				item, _ := c.get(name)
+				require.NoError(t, item.Open(nil))
+				_, err := item.WriteAt([]byte(contents), 0)
+				require.NoError(t, err)
+				require.NoError(t, item.Close(nil))
+			}
+			check := func(c *Cache) {
+				t.Helper()
+				for name, contents := range want {
+					require.NotNil(t, c.DirtyItem(name), name)
+					assert.Equal(t, contents, string(readItem(t, c, name)))
+				}
+				assert.Len(t, c.Queue()["queue"], len(want))
+			}
+			swap := func(swap func() error) error { return swap() }
+			assert.Equal(t, both, c.DirRenameFile("a/f", "b/f", nil, swap) != nil)
+			check(c)
+			assert.Equal(t, both, c.DirRename("a", "b", nil) != nil)
+			check(c)
+
+			// rclone is killed after the directory moved on the remote
+			r.WriteObject(context.Background(), "b/other", "", time.Now())
+			pause := c.PauseDirUploads("a")
+			require.NoError(t, pause.RecordDirMove("a", "b"))
+			image := killImage(t)
+			pause.Resume()
+			withImage(t, c, image, check)
+		})
+	}
+}
+
+// A file and a folder change places under one name, on the remote or here.
+func TestCacheFileAndFolderChangePlaces(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.HandleCaching = 0
+	opt.WriteBack = fs.Duration(time.Hour)
+	_, c := newTestCacheOpt(t, opt)
+	write := func(name, contents string) error {
+		item, err := c.OpenHandle(c.HandleItem(name, nil, true), func() fs.Object { return nil }, nil)
+		if err != nil {
+			return err
+		}
+		_, err = item.WriteAt([]byte(contents), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		c.ReleaseHandle(item)
+		return nil
+	}
+	clean := func(name string) {
+		item := c.Item(name)
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		item.info.Dirty = false
+	}
+
+	require.NoError(t, write("a/b/file", "in a folder"))
+	assert.Error(t, write("a", "unsent changes stay"))
+	assertPathExist(t, c.toOSPath("a/b/file"))
+	assert.True(t, c.Remove("a") || !c.has("a"))
+	clean("a/b/file")
+	require.NoError(t, write("a", "now a file"))
+	assert.False(t, c.has("a/b/file"))
+
+	clean("a")
+	require.NoError(t, write("a/b/file", "a folder again"))
+	assert.False(t, c.has("a"))
+
+	require.NoError(t, write("old", "renamed"))
+	clean("a/b/file")
+	require.NoError(t, c.Rename("old", "a", nil))
+	assert.Equal(t, int64(7), assertPathExist(t, c.toOSPath("a")).Size())
+
+	require.NoError(t, write("moved/file", "unsent"))
+	for _, record := range []func(*Pause) error{
+		func(pause *Pause) error {
+			return pause.RecordMove("moved/file", "a/file", object.NewMemoryObject("moved/file", time.Now(), []byte("unsent")), false)
+		},
+		func(pause *Pause) error { return pause.RecordDirMove("moved", "a/moved") },
+	} {
+		clean("a")
+		pause := c.PauseUploads("moved/file")
+		assert.NoError(t, record(pause))
+		pause.dropRecord()
+		pause.Resume()
+		assert.False(t, c.has("a"))
+		require.NoError(t, write("a", "a file again"))
+	}
+}
+
+// The same for what was read just before, which is still open in the grace period.
+func TestCacheFileAndFolderChangePlacesInGracePeriod(t *testing.T) {
+	r, c := newItemTestCacheHandleCaching(t, time.Minute)
+	read := func(name string) {
+		contents, obj, item := newFile(t, r, c, name)
+		require.NoError(t, item.Open(obj))
+		buf := make([]byte, len(contents))
+		_, err := item.ReadAt(buf, 0)
+		require.NoError(t, err)
+		assert.Equal(t, contents, string(buf))
+		require.NoError(t, item.Close(nil))
+	}
+	read("a/b/file")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	read("a")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	read("a/b/file")
+	read("other")
+	require.NoError(t, operations.Purge(context.Background(), r.Fremote, ""))
+	require.NoError(t, c.Rename("other", "a", nil))
+	assert.False(t, c.has("a/b/file"))
+	assertPathExist(t, c.toOSPath("a"))
 }

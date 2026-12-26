@@ -159,13 +159,15 @@ func mountRc(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	// Windows when "*" is resolved to an actual drive letter)
 	actualMountPoint := mnt.MountPoint
 	go func() {
-		if err = mnt.Wait(); err != nil {
+		if err := mnt.Wait(); err != nil {
 			fs.Logf(nil, "unmount FAILED: %v", err)
 			return
 		}
 		mountMu.Lock()
 		defer mountMu.Unlock()
-		delete(liveMounts, actualMountPoint)
+		if liveMounts[actualMountPoint] == mnt { // else it is mounted again
+			delete(liveMounts, actualMountPoint)
+		}
 	}()
 	// Add mount to list if mount point was successfully created
 	liveMounts[actualMountPoint] = mnt

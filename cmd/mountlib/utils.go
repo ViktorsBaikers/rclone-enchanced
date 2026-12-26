@@ -1,8 +1,8 @@
 package mountlib
 
 import (
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,7 +74,24 @@ func CheckAllowNonEmpty(mountpoint string, opt *Options) error {
 	if !opt.AllowNonEmpty {
 		return CheckMountEmpty(mountpoint)
 	}
+	if !CanCheckMountReady {
+		return nil // the check could hang on a mount
+	}
+	var notEmpty *notEmptyError
+	if errors.As(CheckMountEmpty(mountpoint), &notEmpty) {
+		fs.Logf(mountpoint, "%d files or folders in the folder below the mount cannot be seen until it is unmounted", notEmpty.entries)
+	}
 	return nil
+}
+
+// notEmptyError says that there is something in the folder to mount on.
+type notEmptyError struct {
+	mountpoint string
+	entries    int
+}
+
+func (e *notEmptyError) Error() string {
+	return fmt.Sprintf("%q is not empty, use --allow-non-empty to mount anyway: it holds %d files or folders, which the mount would hide", e.mountpoint, e.entries)
 }
 
 // checkMountEmpty checks if mountpoint folder is empty by listing it.
@@ -85,16 +102,14 @@ func checkMountEmpty(mountpoint string) error {
 	}
 	defer fs.CheckClose(fp, &err)
 
-	_, err = fp.Readdirnames(1)
-	if err == io.EOF {
-		return nil
+	names, err := fp.Readdirnames(-1)
+	if len(names) != 0 {
+		return &notEmptyError{mountpoint: mountpoint, entries: len(names)}
 	}
-
-	const msg = "%q is not empty, use --allow-non-empty to mount anyway"
-	if err == nil {
-		return fmt.Errorf(msg, mountpoint)
+	if err != nil {
+		return fmt.Errorf("cannot list: %s: %w", mountpoint, err)
 	}
-	return fmt.Errorf(msg+": %w", mountpoint, err)
+	return nil
 }
 
 // SetVolumeName with sensible default

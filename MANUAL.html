@@ -61,10 +61,6 @@
     img {
       max-width: 100%;
     }
-    svg {
-      height: auto;
-      max-width: 100%;
-    }
     h1, h2, h3, h4, h5, h6 {
       margin-top: 1.4em;
     }
@@ -180,7 +176,7 @@
     }
     @media print {
     pre > code.sourceCode { white-space: pre-wrap; }
-    pre > code.sourceCode > span { display: inline-block; text-indent: -5em; padding-left: 5em; }
+    pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
     }
     pre.numberSource code
       { counter-reset: source-line 0; }
@@ -537,7 +533,6 @@ S3, that work out of the box.)</p>
 <li>Storj</li>
 <li>Synology</li>
 <li>SugarSync</li>
-<li>TelDrive</li>
 <li>Tencent Cloud Object Storage (COS)</li>
 <li>Uloz.to</li>
 <li>US3</li>
@@ -1249,7 +1244,6 @@ Storage</a></li>
 <li><a href="https://rclone.org/smb/">SMB</a></li>
 <li><a href="https://rclone.org/storj/">Storj</a></li>
 <li><a href="https://rclone.org/sugarsync/">SugarSync</a></li>
-<li><a href="https://rclone.org/teldrive/">TelDrive</a></li>
 <li><a href="https://rclone.org/union/">Union</a></li>
 <li><a href="https://rclone.org/ulozto/">Uloz.to</a></li>
 <li><a href="https://rclone.org/webdav/">WebDAV</a></li>
@@ -17609,12 +17603,12 @@ class="sourceCode json"><code class="sourceCode json"><span id="cb742-1"><a href
 <span id="cb742-7"><a href="#cb742-7" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;checks&quot;</span><span class="fu">:</span> <span class="dv">0</span><span class="fu">,</span></span>
 <span id="cb742-8"><a href="#cb742-8" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;deletedDirs&quot;</span><span class="fu">:</span> <span class="dv">0</span><span class="fu">,</span></span>
 <span id="cb742-9"><a href="#cb742-9" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;deletes&quot;</span><span class="fu">:</span> <span class="dv">0</span><span class="fu">,</span></span>
-<span id="cb742-10"><a href="#cb742-10" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;elapsedTime&quot;</span><span class="fu">:</span> <span class="dv">0</span><span class="er">.000904825</span><span class="fu">,</span></span>
+<span id="cb742-10"><a href="#cb742-10" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;elapsedTime&quot;</span><span class="fu">:</span> <span class="fl">0.000904825</span><span class="fu">,</span></span>
 <span id="cb742-11"><a href="#cb742-11" aria-hidden="true" tabindex="-1"></a>    <span class="er">...truncated</span> <span class="er">for</span> <span class="er">clarity...</span></span>
 <span id="cb742-12"><a href="#cb742-12" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;totalBytes&quot;</span><span class="fu">:</span> <span class="dv">6</span><span class="fu">,</span></span>
 <span id="cb742-13"><a href="#cb742-13" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;totalChecks&quot;</span><span class="fu">:</span> <span class="dv">0</span><span class="fu">,</span></span>
 <span id="cb742-14"><a href="#cb742-14" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;totalTransfers&quot;</span><span class="fu">:</span> <span class="dv">1</span><span class="fu">,</span></span>
-<span id="cb742-15"><a href="#cb742-15" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;transferTime&quot;</span><span class="fu">:</span> <span class="dv">0</span><span class="er">.000882794</span><span class="fu">,</span></span>
+<span id="cb742-15"><a href="#cb742-15" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;transferTime&quot;</span><span class="fu">:</span> <span class="fl">0.000882794</span><span class="fu">,</span></span>
 <span id="cb742-16"><a href="#cb742-16" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;transfers&quot;</span><span class="fu">:</span> <span class="dv">1</span></span>
 <span id="cb742-17"><a href="#cb742-17" aria-hidden="true" tabindex="-1"></a>  <span class="fu">},</span></span>
 <span id="cb742-18"><a href="#cb742-18" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;source&quot;</span><span class="fu">:</span> <span class="st">&quot;accounting/stats.go:569&quot;</span></span>
@@ -18735,10 +18729,10 @@ a password store: <code>pass init rclone</code>.</p></li>
 <ul>
 <li><p>Generate and store a password</p>
 <div class="sourceCode" id="cb758"><pre
-class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb758-1"><a href="#cb758-1" aria-hidden="true" tabindex="-1"></a><span class="fu">New-Object</span> <span class="op">-</span>TypeName PSCredential <span class="op">-</span>ArgumentList <span class="st">&quot;rclone&quot;</span><span class="op">,</span> <span class="op">(</span><span class="fu">ConvertTo-SecureString</span> <span class="op">-</span>String <span class="op">([</span>System<span class="op">.</span><span class="fu">Web</span><span class="op">.</span><span class="fu">Security</span><span class="op">.</span><span class="fu">Membership</span><span class="op">]::</span>GeneratePassword<span class="op">(</span><span class="dv">40</span><span class="op">,</span> <span class="dv">10</span><span class="op">))</span> <span class="op">-</span>AsPlainText <span class="op">-</span>Force<span class="op">)</span> <span class="op">|</span> <span class="fu">Export-Clixml</span> <span class="op">-</span>Path <span class="st">&quot;rclone-credential.xml&quot;</span></span></code></pre></div></li>
+class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb758-1"><a href="#cb758-1" aria-hidden="true" tabindex="-1"></a><span class="fu">New-Object</span> <span class="op">-</span>TypeName PSCredential <span class="op">-</span>ArgumentList <span class="st">&quot;rclone&quot;</span><span class="op">,</span> <span class="op">(</span><span class="fu">ConvertTo-SecureString</span> <span class="op">-</span>String <span class="op">([</span>System<span class="op">.</span><span class="fu">Web</span><span class="op">.</span><span class="fu">Security</span><span class="op">.</span><span class="fu">Membership</span><span class="op">]::</span>GeneratePassword<span class="op">(</span>40<span class="op">,</span> 10<span class="op">))</span> <span class="op">-</span>AsPlainText <span class="op">-</span>Force<span class="op">)</span> <span class="op">|</span> <span class="fu">Export-Clixml</span> <span class="op">-</span>Path <span class="st">&quot;rclone-credential.xml&quot;</span></span></code></pre></div></li>
 <li><p>Add the password retrieval instruction</p>
 <div class="sourceCode" id="cb759"><pre
-class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb759-1"><a href="#cb759-1" aria-hidden="true" tabindex="-1"></a><span class="op">[</span>Environment<span class="op">]::</span>SetEnvironmentVariable<span class="op">(</span><span class="st">&quot;RCLONE_PASSWORD_COMMAND&quot;</span><span class="op">,</span> <span class="st">&quot;[System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR((Import-Clixml -Path &quot;</span>rclone-credential<span class="op">.</span><span class="fu">xml</span><span class="st">&quot;).Password))&quot;</span><span class="op">)</span></span></code></pre></div></li>
+class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb759-1"><a href="#cb759-1" aria-hidden="true" tabindex="-1"></a><span class="op">[</span>Environment<span class="op">]::</span>SetEnvironmentVariable<span class="op">(</span><span class="st">&quot;RCLONE_PASSWORD_COMMAND&quot;</span><span class="op">,</span> <span class="st">&quot;[System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR((Import-Clixml -Path &quot;</span>rclone<span class="op">-</span>credential<span class="op">.</span><span class="fu">xml</span><span class="st">&quot;).Password))&quot;</span><span class="op">)</span></span></code></pre></div></li>
 </ul>
 <h4 id="encrypt-the-config-file-all-systems">Encrypt the config file
 (all systems)</h4>
@@ -66917,273 +66911,13 @@ member of an rclone union remote.</p>
 <p>See <a href="https://rclone.org/overview/#optional-features">List of
 backends that do not support rclone about</a> and <a
 href="https://rclone.org/commands/rclone_about/">rclone about</a>.</p>
-<h1 id="teldrive">TelDrive</h1>
-<p>TelDrive is a self-hosted file storage solution that uses Telegram
-channels as the underlying storage backend. Files are split into chunks,
-optionally encrypted, and uploaded as messages in a designated Telegram
-channel or group. The TelDrive API server indexes and manages the file
-metadata, providing a file-system-like interface over Telegram's
-storage.</p>
-<p>Paths are specified as <code>remote:path</code>.</p>
-<p>To use TelDrive, you need:</p>
-<ul>
-<li>A running TelDrive server (self-hosted)</li>
-<li>An API key for authentication</li>
-</ul>
-<h2 id="filesystem-behavior">Filesystem behavior</h2>
-<p>TelDrive uses case-sensitive names, matching the normal behavior of
-Linux filesystems. For example, <code>Photo.jpg</code> and
-<code>photo.jpg</code> are distinct files in the same directory.</p>
-<p>Directory listings are delivered page by page. Failed multipart
-uploads automatically reuse an exact-compatible open TelDrive upload
-session and skip parts that the server has already stored. Compatibility
-includes destination, exact-case name, size, MIME type, modification
-time, encryption mode, conflict policy, and BLAKE3 hash when the source
-provides one.</p>
-<p>Deleting a file or directory moves it to TelDrive trash. Use
-<code>rclone cleanup remote:</code> to permanently purge all top-level
-trashed entries under the configured remote root. Individual entries can
-be managed by ID:</p>
-<pre class="console"><code>rclone backend trash-list remote:
-rclone backend restore remote: FILE_ID
-rclone backend purge remote: FILE_ID</code></pre>
-<h2 id="configuration-62">Configuration</h2>
-<p>Here is an example of making a remote for TelDrive.</p>
-<p>First run:</p>
-<pre class="console"><code>rclone config</code></pre>
-<p>This will guide you through an interactive setup process:</p>
-<pre class="text"><code>No remotes found, make a new one?
-n) New remote
-d) Delete remote
-q) Quit config
-n/d/q&gt; n
-
-Enter name for new remote.
-name&gt; remote
-
-Option Storage.
-Type of storage to configure.
-Choose a number from below, or type in your own value.
-XX / TelDrive
-   \ (teldrive)
-Storage&gt; XX
-
-Option api_host.
-URL of the TelDrive API server.
-Enter a value.
-api_host&gt; https://teldrive.example.com
-
-Option api_key.
-API key for authentication.
-Enter a value.
-api_key&gt; YOUR_API_KEY
-
-Configuration complete.
-Options:
-- type: teldrive
-- api_host: https://teldrive.example.com
-- api_key: XXXXXXXXXXX
-Keep this &quot;remote&quot; remote?
-y) Yes this is OK (default)
-e) Edit this remote
-d) Delete this remote
-y/e/d&gt; y</code></pre>
-<!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/teldrive/teldrive.go and run make backenddocs to verify -->
-<!-- markdownlint-disable-line line-length -->
-<h3 id="standard-options-64">Standard options</h3>
-<p>Here are the Standard options specific to teldrive (Tel Drive).</p>
-<h4 id="teldrive-api-key">--teldrive-api-key</h4>
-<p>API key for authentication with the TelDrive server.</p>
-<p>This is the API token used to authenticate requests. Obtain it from
-your TelDrive dashboard or server admin.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: api_key</li>
-<li>Env Var: RCLONE_TELDRIVE_API_KEY</li>
-<li>Type: string</li>
-<li>Required: false</li>
-</ul>
-<h4 id="teldrive-api-host">--teldrive-api-host</h4>
-<p>URL of the TelDrive API server.</p>
-<p>The base URL for the TelDrive API endpoint (e.g.
-https://teldrive.example.com). This is required for all operations.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: api_host</li>
-<li>Env Var: RCLONE_TELDRIVE_API_HOST</li>
-<li>Type: string</li>
-<li>Required: false</li>
-</ul>
-<h4 id="teldrive-chunk-size">--teldrive-chunk-size</h4>
-<p>Upload chunk size.</p>
-<p>Files larger than this will be uploaded in multiple chunks. The chunk
-size is automatically aligned to the nearest 16 MiB multiple (the BLAKE3
-tree hash block size) for optimal hashing performance.</p>
-<p>Larger chunk sizes reduce the number of API calls but use more memory
-during uploads (one chunk is buffered per concurrent upload stream).
-Minimum: 64 MiB, Maximum: 2000 MiB.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: chunk_size</li>
-<li>Env Var: RCLONE_TELDRIVE_CHUNK_SIZE</li>
-<li>Type: SizeSuffix</li>
-<li>Default: 512Mi</li>
-</ul>
-<h4 id="teldrive-link-password">--teldrive-link-password</h4>
-<p>Password to set on created public links.</p>
-<p>When set, all public links created via the link command will require
-this password to access. If not set, links will be publicly
-accessible.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: link_password</li>
-<li>Env Var: RCLONE_TELDRIVE_LINK_PASSWORD</li>
-<li>Type: string</li>
-<li>Required: false</li>
-</ul>
-<h4 id="teldrive-page-size">--teldrive-page-size</h4>
-<p>Number of items to return per page when listing files.</p>
-<p>Controls the page size for directory listing API calls. Larger values
-reduce the number of API requests needed for directories with many
-files, but may increase response time and memory usage for each
-request.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: page_size</li>
-<li>Env Var: RCLONE_TELDRIVE_PAGE_SIZE</li>
-<li>Type: int</li>
-<li>Default: 200</li>
-</ul>
-<h4 id="teldrive-upload-host">--teldrive-upload-host</h4>
-<p>Optional alternative URL for upload API calls.</p>
-<p>If set, upload chunk requests will be sent to this host instead of
-the main api_host. Useful for load-balancing or directing upload traffic
-to a different server or CDN endpoint.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: upload_host</li>
-<li>Env Var: RCLONE_TELDRIVE_UPLOAD_HOST</li>
-<li>Type: string</li>
-<li>Required: false</li>
-</ul>
-<h4 id="teldrive-encrypt-files">--teldrive-encrypt-files</h4>
-<p>Enable native TelDrive encryption for stored files.</p>
-<p>When enabled, files will be encrypted at rest using TelDrive's
-built-in encryption before being sent to Telegram. The encryption keys
-are managed by the TelDrive server.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: encrypt_files</li>
-<li>Env Var: RCLONE_TELDRIVE_ENCRYPT_FILES</li>
-<li>Type: bool</li>
-<li>Default: false</li>
-</ul>
-<h4 id="teldrive-hash-enabled">--teldrive-hash-enabled</h4>
-<p>Enable BLAKE3 tree hashing for file integrity verification.</p>
-<p>Files are split into 16 MiB blocks, each hashed with BLAKE3, then the
-block hashes are combined into a final tree hash. This allows rclone to
-verify upload integrity and detect modifications.</p>
-<p>Disable only if the server does not support this hash type.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: hash_enabled</li>
-<li>Env Var: RCLONE_TELDRIVE_HASH_ENABLED</li>
-<li>Type: bool</li>
-<li>Default: true</li>
-</ul>
-<h3 id="advanced-options-65">Advanced options</h3>
-<p>Here are the Advanced options specific to teldrive (Tel Drive).</p>
-<h4 id="teldrive-upload-concurrency">--teldrive-upload-concurrency</h4>
-<p>Number of chunks to upload in parallel per file.</p>
-<p>Higher concurrency can speed up large file uploads at the cost of
-more memory usage and potential rate-limiting. Each concurrent upload
-buffers one chunk in memory.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: upload_concurrency</li>
-<li>Env Var: RCLONE_TELDRIVE_UPLOAD_CONCURRENCY</li>
-<li>Type: int</li>
-<li>Default: 4</li>
-</ul>
-<h4 id="teldrive-channel-id">--teldrive-channel-id</h4>
-<p>Telegram channel ID to store uploaded chunks in.</p>
-<p>When set, uploads go to this channel instead of the channel currently
-selected on the TelDrive server, without changing the selection for
-other clients. The channel must already be registered with your TelDrive
-account. Uploads fail rather than rolling over to another channel when
-this channel is full or unavailable.</p>
-<p>Leave at 0 to use the server's selected channel. Requires a TelDrive
-server that supports the channelId upload parameter.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: channel_id</li>
-<li>Env Var: RCLONE_TELDRIVE_CHANNEL_ID</li>
-<li>Type: int</li>
-<li>Default: 0</li>
-</ul>
-<h4 id="teldrive-encoding">--teldrive-encoding</h4>
-<p>The encoding for the backend.</p>
-<p>See the <a href="https://rclone.org/overview/#encoding">encoding
-section in the overview</a> for more info.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: encoding</li>
-<li>Env Var: RCLONE_TELDRIVE_ENCODING</li>
-<li>Type: Encoding</li>
-<li>Default:
-Slash,BackSlash,Del,Ctl,LeftSpace,RightSpace,InvalidUtf8,Dot</li>
-</ul>
-<h4 id="teldrive-description">--teldrive-description</h4>
-<p>Description of the remote.</p>
-<p>Properties:</p>
-<ul>
-<li>Config: description</li>
-<li>Env Var: RCLONE_TELDRIVE_DESCRIPTION</li>
-<li>Type: string</li>
-<li>Required: false</li>
-</ul>
-<h2 id="backend-commands-12">Backend commands</h2>
-<p>Here are the commands specific to the teldrive backend.</p>
-<p>Run them with:</p>
-<pre class="console"><code>rclone backend COMMAND remote:</code></pre>
-<p>The help below will explain what arguments each command takes.</p>
-<p>See the <a
-href="https://rclone.org/commands/rclone_backend/">backend</a> command
-for more info on how to pass options and arguments.</p>
-<p>These can be run on a running backend using the rc command <a
-href="https://rclone.org/rc/#backend-command">backend/command</a>.</p>
-<h3 id="trash-list">trash-list</h3>
-<p>List top-level trashed files and directories.</p>
-<pre class="console"><code>rclone backend trash-list remote: [options] [&lt;arguments&gt;+]</code></pre>
-<p>Lists top-level trashed entries reachable from the configured remote
-root.</p>
-<p>The result is returned as TelDrive file metadata including each entry
-ID.</p>
-<h3 id="restore-2">restore</h3>
-<p>Restore a trashed file or directory by ID.</p>
-<pre class="console"><code>rclone backend restore remote: [options] [&lt;arguments&gt;+]</code></pre>
-<p>Restores one trashed file or directory.</p>
-<p>Usage:</p>
-<pre><code>rclone backend restore teldrive: FILE_ID</code></pre>
-<h3 id="purge-2">purge</h3>
-<p>Permanently purge a trashed file or directory by ID.</p>
-<pre class="console"><code>rclone backend purge remote: [options] [&lt;arguments&gt;+]</code></pre>
-<p>Schedules permanent deletion of one trashed file or directory and its
-subtree.</p>
-<p>Usage:</p>
-<pre><code>rclone backend purge teldrive: FILE_ID</code></pre>
-<!-- autogenerated options stop -->
-<h2 id="limitations-48">Limitations</h2>
-<p>Invalid UTF-8 bytes will be replaced as they can't be used in JSON
-strings. Filenames containing certain special characters may be encoded
-as configured by the <code>--teldrive-encoding</code> option.</p>
 <h1 id="uloz.to">Uloz.to</h1>
 <p>Paths are specified as <code>remote:path</code></p>
 <p>Paths may be as deep as required, e.g.
 <code>remote:directory/subdirectory</code>.</p>
 <p>The initial setup for Uloz.to involves filling in the user
 credentials. <code>rclone config</code> walks you through it.</p>
-<h2 id="configuration-63">Configuration</h2>
+<h2 id="configuration-62">Configuration</h2>
 <p>Here is an example of how to make a remote called
 <code>remote</code>. First run:</p>
 <pre class="console"><code>rclone config</code></pre>
@@ -67314,7 +67048,7 @@ in the remote path. For example, if your remote's
 <code>ABSOLUTE_ULOZTO_ROOT/foo/bar/baz/qux</code>.</p>
 <!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/ulozto/ulozto.go and run make backenddocs to verify -->
 <!-- markdownlint-disable-line line-length -->
-<h3 id="standard-options-65">Standard options</h3>
+<h3 id="standard-options-64">Standard options</h3>
 <p>Here are the Standard options specific to ulozto (Uloz.to).</p>
 <h4 id="ulozto-app-token">--ulozto-app-token</h4>
 <p>The application token identifying the app. An app API key can be
@@ -67348,7 +67082,7 @@ obscure</a>.</p>
 <li>Type: string</li>
 <li>Required: false</li>
 </ul>
-<h3 id="advanced-options-66">Advanced options</h3>
+<h3 id="advanced-options-65">Advanced options</h3>
 <p>Here are the Advanced options specific to ulozto (Uloz.to).</p>
 <h4 id="ulozto-root-folder-slug">--ulozto-root-folder-slug</h4>
 <p>If set, rclone will use this folder as the root folder for all
@@ -67391,7 +67125,7 @@ section in the overview</a> for more info.</p>
 <li>Required: false</li>
 </ul>
 <!-- autogenerated options stop -->
-<h2 id="limitations-49">Limitations</h2>
+<h2 id="limitations-48">Limitations</h2>
 <p>Uloz.to file names can't have the <code>\</code> character in. rclone
 maps this to and from an identical looking unicode equivalent
 <code>＼</code> (U+FF3C Fullwidth Reverse Solidus).</p>
@@ -67438,7 +67172,7 @@ named <code>backup</code> with the remotes
 segments. Invoking <code>rclone mkdir backup:../desktop</code> is
 exactly the same as invoking
 <code>rclone mkdir mydrive:private/backup/../desktop</code>.</p>
-<h2 id="configuration-64">Configuration</h2>
+<h2 id="configuration-63">Configuration</h2>
 <p>Here is an example of how to make a union called <code>remote</code>
 for local folders. First run:</p>
 <pre class="console"><code>rclone config</code></pre>
@@ -67717,13 +67451,13 @@ upstream.</td>
 <h3 id="writeback">Writeback</h3>
 <p>The tag <code>:writeback</code> on an upstream remote can be used to
 make a simple cache system like this:</p>
-<div class="sourceCode" id="cb1865"><pre
-class="sourceCode ini"><code class="sourceCode ini"><span id="cb1865-1"><a href="#cb1865-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[union]</span></span>
-<span id="cb1865-2"><a href="#cb1865-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> union</span></span>
-<span id="cb1865-3"><a href="#cb1865-3" aria-hidden="true" tabindex="-1"></a><span class="dt">action_policy </span><span class="ot">=</span><span class="st"> all</span></span>
-<span id="cb1865-4"><a href="#cb1865-4" aria-hidden="true" tabindex="-1"></a><span class="dt">create_policy </span><span class="ot">=</span><span class="st"> all</span></span>
-<span id="cb1865-5"><a href="#cb1865-5" aria-hidden="true" tabindex="-1"></a><span class="dt">search_policy </span><span class="ot">=</span><span class="st"> ff</span></span>
-<span id="cb1865-6"><a href="#cb1865-6" aria-hidden="true" tabindex="-1"></a><span class="dt">upstreams </span><span class="ot">=</span><span class="st"> /local:writeback remote:dir</span></span></code></pre></div>
+<div class="sourceCode" id="cb1856"><pre
+class="sourceCode ini"><code class="sourceCode ini"><span id="cb1856-1"><a href="#cb1856-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[union]</span></span>
+<span id="cb1856-2"><a href="#cb1856-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> union</span></span>
+<span id="cb1856-3"><a href="#cb1856-3" aria-hidden="true" tabindex="-1"></a><span class="dt">action_policy </span><span class="ot">=</span><span class="st"> all</span></span>
+<span id="cb1856-4"><a href="#cb1856-4" aria-hidden="true" tabindex="-1"></a><span class="dt">create_policy </span><span class="ot">=</span><span class="st"> all</span></span>
+<span id="cb1856-5"><a href="#cb1856-5" aria-hidden="true" tabindex="-1"></a><span class="dt">search_policy </span><span class="ot">=</span><span class="st"> ff</span></span>
+<span id="cb1856-6"><a href="#cb1856-6" aria-hidden="true" tabindex="-1"></a><span class="dt">upstreams </span><span class="ot">=</span><span class="st"> /local:writeback remote:dir</span></span></code></pre></div>
 <p>When files are opened for read, if the file is in
 <code>remote:dir</code> but not <code>/local</code> then rclone will
 copy the file entirely into <code>/local</code> before returning a
@@ -67740,7 +67474,7 @@ other than writing files back to it. So if you need to expire old files
 or manage the size then you will have to do this yourself.</p>
 <!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/union/union.go and run make backenddocs to verify -->
 <!-- markdownlint-disable-line line-length -->
-<h3 id="standard-options-66">Standard options</h3>
+<h3 id="standard-options-65">Standard options</h3>
 <p>Here are the Standard options specific to union (Union merges the
 contents of several upstream fs).</p>
 <h4 id="union-upstreams">--union-upstreams</h4>
@@ -67791,7 +67525,7 @@ dir" upstreamb:', etc.</p>
 <li>Type: int</li>
 <li>Default: 120</li>
 </ul>
-<h3 id="advanced-options-67">Advanced options</h3>
+<h3 id="advanced-options-66">Advanced options</h3>
 <p>Here are the Advanced options specific to union (Union merges the
 contents of several upstream fs).</p>
 <h4 id="union-min-free-space">--union-min-free-space</h4>
@@ -67824,7 +67558,7 @@ for more info.</p>
 <p>Paths are specified as <code>remote:path</code></p>
 <p>Paths may be as deep as required, e.g.
 <code>remote:directory/subdirectory</code>.</p>
-<h2 id="configuration-65">Configuration</h2>
+<h2 id="configuration-64">Configuration</h2>
 <p>To configure the WebDAV remote you will need to have a URL for it,
 and a username and password. If you know what kind of system you are
 connecting to then rclone can enable extra features.</p>
@@ -67916,7 +67650,7 @@ of uploads which had no hash to send, such as streamed uploads, and
 after setting the modification time, which discards the stored hash.</p>
 <!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/webdav/webdav.go and run make backenddocs to verify -->
 <!-- markdownlint-disable-line line-length -->
-<h3 id="standard-options-67">Standard options</h3>
+<h3 id="standard-options-66">Standard options</h3>
 <p>Here are the Standard options specific to webdav (WebDAV).</p>
 <h4 id="webdav-url">--webdav-url</h4>
 <p>URL of http host to connect to.</p>
@@ -68006,7 +67740,7 @@ obscure</a>.</p>
 <li>Type: string</li>
 <li>Required: false</li>
 </ul>
-<h3 id="advanced-options-68">Advanced options</h3>
+<h3 id="advanced-options-67">Advanced options</h3>
 <p>Here are the Advanced options specific to webdav (WebDAV).</p>
 <h4 id="webdav-bearer-token-command">--webdav-bearer-token-command</h4>
 <p>Command to run to get a bearer token.</p>
@@ -68194,13 +67928,13 @@ and use your normal account email and password for <code>user</code> and
 <code>pass</code>. If you have 2FA enabled, you have to generate an app
 password. Set the <code>vendor</code> to <code>sharepoint</code>.</p>
 <p>Your config file should look like this:</p>
-<div class="sourceCode" id="cb1871"><pre
-class="sourceCode ini"><code class="sourceCode ini"><span id="cb1871-1"><a href="#cb1871-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[sharepoint]</span></span>
-<span id="cb1871-2"><a href="#cb1871-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
-<span id="cb1871-3"><a href="#cb1871-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://[YOUR-DOMAIN]-my.sharepoint.com/personal/[YOUR-EMAIL]/Documents</span></span>
-<span id="cb1871-4"><a href="#cb1871-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> sharepoint</span></span>
-<span id="cb1871-5"><a href="#cb1871-5" aria-hidden="true" tabindex="-1"></a><span class="dt">user </span><span class="ot">=</span><span class="st"> YourEmailAddress</span></span>
-<span id="cb1871-6"><a href="#cb1871-6" aria-hidden="true" tabindex="-1"></a><span class="dt">pass </span><span class="ot">=</span><span class="st"> encryptedpassword</span></span></code></pre></div>
+<div class="sourceCode" id="cb1862"><pre
+class="sourceCode ini"><code class="sourceCode ini"><span id="cb1862-1"><a href="#cb1862-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[sharepoint]</span></span>
+<span id="cb1862-2"><a href="#cb1862-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
+<span id="cb1862-3"><a href="#cb1862-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://[YOUR-DOMAIN]-my.sharepoint.com/personal/[YOUR-EMAIL]/Documents</span></span>
+<span id="cb1862-4"><a href="#cb1862-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> sharepoint</span></span>
+<span id="cb1862-5"><a href="#cb1862-5" aria-hidden="true" tabindex="-1"></a><span class="dt">user </span><span class="ot">=</span><span class="st"> YourEmailAddress</span></span>
+<span id="cb1862-6"><a href="#cb1862-6" aria-hidden="true" tabindex="-1"></a><span class="dt">pass </span><span class="ot">=</span><span class="st"> encryptedpassword</span></span></code></pre></div>
 <h3 id="sharepoint-with-ntlm-authentication">Sharepoint with NTLM
 Authentication</h3>
 <p>Use this option in case your (hosted) Sharepoint is not tied to
@@ -68218,13 +67952,13 @@ class="uri">https://example.sharepoint.com/sites/12345/Documents</a></p>
 <p>NTLM uses domain and user name combination for authentication, set
 <code>user</code> to <code>DOMAIN\username</code>.</p>
 <p>Your config file should look like this:</p>
-<div class="sourceCode" id="cb1872"><pre
-class="sourceCode ini"><code class="sourceCode ini"><span id="cb1872-1"><a href="#cb1872-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[sharepoint]</span></span>
-<span id="cb1872-2"><a href="#cb1872-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
-<span id="cb1872-3"><a href="#cb1872-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://[YOUR-DOMAIN]/some-path-to/Documents</span></span>
-<span id="cb1872-4"><a href="#cb1872-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> sharepoint-ntlm</span></span>
-<span id="cb1872-5"><a href="#cb1872-5" aria-hidden="true" tabindex="-1"></a><span class="dt">user </span><span class="ot">=</span><span class="st"> DOMAIN\user</span></span>
-<span id="cb1872-6"><a href="#cb1872-6" aria-hidden="true" tabindex="-1"></a><span class="dt">pass </span><span class="ot">=</span><span class="st"> encryptedpassword</span></span></code></pre></div>
+<div class="sourceCode" id="cb1863"><pre
+class="sourceCode ini"><code class="sourceCode ini"><span id="cb1863-1"><a href="#cb1863-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[sharepoint]</span></span>
+<span id="cb1863-2"><a href="#cb1863-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
+<span id="cb1863-3"><a href="#cb1863-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://[YOUR-DOMAIN]/some-path-to/Documents</span></span>
+<span id="cb1863-4"><a href="#cb1863-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> sharepoint-ntlm</span></span>
+<span id="cb1863-5"><a href="#cb1863-5" aria-hidden="true" tabindex="-1"></a><span class="dt">user </span><span class="ot">=</span><span class="st"> DOMAIN\user</span></span>
+<span id="cb1863-6"><a href="#cb1863-6" aria-hidden="true" tabindex="-1"></a><span class="dt">pass </span><span class="ot">=</span><span class="st"> encryptedpassword</span></span></code></pre></div>
 <h4 id="required-flags-for-sharepoint">Required Flags for
 SharePoint</h4>
 <p>As SharePoint does some special things with uploaded documents, you
@@ -68255,14 +67989,14 @@ access tokens.</p>
 username or password, instead enter your Macaroon as the
 <code>bearer_token</code>.</p>
 <p>The config will end up looking something like this.</p>
-<div class="sourceCode" id="cb1874"><pre
-class="sourceCode ini"><code class="sourceCode ini"><span id="cb1874-1"><a href="#cb1874-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[dcache]</span></span>
-<span id="cb1874-2"><a href="#cb1874-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
-<span id="cb1874-3"><a href="#cb1874-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://dcache...</span></span>
-<span id="cb1874-4"><a href="#cb1874-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> other</span></span>
-<span id="cb1874-5"><a href="#cb1874-5" aria-hidden="true" tabindex="-1"></a><span class="dt">user </span><span class="ot">=</span></span>
-<span id="cb1874-6"><a href="#cb1874-6" aria-hidden="true" tabindex="-1"></a><span class="dt">pass </span><span class="ot">=</span></span>
-<span id="cb1874-7"><a href="#cb1874-7" aria-hidden="true" tabindex="-1"></a><span class="dt">bearer_token </span><span class="ot">=</span><span class="st"> your-macaroon</span></span></code></pre></div>
+<div class="sourceCode" id="cb1865"><pre
+class="sourceCode ini"><code class="sourceCode ini"><span id="cb1865-1"><a href="#cb1865-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[dcache]</span></span>
+<span id="cb1865-2"><a href="#cb1865-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
+<span id="cb1865-3"><a href="#cb1865-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://dcache...</span></span>
+<span id="cb1865-4"><a href="#cb1865-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> other</span></span>
+<span id="cb1865-5"><a href="#cb1865-5" aria-hidden="true" tabindex="-1"></a><span class="dt">user </span><span class="ot">=</span></span>
+<span id="cb1865-6"><a href="#cb1865-6" aria-hidden="true" tabindex="-1"></a><span class="dt">pass </span><span class="ot">=</span></span>
+<span id="cb1865-7"><a href="#cb1865-7" aria-hidden="true" tabindex="-1"></a><span class="dt">bearer_token </span><span class="ot">=</span><span class="st"> your-macaroon</span></span></code></pre></div>
 <p>There is a <a
 href="https://github.com/sara-nl/GridScripts/blob/master/get-macaroon">script</a>
 that obtains a Macaroon from a dCache WebDAV endpoint, and creates an
@@ -68302,16 +68036,16 @@ the advanced config and enter the command to get a bearer token (e.g.,
 <p>The following example config shows a WebDAV endpoint that uses
 oidc-agent to supply an access token from the <em>XDC</em> OIDC
 Provider.</p>
-<div class="sourceCode" id="cb1876"><pre
-class="sourceCode ini"><code class="sourceCode ini"><span id="cb1876-1"><a href="#cb1876-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[dcache]</span></span>
-<span id="cb1876-2"><a href="#cb1876-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
-<span id="cb1876-3"><a href="#cb1876-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://dcache.example.org/</span></span>
-<span id="cb1876-4"><a href="#cb1876-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> other</span></span>
-<span id="cb1876-5"><a href="#cb1876-5" aria-hidden="true" tabindex="-1"></a><span class="dt">bearer_token_command </span><span class="ot">=</span><span class="st"> oidc-token XDC</span></span></code></pre></div>
+<div class="sourceCode" id="cb1867"><pre
+class="sourceCode ini"><code class="sourceCode ini"><span id="cb1867-1"><a href="#cb1867-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[dcache]</span></span>
+<span id="cb1867-2"><a href="#cb1867-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> webdav</span></span>
+<span id="cb1867-3"><a href="#cb1867-3" aria-hidden="true" tabindex="-1"></a><span class="dt">url </span><span class="ot">=</span><span class="st"> https://dcache.example.org/</span></span>
+<span id="cb1867-4"><a href="#cb1867-4" aria-hidden="true" tabindex="-1"></a><span class="dt">vendor </span><span class="ot">=</span><span class="st"> other</span></span>
+<span id="cb1867-5"><a href="#cb1867-5" aria-hidden="true" tabindex="-1"></a><span class="dt">bearer_token_command </span><span class="ot">=</span><span class="st"> oidc-token XDC</span></span></code></pre></div>
 <h1 id="yandex-disk">Yandex Disk</h1>
 <p><a href="https://disk.yandex.com">Yandex Disk</a> is a cloud storage
 solution created by <a href="https://yandex.com">Yandex</a>.</p>
-<h2 id="configuration-66">Configuration</h2>
+<h2 id="configuration-65">Configuration</h2>
 <p>Here is an example of making a yandex configuration. First run</p>
 <pre class="console"><code>rclone config</code></pre>
 <p>This will guide you through an interactive setup process:</p>
@@ -68410,7 +68144,7 @@ Forbidden error on every request if this option isn't set correctly for
 the token in use.</p>
 <!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/yandex/yandex.go and run make backenddocs to verify -->
 <!-- markdownlint-disable-line line-length -->
-<h3 id="standard-options-68">Standard options</h3>
+<h3 id="standard-options-67">Standard options</h3>
 <p>Here are the Standard options specific to yandex (Yandex Disk).</p>
 <h4 id="yandex-client-id">--yandex-client-id</h4>
 <p>OAuth Client Id.</p>
@@ -68432,7 +68166,7 @@ the token in use.</p>
 <li>Type: string</li>
 <li>Required: false</li>
 </ul>
-<h3 id="advanced-options-69">Advanced options</h3>
+<h3 id="advanced-options-68">Advanced options</h3>
 <p>Here are the Advanced options specific to yandex (Yandex Disk).</p>
 <h4 id="yandex-token">--yandex-token</h4>
 <p>OAuth Access Token as a JSON blob.</p>
@@ -68548,7 +68282,7 @@ application folder.</p>
 <li>Required: false</li>
 </ul>
 <!-- autogenerated options stop -->
-<h2 id="limitations-50">Limitations</h2>
+<h2 id="limitations-49">Limitations</h2>
 <p>When uploading very large files (bigger than about 5 GiB) you will
 need to increase the <code>--timeout</code> parameter. This is because
 Yandex pauses (perhaps to calculate the MD5SUM for the entire file)
@@ -68575,7 +68309,7 @@ Rclone won't be able to complete any actions.</p>
 <p><a href="https://www.zoho.com/workdrive/">Zoho WorkDrive</a> is a
 cloud storage solution created by <a
 href="https://zoho.com">Zoho</a>.</p>
-<h2 id="configuration-67">Configuration</h2>
+<h2 id="configuration-66">Configuration</h2>
 <p>Here is an example of making a zoho configuration. First run</p>
 <pre class="console"><code>rclone config</code></pre>
 <p>This will guide you through an interactive setup process:</p>
@@ -68673,7 +68407,7 @@ most Unicode full-width characters are not supported at all and will be
 removed from filenames during upload.</p>
 <!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/zoho/zoho.go and run make backenddocs to verify -->
 <!-- markdownlint-disable-line line-length -->
-<h3 id="standard-options-69">Standard options</h3>
+<h3 id="standard-options-68">Standard options</h3>
 <p>Here are the Standard options specific to zoho (Zoho).</p>
 <h4 id="zoho-client-id">--zoho-client-id</h4>
 <p>OAuth Client Id.</p>
@@ -68734,7 +68468,7 @@ browser.</p>
 </ul></li>
 </ul></li>
 </ul>
-<h3 id="advanced-options-70">Advanced options</h3>
+<h3 id="advanced-options-69">Advanced options</h3>
 <p>Here are the Advanced options specific to zoho (Zoho).</p>
 <h4 id="zoho-token">--zoho-token</h4>
 <p>OAuth Access Token as a JSON blob.</p>
@@ -68939,7 +68673,7 @@ enable it in other regions.</p></li>
 <pre class="console"><code>rclone sync --interactive /home/source /tmp/destination</code></pre>
 <p>Will sync <code>/home/source</code> to
 <code>/tmp/destination</code>.</p>
-<h2 id="configuration-68">Configuration</h2>
+<h2 id="configuration-67">Configuration</h2>
 <p>For consistencies sake one can also configure a remote of type
 <code>local</code> in the config file, and access the local filesystem
 using rclone remote paths, e.g. <code>remote:path/to/wherever</code>,
@@ -69270,15 +69004,15 @@ drivers like <a
 href="https://github.com/rclone/rclone/issues/261">EncFS</a>. To disable
 UNC conversion globally, add this to your <code>.rclone.conf</code>
 file:</p>
-<div class="sourceCode" id="cb1892"><pre
-class="sourceCode ini"><code class="sourceCode ini"><span id="cb1892-1"><a href="#cb1892-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[local]</span></span>
-<span id="cb1892-2"><a href="#cb1892-2" aria-hidden="true" tabindex="-1"></a><span class="dt">nounc </span><span class="ot">=</span><span class="st"> </span><span class="kw">true</span></span></code></pre></div>
+<div class="sourceCode" id="cb1883"><pre
+class="sourceCode ini"><code class="sourceCode ini"><span id="cb1883-1"><a href="#cb1883-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[local]</span></span>
+<span id="cb1883-2"><a href="#cb1883-2" aria-hidden="true" tabindex="-1"></a><span class="dt">nounc </span><span class="ot">=</span><span class="st"> </span><span class="kw">true</span></span></code></pre></div>
 <p>If you want to selectively disable UNC, you can add it to a separate
 entry like this:</p>
-<div class="sourceCode" id="cb1893"><pre
-class="sourceCode ini"><code class="sourceCode ini"><span id="cb1893-1"><a href="#cb1893-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[nounc]</span></span>
-<span id="cb1893-2"><a href="#cb1893-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> local</span></span>
-<span id="cb1893-3"><a href="#cb1893-3" aria-hidden="true" tabindex="-1"></a><span class="dt">nounc </span><span class="ot">=</span><span class="st"> </span><span class="kw">true</span></span></code></pre></div>
+<div class="sourceCode" id="cb1884"><pre
+class="sourceCode ini"><code class="sourceCode ini"><span id="cb1884-1"><a href="#cb1884-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[nounc]</span></span>
+<span id="cb1884-2"><a href="#cb1884-2" aria-hidden="true" tabindex="-1"></a><span class="dt">type </span><span class="ot">=</span><span class="st"> local</span></span>
+<span id="cb1884-3"><a href="#cb1884-3" aria-hidden="true" tabindex="-1"></a><span class="dt">nounc </span><span class="ot">=</span><span class="st"> </span><span class="kw">true</span></span></code></pre></div>
 <p>And use rclone like this:</p>
 <p><code>rclone copy c:\src nounc:z:\dst</code></p>
 <p>This will use UNC paths on <code>c:\src</code> but not on
@@ -69428,7 +69162,7 @@ systems. On systems where it isn't supported (e.g. Windows) it will be
 ignored.</p>
 <!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/local/local.go and run make backenddocs to verify -->
 <!-- markdownlint-disable-line line-length -->
-<h3 id="advanced-options-71">Advanced options</h3>
+<h3 id="advanced-options-70">Advanced options</h3>
 <p>Here are the Advanced options specific to local (Local Disk).</p>
 <h4 id="local-nounc">--local-nounc</h4>
 <p>Disable UNC (long path names) conversion on Windows.</p>
@@ -69861,7 +69595,7 @@ backend.</p>
 </table>
 <p>See the <a href="https://rclone.org/docs/#metadata">metadata</a> docs
 for more info.</p>
-<h2 id="backend-commands-13">Backend commands</h2>
+<h2 id="backend-commands-12">Backend commands</h2>
 <p>Here are the commands specific to the local backend.</p>
 <p>Run them with:</p>
 <pre class="console"><code>rclone backend COMMAND remote:</code></pre>
@@ -84254,7 +83988,7 @@ installations</li>
 <li>Project started</li>
 </ul>
 <h1 id="bugs-and-limitations">Bugs and Limitations</h1>
-<h2 id="limitations-51">Limitations</h2>
+<h2 id="limitations-50">Limitations</h2>
 <h3 id="directory-timestamps-arent-preserved-on-some-backends">Directory
 timestamps aren't preserved on some backends</h3>
 <p>As of <code>v1.66</code>, rclone supports syncing directory modtimes,
@@ -84464,10 +84198,10 @@ formats</p>
 some.domain.com no such host</h3>
 <p>This happens when rclone cannot resolve a domain. Please check that
 your DNS setup is generally working, e.g.</p>
-<div class="sourceCode" id="cb1920"><pre
-class="sourceCode sh"><code class="sourceCode bash"><span id="cb1920-1"><a href="#cb1920-1" aria-hidden="true" tabindex="-1"></a><span class="co"># both should print a long list of possible IP addresses</span></span>
-<span id="cb1920-2"><a href="#cb1920-2" aria-hidden="true" tabindex="-1"></a><span class="ex">dig</span> www.googleapis.com          <span class="co"># resolve using your default DNS</span></span>
-<span id="cb1920-3"><a href="#cb1920-3" aria-hidden="true" tabindex="-1"></a><span class="ex">dig</span> www.googleapis.com @8.8.8.8 <span class="co"># resolve with Google&#39;s DNS server</span></span></code></pre></div>
+<div class="sourceCode" id="cb1911"><pre
+class="sourceCode sh"><code class="sourceCode bash"><span id="cb1911-1"><a href="#cb1911-1" aria-hidden="true" tabindex="-1"></a><span class="co"># both should print a long list of possible IP addresses</span></span>
+<span id="cb1911-2"><a href="#cb1911-2" aria-hidden="true" tabindex="-1"></a><span class="ex">dig</span> www.googleapis.com          <span class="co"># resolve using your default DNS</span></span>
+<span id="cb1911-3"><a href="#cb1911-3" aria-hidden="true" tabindex="-1"></a><span class="ex">dig</span> www.googleapis.com @8.8.8.8 <span class="co"># resolve with Google&#39;s DNS server</span></span></code></pre></div>
 <p>If you are using <code>systemd-resolved</code> (default on Arch
 Linux), ensure it is at version 233 or higher. Previous releases contain
 a bug which causes not all domains to be resolved properly.</p>
@@ -84490,8 +84224,8 @@ yyyy/mm/dd hh:mm:ss Fatal error: config failed to refresh token: failed to start
 with opening the port on the host.</p>
 <p>A simple solution may be restarting the Host Network Service with eg.
 Powershell</p>
-<div class="sourceCode" id="cb1922"><pre
-class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb1922-1"><a href="#cb1922-1" aria-hidden="true" tabindex="-1"></a><span class="fu">Restart-Service</span> hns</span></code></pre></div>
+<div class="sourceCode" id="cb1913"><pre
+class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb1913-1"><a href="#cb1913-1" aria-hidden="true" tabindex="-1"></a><span class="fu">Restart-Service</span> hns</span></code></pre></div>
 <h3
 id="the-total-size-reported-in-the-stats-for-a-sync-is-wrong-and-keeps-changing">The
 total size reported in the stats for a sync is wrong and keeps
@@ -84561,20 +84295,20 @@ TLS (TLS 1.2/1.3) and ECDHE-based cipher suites you can re-enable legacy
 ciphers via <code>GODEBUG</code>:</p>
 <ul>
 <li><p>Windows (cmd.exe):</p>
-<div class="sourceCode" id="cb1923"><pre
-class="sourceCode bat"><code class="sourceCode dosbat"><span id="cb1923-1"><a href="#cb1923-1" aria-hidden="true" tabindex="-1"></a><span class="bu">set</span> <span class="va">GODEBUG</span>=tlsrsakex=1</span>
-<span id="cb1923-2"><a href="#cb1923-2" aria-hidden="true" tabindex="-1"></a>rclone copy ...</span></code></pre></div></li>
+<div class="sourceCode" id="cb1914"><pre
+class="sourceCode bat"><code class="sourceCode dosbat"><span id="cb1914-1"><a href="#cb1914-1" aria-hidden="true" tabindex="-1"></a><span class="bu">set</span> <span class="va">GODEBUG</span>=tlsrsakex=1</span>
+<span id="cb1914-2"><a href="#cb1914-2" aria-hidden="true" tabindex="-1"></a>rclone copy ...</span></code></pre></div></li>
 <li><p>Windows (PowerShell):</p>
-<div class="sourceCode" id="cb1924"><pre
-class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb1924-1"><a href="#cb1924-1" aria-hidden="true" tabindex="-1"></a><span class="va">$env</span><span class="op">:</span><span class="va">GODEBUG</span><span class="op">=</span><span class="st">&quot;tlsrsakex=1&quot;</span></span>
-<span id="cb1924-2"><a href="#cb1924-2" aria-hidden="true" tabindex="-1"></a>rclone <span class="fu">copy</span> <span class="op">...</span></span></code></pre></div></li>
+<div class="sourceCode" id="cb1915"><pre
+class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb1915-1"><a href="#cb1915-1" aria-hidden="true" tabindex="-1"></a><span class="va">$env</span><span class="op">:</span>GODEBUG<span class="op">=</span><span class="st">&quot;tlsrsakex=1&quot;</span></span>
+<span id="cb1915-2"><a href="#cb1915-2" aria-hidden="true" tabindex="-1"></a>rclone <span class="fu">copy</span> <span class="op">...</span></span></code></pre></div></li>
 <li><p>Linux/macOS:</p>
-<div class="sourceCode" id="cb1925"><pre
-class="sourceCode sh"><code class="sourceCode bash"><span id="cb1925-1"><a href="#cb1925-1" aria-hidden="true" tabindex="-1"></a><span class="va">GODEBUG</span><span class="op">=</span>tlsrsakex=1 <span class="ex">rclone</span> copy ...</span></code></pre></div></li>
+<div class="sourceCode" id="cb1916"><pre
+class="sourceCode sh"><code class="sourceCode bash"><span id="cb1916-1"><a href="#cb1916-1" aria-hidden="true" tabindex="-1"></a><span class="va">GODEBUG</span><span class="op">=</span>tlsrsakex=1 <span class="ex">rclone</span> copy ...</span></code></pre></div></li>
 </ul>
 <p>If the server only supports 3DES, try:</p>
-<div class="sourceCode" id="cb1926"><pre
-class="sourceCode sh"><code class="sourceCode bash"><span id="cb1926-1"><a href="#cb1926-1" aria-hidden="true" tabindex="-1"></a><span class="va">GODEBUG</span><span class="op">=</span>tls3des=1 <span class="ex">rclone</span> ...</span></code></pre></div>
+<div class="sourceCode" id="cb1917"><pre
+class="sourceCode sh"><code class="sourceCode bash"><span id="cb1917-1"><a href="#cb1917-1" aria-hidden="true" tabindex="-1"></a><span class="va">GODEBUG</span><span class="op">=</span>tls3des=1 <span class="ex">rclone</span> ...</span></code></pre></div>
 <p>This applies to <strong>any rclone feature using TLS</strong> (HTTPS,
 FTPS, WebDAV over TLS, proxies with TLS interception, etc.). Use these
 workarounds only long enough to get the server/proxy updated.</p>

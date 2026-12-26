@@ -125,9 +125,9 @@ func rcRefresh(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	result := map[string]string{}
 	if len(in) == 0 {
 		if recursive {
-			err = root.readDirTree()
+			err = root.refreshTree()
 		} else {
-			err = root.readDir()
+			err = root.refresh(root.readDir)
 		}
 		if err != nil {
 			result[""] = err.Error()
@@ -146,9 +146,9 @@ func rcRefresh(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 					result[path] = err.Error()
 				} else {
 					if recursive {
-						err = dir.readDirTree()
+						err = dir.refreshTree()
 					} else {
-						err = dir.readDir()
+						err = dir.refresh(dir.readDir)
 					}
 					if err != nil {
 						result[path] = err.Error()
@@ -484,6 +484,7 @@ the |--vfs-cache-mode| is off, it will return an empty result.
                 "tries":     1,        // integer: number of times we have tried to upload
                 "delay":     5.0,      // float: seconds between upload attempts
                 "uploading": false,    // boolean: true if item is being uploaded
+                "held":      "reason", // string: why the item is not uploaded, not set if it will be
             },
        ],
     }

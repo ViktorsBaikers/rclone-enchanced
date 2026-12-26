@@ -329,6 +329,9 @@ func (fsys *FS) CreateEx(filePath string, mode uint32, fi *fuse.FileInfo_t) (err
 	// translate the fuse flags to os flags
 	flags := translateOpenFlags(fi.Flags) | os.O_CREATE
 	handle, err := file.Open(flags)
+	if err == vfs.ESTALE { // the file was replaced meanwhile
+		handle, err = fsys.VFS.OpenFile(filePath, flags, 0777)
+	}
 	if err != nil {
 		return translateError(err)
 	}
@@ -421,7 +424,7 @@ func (fsys *FS) Unlink(filePath string) (errc int) {
 	if errc != 0 {
 		return errc
 	}
-	return translateError(parentDir.RemoveName(leaf))
+	return translateError(parentDir.RemoveName(leaf, false))
 }
 
 // Mkdir creates a directory.
@@ -442,7 +445,7 @@ func (fsys *FS) Rmdir(dirPath string) (errc int) {
 	if errc != 0 {
 		return errc
 	}
-	return translateError(parentDir.RemoveName(leaf))
+	return translateError(parentDir.RemoveName(leaf, true))
 }
 
 // Rename renames a file.
@@ -485,8 +488,14 @@ func (fsys *FS) Mknod(path string, mode uint32, dev uint64) (errc int) {
 // Fsync synchronizes file contents.
 func (fsys *FS) Fsync(path string, datasync bool, fh uint64) (errc int) {
 	defer log.Trace(path, "datasync=%v, fh=0x%X", datasync, fh)("errc=%d", &errc)
-	// This is a no-op for rclone
-	return 0
+	node, handle, errc := fsys.getNode(path, fh)
+	if errc != 0 {
+		return errc
+	}
+	if handle != nil {
+		return translateError(handle.Sync())
+	}
+	return translateError(node.Sync())
 }
 
 // Link creates a hard link to a file.
@@ -503,7 +512,7 @@ func (fsys *FS) Symlink(target string, newpath string) (errc int) {
 
 // Readlink reads the target of a symbolic link.
 func (fsys *FS) Readlink(path string) (errc int, linkPath string) {
-	defer log.Trace(path, "")("errc=%v, linkPath=%q", &errc, linkPath)
+	defer log.Trace(path, "")("errc=%v, linkPath=%q", &errc, &linkPath)
 	linkPath, err := fsys.VFS.Readlink(path)
 	return translateError(err), linkPath
 }
@@ -615,6 +624,8 @@ func translateError(err error) (errc int) {
 		return 0
 	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
 		return -fuse.ENOENT
+	case fs.ErrorContentLost: // the file is there, so not ENOENT
+		return -fuse.EIO
 	case vfs.EEXIST, fs.ErrorDirExists:
 		return -fuse.EEXIST
 	case vfs.EPERM, fs.ErrorPermissionDenied:
@@ -635,8 +646,15 @@ func translateError(err error) (errc int) {
 		return -fuse.EINVAL
 	case vfs.ELOOP:
 		return -fuse.ELOOP
+	case vfs.ENOTDIR:
+		return -fuse.ENOTDIR
+	case vfs.EISDIR:
+		return -fuse.EISDIR
 	}
 	fs.Errorf(nil, "IO error: %v", err)
+	if fserrors.IsErrNoSpace(err) { // in the cache
+		return -fuse.ENOSPC
+	}
 	return -fuse.EIO
 }
 

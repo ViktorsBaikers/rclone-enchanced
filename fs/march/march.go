@@ -4,6 +4,7 @@ package march
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -44,12 +45,14 @@ type March struct {
 	Callback               Marcher         // object to call with results
 	NoCheckDest            bool            // transfer all objects regardless without checking dst
 	NoUnicodeNormalization bool            // don't normalize unicode characters in filenames
+	AllowHeld              bool            // list a destination that has files with an unknown outcome, because Callback checks each file
 	NoProcessDstOnly       bool            // if set, when source listing finishes, cancel the dst listing
 	// internal state
 	srcListDir   listDirFn // function to call to list a directory in the src
 	dstListDir   listDirFn // function to call to list a directory in the dst
 	transforms   []matchTransformFn
 	newObjectSem *semaphore.Weighted // make sure we don't call too many NewObjects simultaneously
+	unreadable   sync.Map            // error by directory and key of the dst entries which couldn't be read
 }
 
 // Marcher is called on each match
@@ -66,9 +69,12 @@ type Marcher interface {
 // Note: this will flag filter-aware backends on the source side
 func (m *March) init(ctx context.Context) {
 	ci := fs.GetConfig(ctx)
-	m.srcListDir = m.makeListDir(ctx, m.Fsrc, m.SrcIncludeAll, m.srcKey)
+	m.srcListDir = m.makeListDir(ctx, m.Fsrc, m.SrcIncludeAll, m.srcKey, false)
 	if !m.NoTraverse {
-		m.dstListDir = m.makeListDir(ctx, m.Fdst, m.DstIncludeAll, m.dstKey)
+		listDir := m.makeListDir(ctx, m.Fdst, m.DstIncludeAll, m.dstKey, !m.AllowHeld)
+		m.dstListDir = func(ctx context.Context, dir string, callback fs.ListRCallback) error {
+			return listDir(fs.WithCompleteListing(ctx, m.Fdst, m.noteUnreadable), dir, callback)
+		}
 	}
 	// Now create the matching transform
 	// ..normalise the UTF8 first
@@ -121,6 +127,29 @@ func (m *March) dstKey(entry fs.DirEntry) string {
 	return m.srcOrDstKey(entry, false)
 }
 
+// noteUnreadable notes an entry which is missing in the listing of the
+// destination because it couldn't be read.
+func (m *March) noteUnreadable(remote string, err error) {
+	name := path.Base(remote)
+	for _, transform := range m.transforms {
+		name = transform(name)
+	}
+	m.unreadable.Store(path.Join(path.Dir(remote), name), err)
+}
+
+// unreadableDst returns the error if the match of src in dir of the
+// destination couldn't be read.
+func (m *March) unreadableDst(dir string, src fs.DirEntry) error {
+	key := m.srcKey(src)
+	key = path.Join(dir, key[:len(key)-1]) // without the type
+	for _, name := range []string{key, strings.TrimSuffix(key, fs.LinkSuffix)} {
+		if err, ok := m.unreadable.Load(name); ok {
+			return err.(error)
+		}
+	}
+	return nil
+}
+
 // makeListDir constructs a listing function for the given fs
 // and includeAll flags for marching through the file system.
 //
@@ -129,13 +158,16 @@ func (m *March) dstKey(entry fs.DirEntry) string {
 // ensure listings are cancelled when the march context is cancelled.
 //
 // Note: this will optionally flag filter-aware backends!
-func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, keyFn list.KeyFn) listDirFn {
+func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, keyFn list.KeyFn, refuseHeld bool) listDirFn {
 	ci := fs.GetConfig(ctx)
 	fi := filter.GetConfig(ctx)
 	if !(ci.UseListR && f.Features().ListR != nil) && // !--fast-list active and
 		!(ci.NoTraverse && fi.HaveFilesFrom()) { // !(--files-from and --no-traverse)
 		return func(ctx context.Context, dir string, callback fs.ListRCallback) (err error) {
 			dirCtx := filter.SetUseFilter(ctx, f.Features().FilterAware && !includeAll) // make filter-aware backends constrain List
+			if refuseHeld {
+				dirCtx = fs.WithUploadAdmissionDiscovery(dirCtx, m.Fsrc, nil)
+			}
 			return list.DirSortedFn(dirCtx, f, includeAll, dir, callback, keyFn)
 		}
 	}
@@ -152,6 +184,9 @@ func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, keyFn
 		mu.Lock()
 		if !started {
 			dirCtx := filter.SetUseFilter(ctx, f.Features().FilterAware && !includeAll) // make filter-aware backends constrain List
+			if refuseHeld {
+				dirCtx = fs.WithUploadAdmissionDiscovery(dirCtx, m.Fsrc, nil)
+			}
 			dirs, dirsErr = walk.NewDirTree(dirCtx, f, m.Dir, includeAll, ci.MaxDepth)
 			started = true
 		}
@@ -408,8 +443,11 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		wg                     sync.WaitGroup
 		ci                     = fs.GetConfig(m.Ctx)
 		dstCtx, dstCancel      = context.WithCancel(m.Ctx)
+		srcFailed              = make(chan struct{}) // closed if the src directory couldn't be listed
+		dstFailed              = make(chan struct{}) // closed if the dst directory couldn't be listed
 	)
 	defer dstCancel()
+	var lookupErrors sync.Map
 
 	// List the src and dst directories
 	if !job.noSrc {
@@ -421,6 +459,9 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 				}
 				return nil
 			})
+			if srcListErr != nil {
+				close(srcFailed)
+			}
 			close(srcChan)
 		})
 	} else {
@@ -442,6 +483,9 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 			})
 			if dstCtx.Err() != nil {
 				dstListCancelled = true
+			}
+			if dstListErr != nil && !errors.Is(dstListErr, fs.ErrorDirNotFound) {
+				close(dstFailed)
 			}
 			close(dstChan)
 		})
@@ -491,9 +535,18 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 						t.dstMatch <- nil
 						continue
 					}
-					dst, err := m.Fdst.NewObject(m.Ctx, path.Join(job.dstRemote, leaf))
+					discoveryCtx := m.Ctx
+					if !m.AllowHeld {
+						sourceRemote := t.src.Remote()
+						discoveryCtx = fs.WithUploadAdmissionDiscovery(m.Ctx, m.Fsrc, &sourceRemote)
+					}
+					dst, err := m.Fdst.NewObject(discoveryCtx, path.Join(job.dstRemote, leaf))
 					m.newObjectSem.Release(1)
 					if err != nil {
+						missing := errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorIsDir)
+						if !missing || fs.IsUploadAdmissionError(err) {
+							lookupErrors.Store(t.src.Remote(), err)
+						}
 						dst = nil
 					}
 					t.dstMatch <- dst
@@ -525,6 +578,20 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 
 	// Work out what to do and do it
 	err := m.matchListings(srcChan, dstChan, dstCancel, func(src fs.DirEntry) {
+		if _, failed := lookupErrors.Load(src.Remote()); failed {
+			return
+		}
+		select {
+		case <-dstFailed:
+			// It isn't known what is in the dst directory, so
+			// sending this could replace something newer
+			return
+		default:
+		}
+		if err := m.unreadableDst(job.dstRemote, src); err != nil {
+			lookupErrors.Store(src.Remote(), err)
+			return
+		}
 		recurse := m.Callback.SrcOnly(src)
 		if recurse && job.srcDepth > 0 {
 			jobs = append(jobs, listDirJob{
@@ -535,6 +602,13 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 			})
 		}
 	}, func(dst fs.DirEntry) {
+		select {
+		case <-srcFailed:
+			// It isn't known what is in the src directory, so it
+			// isn't known that this is missing from it
+			return
+		default:
+		}
 		recurse := m.Callback.DstOnly(dst)
 		if recurse && job.dstDepth > 0 {
 			jobs = append(jobs, listDirJob{
@@ -561,6 +635,11 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 
 	// Wait for listings to complete and report errors
 	wg.Wait()
+	var lookupErrs []error
+	lookupErrors.Range(func(_, value any) bool {
+		lookupErrs = append(lookupErrs, value.(error))
+		return true
+	})
 	if srcListErr != nil {
 		if job.srcRemote != "" {
 			fs.ErrorfCtx(m.Ctx, job.srcRemote, "error reading source directory: %v", srcListErr)
@@ -570,19 +649,34 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		srcListErr = fs.CountError(m.Ctx, srcListErr)
 		return nil, srcListErr
 	}
-	if dstListCancelled {
-		// Ignore dst listing errors if we cancelled it
-	} else if dstListErr == fs.ErrorDirNotFound {
-		// Copy the stuff anyway
-	} else if dstListErr != nil {
-		if job.dstRemote != "" {
-			fs.ErrorfCtx(m.Ctx, job.dstRemote, "error reading destination directory: %v", dstListErr)
-		} else {
-			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory: %v", dstListErr)
+	if dstListCancelled || errors.Is(dstListErr, fs.ErrorDirNotFound) {
+		// Ignore the destination listing error: the listing was
+		// cancelled, or the directory does not exist so copy anyway.
+		dstListErr = nil
+	}
+	if err := joinDestinationErrors(dstListErr, lookupErrs); err != nil {
+		skipped := ""
+		if dstListErr != nil {
+			skipped = ", skipping it"
 		}
-		dstListErr = fs.CountError(m.Ctx, dstListErr)
-		return nil, dstListErr
+		if job.dstRemote != "" {
+			fs.ErrorfCtx(m.Ctx, job.dstRemote, "error reading destination directory%s: %v", skipped, err)
+		} else {
+			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory%s: %v", skipped, err)
+		}
+		err = fs.CountError(m.Ctx, err)
+		if dstListErr != nil {
+			return nil, err
+		}
+		// A failed lookup concerns one file only, so go on with the folders.
+		return jobs, err
 	}
 
 	return jobs, nil
+}
+
+// joinDestinationErrors joins the destination listing error with every
+// destination lookup error so no cause masks another.
+func joinDestinationErrors(dstListErr error, lookupErrs []error) error {
+	return errors.Join(append([]error{dstListErr}, lookupErrs...)...)
 }

@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -105,7 +106,10 @@ var _ fusefs.HandleReadDirAller = (*Dir)(nil)
 func (d *Dir) ReadDirAll(ctx context.Context) (dirents []fuse.Dirent, err error) {
 	itemsRead := -1
 	defer log.Trace(d, "")("item=%d, err=%v", &itemsRead, &err)
-	items, err := d.Dir.ReadDirAll()
+	items, err := d.Dir.ReadDirAllContext(ctx)
+	if err != nil && errors.Is(err, ctx.Err()) {
+		return nil, ctx.Err() // the library answers EINTR
+	}
 	if err != nil {
 		return nil, translateError(err)
 	}
@@ -147,6 +151,7 @@ var _ fusefs.NodeCreater = (*Dir)(nil)
 // Create makes a new file
 func (d *Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (node fusefs.Node, handle fusefs.Handle, err error) {
 	defer log.Trace(d, "name=%q", req.Name)("node=%v, handle=%v, err=%v", &node, &handle, &err)
+	resp.EntryValid = time.Duration(d.fsys.opt.AttrTimeout) // the library sets a minute
 	// translate the fuse flags to os flags
 	osFlags := int(req.Flags) | os.O_CREATE
 	file, err := d.Dir.Create(req.Name, osFlags)
@@ -159,7 +164,7 @@ func (d *Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.Cr
 	}
 	node = &File{file, d.fsys}
 	file.SetAux(d.fsys, node) // cache the FUSE node for later
-	return node, &FileHandle{fh}, err
+	return node, d.fsys.newHandle(fh, req.Flags, &resp.OpenResponse), err
 }
 
 var _ fusefs.NodeMkdirer = (*Dir)(nil)
@@ -183,20 +188,11 @@ var _ fusefs.NodeRemover = (*Dir)(nil)
 // may correspond to a file (unlink) or to a directory (rmdir).
 func (d *Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) (err error) {
 	defer log.Trace(d, "name=%q", req.Name)("err=%v", &err)
-	err = d.Dir.RemoveName(req.Name)
+	err = d.Dir.RemoveName(req.Name, req.Dir)
 	if err != nil {
 		return translateError(err)
 	}
 	return nil
-}
-
-// Invalidate a leaf in a directory
-func (d *Dir) invalidateEntry(dirNode fusefs.Node, leaf string) {
-	fs.Debugf(dirNode, "Invalidating %q", leaf)
-	err := d.fsys.server.InvalidateEntry(dirNode, leaf)
-	if err != nil {
-		fs.Debugf(dirNode, "Failed to invalidate %q: %v", leaf, err)
-	}
 }
 
 // Check interface satisfied
@@ -209,18 +205,14 @@ func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs
 	if !ok {
 		return fmt.Errorf("unknown Dir type %T", newDir)
 	}
+	// Don't invalidate the entry: the kernel has moved it and the VFS keeps the
+	// nodes. An invalidation waits in the kernel for the lock of the directory:
+	// if rclone is killed then, a request without an answer holds the lock and
+	// the process never ends.
 	err = d.Dir.Rename(req.OldName, req.NewName, destDir.Dir)
 	if err != nil {
 		return translateError(err)
 	}
-
-	// Invalidate the new directory entry so it gets re-read (in
-	// the background otherwise we cause a deadlock)
-	//
-	// See https://github.com/rclone/rclone/issues/4977 for why
-	go d.invalidateEntry(newDir, req.NewName)
-	//go d.invalidateEntry(d, req.OldName)
-
 	return nil
 }
 

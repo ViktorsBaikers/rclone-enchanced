@@ -2,6 +2,8 @@ name: "rclone"
 arch: "{{.Arch}}"
 platform: "linux"
 version: "{{.Version}}"
+# Debian packages rclone 1.75: without an epoch, apt would replace this fork 1.0.0 with it.
+epoch: 1
 section: "default"
 priority: "extra"
 provides:

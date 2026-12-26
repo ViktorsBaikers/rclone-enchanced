@@ -371,3 +371,32 @@ func TestAsyncReaderSkipBytes(t *testing.T) {
 		})
 	}
 }
+
+// hangingReader has nothing to read until it is released.
+type hangingReader struct{ release chan struct{} }
+
+func (r hangingReader) Read([]byte) (int, error) { <-r.release; return 0, io.EOF }
+func (r hangingReader) Close() error             { return nil }
+
+func TestAsyncReaderStopConcurrently(t *testing.T) {
+	for range 200 {
+		r := hangingReader{make(chan struct{})}
+		ar, err := New(context.Background(), r, 4)
+		require.NoError(t, err)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() {
+				<-start
+				if i == 0 {
+					assert.NoError(t, ar.Close())
+				} else {
+					ar.StopBuffering()
+				}
+			})
+		}
+		close(start)
+		close(r.release)
+		wg.Wait()
+	}
+}

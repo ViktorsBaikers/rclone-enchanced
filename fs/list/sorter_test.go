@@ -392,3 +392,35 @@ func BenchmarkSorterExt(t *testing.B) {
 	// Cleanup
 	ls.CleanUp()
 }
+
+// failingObjecter fails to look up the object bad
+type failingObjecter struct {
+	bad string
+}
+
+func (f failingObjecter) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	if remote == f.bad {
+		return nil, errors.New("lookup failed")
+	}
+	return mockobject.Object(remote), nil
+}
+
+// An entry which can't be looked up must not look missing between the others
+func TestSorterExtLookupError(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.ListCutoff = 1 // force ext sort on first Add
+	last := ""
+	ls, err := NewSorter(ctx, failingObjecter{bad: "0150"}, func(entries fs.DirEntries) error {
+		if len(entries) > 0 {
+			last = entries[len(entries)-1].Remote()
+		}
+		return nil
+	}, nil)
+	require.NoError(t, err)
+	defer ls.CleanUp()
+	for i := range 1000 {
+		require.NoError(t, ls.Add(fs.DirEntries{mockobject.Object(fmt.Sprintf("%04d", i))}))
+	}
+	require.ErrorContains(t, ls.Send(), "lookup failed")
+	assert.Less(t, last, "0150")
+}

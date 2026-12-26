@@ -2,9 +2,9 @@ package teldrive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/backend/teldrive/api"
@@ -89,11 +89,20 @@ func (f *Fs) restoreFile(ctx context.Context, fileID string) (*api.FileInfo, err
 	}
 	var file api.FileInfo
 	var resp *http.Response
-	err := f.pacer.Call(func() (bool, error) {
+	unknown := false
+	err := f.pacer.CallRetryAfter(ctx, func() (bool, error) {
 		var callErr error
 		resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &file)
+		unknown = unknown || outcomeUnknown(resp, callErr)
 		return shouldRetry(ctx, resp, callErr)
 	})
+	if unknown && errors.Is(err, fs.ErrorObjectNotFound) {
+		// The server restores only trashed entries, so an earlier attempt
+		// without an answer may have worked.
+		if info, infoErr := f.getFileByID(ctx, fileID); infoErr == nil && info.Status == "active" {
+			return info, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -109,19 +118,20 @@ func (f *Fs) purgeFile(ctx context.Context, fileID string) error {
 		Path:       "/api/v1/files/" + fileID + "/purge",
 		NoResponse: true,
 	}
-	return f.pacer.Call(func() (bool, error) {
-		resp, err := f.srv.Call(ctx, &opts)
-		return shouldRetry(ctx, resp, err)
-	})
+	return f.deleteOnce(ctx, &opts)
 }
 
-// listTopLevelTrash walks only the active directory tree. Trashed children of
+// listTopLevelTrash walks only the active directory tree below the root folder,
+// which the server does by itself for a whole account. Trashed children of
 // each active directory are top-level trash roots; their descendants are
 // intentionally not listed separately.
 func (f *Fs) listTopLevelTrash(ctx context.Context) ([]api.FileInfo, error) {
 	root, err := f.dirCache.RootID(ctx, false)
 	if err != nil {
 		return nil, err
+	}
+	if root == rootID {
+		return f.listFilesByParent(ctx, root, "trashed")
 	}
 	parents := []string{root}
 	seen := map[string]struct{}{root: {}}
@@ -156,34 +166,18 @@ func (f *Fs) listTopLevelTrash(ctx context.Context) ([]api.FileInfo, error) {
 }
 
 func (f *Fs) listFilesByParent(ctx context.Context, parentID, status string) ([]api.FileInfo, error) {
-	cursor := ""
+	pages := f.listPages(parentID, 200)
+	pages.parameters.Set("status", status)
 	var files []api.FileInfo
-	for {
-		parameters := url.Values{
-			"limit":  []string{"200"},
-			"status": []string{status},
-		}
-		setParentParameter(parameters, parentID)
-		if cursor != "" {
-			parameters.Set("cursor", cursor)
-		}
-		opts := rest.Opts{Method: http.MethodGet, Path: "/api/v1/files", Parameters: parameters}
-		var page api.ReadMetadataResponse
-		var resp *http.Response
-		err := f.pacer.Call(func() (bool, error) {
-			var callErr error
-			resp, callErr = f.srv.CallJSON(ctx, &opts, nil, &page)
-			return shouldRetry(ctx, resp, callErr)
-		})
-		if err != nil {
+	for more := true; more; {
+		var page []api.FileInfo
+		var err error
+		if page, more, err = pages.next(ctx); err != nil {
 			return nil, err
 		}
-		files = append(files, page.Files...)
-		if page.NextCursor == "" {
-			return files, nil
-		}
-		cursor = page.NextCursor
+		files = append(files, page...)
 	}
+	return files, nil
 }
 
 var (

@@ -22,6 +22,7 @@ features:
 - DirCacheFlush
 - DirMove
 - ListP
+- ListR
 - Move
 - OpenChunkWriter
 - PublicLink
@@ -29,6 +30,7 @@ features:
 - PutStream
 - PutUnchecked
 - ReadMimeType
+- UniqueIDs
 - WriteMimeType
 hashes:
 - teldrive

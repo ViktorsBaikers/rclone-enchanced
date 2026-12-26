@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/asyncreader"
@@ -28,12 +29,16 @@ type parallel struct {
 	nstreams  int        // number of streams to use
 	streams   []*stream  // the opened streams in offset order - the current one is first
 	closed    bool       // has Close been called?
+
+	limit atomic.Int64 // only a read may start a stream from here on, 0 for no limit
+	asked atomic.Int64 // endStream, for readers without mu
 }
 
 // stream holds the info about a single download
 type stream struct {
 	cr        *parallel       // parent reader
 	ctx       context.Context // ctx to cancel if needed
+	wait      context.Context // ctx, also ended by the end of the producer
 	cancel    func()          // cancel the stream
 	rc        io.ReadCloser   // reader that it is reading from, may be nil
 	offset    int64           // where the stream is reading from
@@ -48,12 +53,14 @@ type stream struct {
 // Start a stream reading (offset, offset+size)
 func (cr *parallel) newStream(ctx context.Context, offset, size int64) (s *stream, err error) {
 	ctx, cancel := context.WithCancel(ctx)
+	wait, finished := context.WithCancel(ctx)
 
 	// Create the stream
 	rw := multipart.NewRW()
 	s = &stream{
 		cr:     cr,
 		ctx:    ctx,
+		wait:   wait,
 		cancel: cancel,
 		offset: offset,
 		size:   size,
@@ -63,10 +70,30 @@ func (cr *parallel) newStream(ctx context.Context, offset, size int64) (s *strea
 	s.name = fmt.Sprintf("stream(%d,%d,%p)", s.offset, s.size, s)
 
 	// Start the background read into the buffer
-	go s.readFrom(ctx)
+	go func() {
+		defer finished()
+		s.readFrom(ctx)
+	}()
 
 	// Return the stream to the caller
 	return s, nil
+}
+
+// promptReader reads little at a time, as the source fills each read completely
+// and nobody sees the bytes before. It ends with the last byte of the range, not
+// with one more read for which a page would be needed.
+type promptReader struct {
+	in   io.Reader
+	left int64
+}
+
+func (r *promptReader) Read(p []byte) (n int, err error) {
+	n, err = r.in.Read(p[:min(int64(len(p)), r.left, 64*1024)])
+	r.left -= int64(n)
+	if err == nil && r.left == 0 {
+		err = io.EOF
+	}
+	return n, err
 }
 
 // read the file into the buffer
@@ -84,7 +111,7 @@ func (s *stream) readFrom(ctx context.Context) {
 	s.rc = rc
 
 	fs.Debugf(s.cr.o, "%s: readfrom started", s.name)
-	_, err = s.rw.ReadFrom(s.rc)
+	_, err = s.rw.ReadFrom(&promptReader{in: s.rc, left: s.size})
 	fs.Debugf(s.cr.o, "%s: readfrom finished (%d bytes): %v", s.name, s.rw.Size(), err)
 	s.err = err
 }
@@ -145,7 +172,7 @@ func (s *stream) waitForData(end int64) error {
 			return io.ErrUnexpectedEOF
 		default:
 		}
-		s.rw.WaitWrite(s.ctx)
+		s.rw.WaitWrite(s.wait)
 	}
 	return nil
 }
@@ -221,9 +248,15 @@ func (cr *parallel) _open() (err error) {
 	}
 
 	// Make sure cr.nstreams are running
+	limit := cr.limit.Load()
 	for i := len(cr.streams); i < cr.nstreams; i++ {
+		if i > 0 && limit > 0 && cr.endStream >= limit {
+			break
+		}
+		// End each stream on a multiple of the chunk size, as the server
+		// needs one more block for a range which starts elsewhere.
+		chunkSize := cr.chunkSize - cr.endStream%cr.chunkSize
 		// clip to length of file
-		chunkSize := cr.chunkSize
 		newEndStream := cr.endStream + chunkSize
 		if newEndStream > size {
 			chunkSize = size - cr.endStream
@@ -236,6 +269,7 @@ func (cr *parallel) _open() (err error) {
 		}
 		cr.streams = append(cr.streams, s)
 		cr.endStream = newEndStream
+		cr.asked.Store(newEndStream)
 
 		if cr.endStream >= size {
 			break
@@ -283,6 +317,11 @@ func (cr *parallel) Read(p []byte) (n int, err error) {
 	}
 
 	for n < len(p) {
+		// Only a read with nothing else to give may start a stream at the limit
+		if limit := cr.limit.Load(); n > 0 && len(cr.streams) == 0 && limit > 0 && cr.endStream >= limit {
+			return n, nil
+		}
+
 		// Make sure we have the correct number of streams open
 		err = cr._open()
 		if err != nil {
@@ -329,6 +368,18 @@ func (cr *parallel) Close() error {
 
 	// Close all the streams
 	return cr._popStreams()
+}
+
+// Limit stops the reader from starting streams at or after offset ahead of a
+// read which needs them. It may be called at any time.
+func (cr *parallel) Limit(offset int64) {
+	cr.limit.Store(max(offset, 1)) // 0 is no limit
+}
+
+// Asked returns the end of what has been asked for. It may be called at any
+// time, also while a read hangs.
+func (cr *parallel) Asked() int64 {
+	return cr.asked.Load()
 }
 
 // Seek the file - for details see io.Seeker
@@ -398,6 +449,9 @@ func (cr *parallel) Seek(offset int64, whence int) (int64, error) {
 	fs.Debugf(cr.o, "parallel chunked reader: seek the current stream to %d", streamOffset)
 	// Wait for the read to the correct part of the data
 	if err := stream.waitForData(streamOffset); err != nil {
+		// The stream still stands at the old place, a read must not go on there.
+		_ = cr._popStreams()
+		cr.endStream = cr.offset
 		return cr.offset, fmt.Errorf("parallel chunked reader: seek data unavailable: %w", err)
 	}
 	_, err := stream.rw.Seek(streamOffset, io.SeekStart)

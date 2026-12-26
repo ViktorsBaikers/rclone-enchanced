@@ -204,6 +204,21 @@ much larger latency of remote file systems.
 | newest | Pick the file / directory with the largest mtime. |
 | rand (random) | Calls **all** and then randomizes. Returns only one upstream. |
 
+### Upstreams which can't be listed
+
+If an upstream can't be listed, for example because its server is offline, the
+error is logged, the files of the other upstreams are still used and the command
+ends with a non-zero exit code. A sync from the union deletes nothing in that
+run (unless `--ignore-errors` is set) and a bisync stops. This goes on until the
+upstream answers again or is taken out of `upstreams`.
+
+An upstream folder which doesn't exist counts as empty, so its files look
+deleted. This includes the folder of a disk which isn't mounted.
+
+When copying into a union, files which are on an upstream that can't be listed
+look missing and may be written to another upstream. A folder which none of the
+other upstreams has is not written at all.
+
 ### Writeback {#writeback}
 
 The tag `:writeback` on an upstream remote can be used to make a simple cache

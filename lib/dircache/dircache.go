@@ -18,9 +18,21 @@ import (
 
 // DirCache caches paths to directory IDs and vice versa
 type DirCache struct {
-	cacheMu  sync.RWMutex // protects cache and invCache
-	cache    map[string]string
-	invCache map[string]string
+	cacheMu     sync.RWMutex // protects aliases and namespace state
+	cache       map[string]string
+	invCache    map[string]string
+	epoch       uint64
+	mountRootID string
+	rootLineage map[string]bool
+	pinRoot     bool              // immutable after construction
+	dirEpochs   map[string]uint64 // per-directory content fences, bounded
+	dirSeq      uint64            // moves on every directory or global bump
+	dirFloor    uint64            // fence of every directory absent from dirEpochs
+	whole       bool              // every directory below the pinned root has an alias
+	outside     map[string]bool   // IDs taken for outside of the root since whole was set
+
+	findMu  sync.Mutex               // protects finding - leaf lock
+	finding map[string]chan struct{} // paths being looked up with pinRoot, closed afterwards
 
 	mu           sync.Mutex // protects the below
 	fs           DirCacher  // Interface to find and make directories
@@ -61,6 +73,288 @@ func New(root string, trueRootID string, fs DirCacher) *DirCache {
 	d.Flush()
 	d.ResetRoot()
 	return d
+}
+
+// NewPinned keeps the first resolved mount root and enables namespace fencing.
+func NewPinned(root, trueRootID string, fs DirCacher) *DirCache {
+	dc := New(root, trueRootID, fs)
+	dc.pinRoot = true
+	return dc
+}
+
+// ErrNamespaceChanged means an origin response crossed an invalidation barrier.
+var ErrNamespaceChanged = errors.New("directory namespace changed during lookup")
+
+// NamespaceEpoch snapshots the namespace before origin I/O.
+func (dc *DirCache) NamespaceEpoch() uint64 {
+	if !dc.pinRoot {
+		return 0
+	}
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return dc.epoch
+}
+
+// CheckNamespace rejects results obtained before the last namespace barrier.
+func (dc *DirCache) CheckNamespace(epoch uint64) error {
+	if dc.NamespaceEpoch() != epoch {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
+// dirEpochLimit bounds dirEpochs; overflow drops every entry.
+const dirEpochLimit = 4096
+
+// DirEpochMark returns a fence no directory has moved past yet: passed to
+// CheckDir it rejects any directory bumped after the mark was taken. The mark
+// itself moves on every global or directory bump.
+func (dc *DirCache) DirEpochMark() uint64 {
+	if !dc.pinRoot {
+		return 0
+	}
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return dc.dirSeq
+}
+
+// CheckDir rejects a listing of dirID taken before the last namespace barrier
+// or before the last content change of that directory. dirEpoch is the
+// DirEpochMark taken before the listing.
+func (dc *DirCache) CheckDir(globalEpoch uint64, dirID string, dirEpoch uint64) error {
+	if !dc.pinRoot {
+		return nil
+	}
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	if dc.epoch != globalEpoch || dc.dirEpochLocked(dirID) > dirEpoch {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
+// Listing identifies one listing of the directory ID at Path, for CheckListing
+// and PutListed.
+type Listing struct {
+	Path, ID string
+	mark     uint64
+}
+
+// StartListing snapshots the fences before the directory is resolved; the
+// caller sets ID once it is known.
+func (dc *DirCache) StartListing(path string) Listing {
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return Listing{Path: path, mark: dc.dirSeq}
+}
+
+// CheckListing rejects a listing whose path no longer leads to its directory,
+// or whose directory may have changed since StartListing. A change limited to
+// other directories moves NamespaceEpoch but does not reject the listing.
+func (dc *DirCache) CheckListing(l Listing) error {
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	return dc.checkListingLocked(l)
+}
+
+func (dc *DirCache) checkListingLocked(l Listing) error {
+	if id, ok := dc.cache[l.Path]; !ok || id != l.ID || dc.dirEpochLocked(l.ID) > l.mark {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
+// PutListed publishes the alias of a directory found in l if l is current.
+func (dc *DirCache) PutListed(path, id string, l Listing) error {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	if err := dc.checkListingLocked(l); err != nil {
+		return err
+	}
+	if !dc.putLocked(path, id) {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
+// BumpDir moves the content fences of dirIDs without touching aliases.
+func (dc *DirCache) BumpDir(dirIDs ...string) {
+	if !dc.pinRoot {
+		return
+	}
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	dc.bumpDirLocked(dirIDs)
+}
+
+// Directory IDs are UUIDs whose case varies between event and listing sources.
+func (dc *DirCache) dirEpochLocked(dirID string) uint64 {
+	if e, ok := dc.dirEpochs[strings.ToLower(dirID)]; ok {
+		return e
+	}
+	return dc.dirFloor
+}
+
+func (dc *DirCache) bumpDirLocked(dirIDs []string) {
+	for _, id := range dirIDs {
+		id = strings.ToLower(id)
+		if _, ok := dc.dirEpochs[id]; !ok && len(dc.dirEpochs) >= dirEpochLimit {
+			dc.dropDirEpochsLocked()
+		}
+		if dc.dirEpochs == nil {
+			dc.dirEpochs = make(map[string]uint64)
+		}
+		dc.dirSeq++
+		dc.dirEpochs[id] = dc.dirSeq
+	}
+}
+
+// dropDirEpochsLocked raises the floor so dropped fences only grow.
+func (dc *DirCache) dropDirEpochsLocked() {
+	dc.dirEpochs = nil
+	dc.dirFloor = dc.dirSeq
+}
+
+func (dc *DirCache) bumpGlobalLocked() {
+	dc.epoch++
+	dc.dirSeq++
+	dc.dropDirEpochsLocked()
+}
+
+// NamespaceView is valid only during an InvalidateNamespace resolver call.
+type NamespaceView struct {
+	dc          *DirCache
+	contentOnly *bool
+	limited     *bool
+	added       map[string]string
+}
+
+// BumpDir declares the change content-only: only the fences of dirIDs move.
+// The global epoch and aliases stay, whatever scope the resolver returns.
+func (v NamespaceView) BumpDir(dirIDs ...string) {
+	if !v.dc.pinRoot {
+		return
+	}
+	*v.contentOnly = true
+	v.dc.bumpDirLocked(dirIDs)
+}
+
+// LimitTo declares that only the listings of dirIDs change and that the scope
+// returned by the resolver names every alias that may be stale.
+func (v NamespaceView) LimitTo(dirIDs ...string) {
+	*v.limited = true
+	v.dc.bumpDirLocked(dirIDs)
+}
+
+// PutNew publishes the alias of a directory that the change created, after the
+// aliases in its scope were dropped. It has no effect if the scope is All or
+// path is the root.
+func (v NamespaceView) PutNew(path, id string) { v.added[path] = id }
+
+// RootID returns the pinned mount root, or empty if not yet resolved.
+func (v NamespaceView) RootID() string { return v.dc.mountRootID }
+
+// InRootLineage reports an identity whose mutation may affect the mount root.
+func (v NamespaceView) InRootLineage(id string) bool {
+	return id == v.dc.mountRootID || v.dc.rootLineage[id]
+}
+
+// Outside reports whether the directory id certainly is not at or below the
+// mount root.
+func (v NamespaceView) Outside(id string) bool {
+	dc := v.dc
+	if id == dc.mountRootID || dc.mountRootID == dc.trueRootID {
+		return false
+	}
+	if id == dc.trueRootID || dc.rootLineage[id] {
+		return true
+	}
+	if _, inside := dc.invCache[id]; inside || !dc.whole {
+		return false
+	}
+	if len(dc.outside) >= dirEpochLimit {
+		dc.whole = false
+		return false
+	}
+	dc.outside[id] = true
+	return true
+}
+
+// NotWhole notes that directories may have come below the mount root of which
+// there is no alias.
+func (v NamespaceView) NotWhole() { v.dc.whole = false }
+
+// SetWhole notes that a listing begun at epoch gave an alias to every directory
+// below the root. Until one is lost, a directory without alias is outside.
+func (dc *DirCache) SetWhole(epoch uint64) {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	if !dc.pinRoot || dc.epoch != epoch {
+		return
+	}
+	for id := range dc.invCache {
+		if id != strings.ToLower(id) { // events have them in lower case
+			return
+		}
+	}
+	dc.whole, dc.outside = true, make(map[string]bool)
+}
+
+// Path looks up an ID in the mount's current aliases.
+func (v NamespaceView) Path(id string) (string, bool) {
+	p, ok := v.dc.invCache[id]
+	return p, ok
+}
+
+// ID looks up a path in the mount's current aliases.
+func (v NamespaceView) ID(p string) (string, bool) {
+	id, ok := v.dc.cache[p]
+	return id, ok
+}
+
+// InvalidateNamespace computes and publishes a memory-only stale barrier.
+// A nil resolver invalidates all aliases except the pinned root. The resolver
+// may use only its view: origin work and downstream callbacks must run outside it.
+func (dc *DirCache) InvalidateNamespace(resolve func(NamespaceView) fs.ChangeScope) fs.ChangeScope {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	scope := fs.ChangeScope{All: true}
+	contentOnly, limited := false, false
+	added := make(map[string]string)
+	if resolve != nil {
+		scope = resolve(NamespaceView{dc, &contentOnly, &limited, added})
+	}
+	if contentOnly {
+		return scope
+	}
+	for _, id := range added {
+		if dc.whole && dc.outside[id] { // a change in it was ignored
+			scope = fs.ChangeScope{All: true}
+		}
+	}
+	if scope.All {
+		dc.whole = false
+		dc.bumpGlobalLocked()
+		id := dc.mountRootID
+		if id == "" {
+			id = dc.trueRootID
+		}
+		dc.cache = map[string]string{"": id}
+		dc.invCache = map[string]string{id: ""}
+	} else if len(scope.Parents) != 0 || len(scope.Subtrees) != 0 {
+		if limited {
+			dc.epoch++
+		} else {
+			dc.bumpGlobalLocked()
+		}
+		for _, subtree := range scope.Subtrees {
+			dc.flushDirLocked(subtree)
+		}
+		for path, id := range added {
+			dc.putLocked(path, id)
+		}
+	}
+	return scope
 }
 
 // String returns the directory cache in string form for debugging
@@ -113,9 +407,35 @@ func (dc *DirCache) GetInv(id string) (path string, ok bool) {
 // Put a (path, directory ID) pair into the cache
 func (dc *DirCache) Put(path, id string) {
 	dc.cacheMu.Lock()
+	dc.putLocked(path, id)
+	dc.cacheMu.Unlock()
+}
+
+// PutAtEpoch publishes an alias only if the origin result is still current.
+func (dc *DirCache) PutAtEpoch(path, id string, epoch uint64) error {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	if dc.epoch != epoch || !dc.putLocked(path, id) {
+		return ErrNamespaceChanged
+	}
+	return nil
+}
+
+func (dc *DirCache) putLocked(path, id string) bool {
+	if dc.pinRoot {
+		if dc.mountRootID != "" && (path == "") != (id == dc.mountRootID) {
+			return false
+		}
+		if oldPath, ok := dc.invCache[id]; ok && oldPath != path {
+			dc.flushDirLocked(oldPath)
+		}
+		if oldID, ok := dc.cache[path]; ok && oldID != id {
+			dc.flushDirLocked(path)
+		}
+	}
 	dc.cache[path] = id
 	dc.invCache[id] = path
-	dc.cacheMu.Unlock()
+	return true
 }
 
 // Flush the cache of all data
@@ -123,6 +443,10 @@ func (dc *DirCache) Flush() {
 	dc.cacheMu.Lock()
 	dc.cache = make(map[string]string)
 	dc.invCache = make(map[string]string)
+	dc.whole = false
+	if dc.pinRoot {
+		dc.dropDirEpochsLocked()
+	}
 	dc.cacheMu.Unlock()
 }
 
@@ -135,6 +459,9 @@ func (dc *DirCache) Flush() {
 // backends use "0" as a root ID, but it has a real ID which is needed
 // for some operations.
 func (dc *DirCache) SetRootIDAlias(rootID string) {
+	if dc.pinRoot {
+		return
+	}
 	// No locking as this is called from FindLeaf
 	dc.rootID = rootID
 	dc.Put("", dc.rootID)
@@ -143,17 +470,81 @@ func (dc *DirCache) SetRootIDAlias(rootID string) {
 // FlushDir flushes the map of all data starting with the path
 // dir.
 //
-// If dir is empty string then this is equivalent to calling ResetRoot
+// If dir is empty string then this is equivalent to calling ResetRoot.
+// Otherwise, with a pinned root, only the listings of dir, of what is below it
+// and of its parent become stale.
 func (dc *DirCache) FlushDir(dir string) {
 	if dir == "" {
 		dc.ResetRoot()
 		return
 	}
 	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	dc.flushFencedLocked(dir)
+}
+
+// FlushKnownDir is FlushDir for a dir found to be missing: with no alias at or
+// below it there is nothing stale, and no listing is disturbed.
+func (dc *DirCache) FlushKnownDir(dir string) {
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	for known := range dc.cache {
+		if known == dir || strings.HasPrefix(known, dir+"/") {
+			dc.flushFencedLocked(dir)
+			return
+		}
+	}
+}
+
+func (dc *DirCache) flushFencedLocked(dir string) {
+	if dc.pinRoot {
+		parent, _ := SplitPath(dir)
+		if id, ok := dc.cache[parent]; ok {
+			dc.epoch++
+			dc.bumpDirLocked([]string{id})
+		} else {
+			dc.bumpGlobalLocked()
+		}
+	}
+	dc.flushDirLocked(dir)
+}
+
+// ForgetPath drops every alias at or below p, a path from the true root. If p
+// is the cache's root or one of its parents the root is resolved again on next
+// use, even when it is pinned. It must not be called from a DirCacher method.
+func (dc *DirCache) ForgetPath(p string) {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	aboveRoot := dc.root == p || strings.HasPrefix(dc.root, p+"/")
+	// Before the root is found the aliases are relative to the true root.
+	if !aboveRoot && dc.foundRoot && dc.root != "" {
+		var inside bool
+		if p, inside = strings.CutPrefix(p, dc.root+"/"); !inside {
+			return
+		}
+	}
+	if dc.pinRoot {
+		dc.bumpGlobalLocked()
+	}
+	if !aboveRoot {
+		dc.flushDirLocked(p)
+		return
+	}
+	dc.foundRoot = false
+	dc.rootID, dc.rootParentID = dc.trueRootID, ""
+	dc.mountRootID, dc.rootLineage, dc.whole = "", nil, false
+	dc.cache = map[string]string{"": dc.trueRootID}
+	dc.invCache = map[string]string{dc.trueRootID: ""}
+}
+
+func (dc *DirCache) flushDirLocked(dir string) {
 
 	// Delete the root dir
 	ID, ok := dc.cache[dir]
 	if ok {
+		dc.whole = false
 		delete(dc.cache, dir)
 		delete(dc.invCache, ID)
 	}
@@ -162,12 +553,11 @@ func (dc *DirCache) FlushDir(dir string) {
 	dir += "/"
 	for key, ID := range dc.cache {
 		if strings.HasPrefix(key, dir) {
+			dc.whole = false
 			delete(dc.cache, key)
 			delete(dc.invCache, ID)
 		}
 	}
-
-	dc.cacheMu.Unlock()
 }
 
 // SplitPath splits a path into directory, leaf
@@ -196,35 +586,96 @@ func SplitPath(path string) (directory, leaf string) {
 //
 // It will call FindRoot if it hasn't been called already
 func (dc *DirCache) FindDir(ctx context.Context, path string, create bool) (pathID string, err error) {
+	epoch := dc.NamespaceEpoch()
 	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	err = dc._findRoot(ctx, create)
+	err = dc._findRoot(ctx, create, epoch)
+	rootID := dc.rootID
 	if err != nil {
+		dc.mu.Unlock()
 		return "", err
 	}
-	return dc._findDir(ctx, path, create)
+	if dc.pinRoot {
+		// The epoch refuses a lookup crossed by a change of the root, so one
+		// slow folder need not hold up the lookups of all others.
+		dc.mu.Unlock()
+	} else {
+		defer dc.mu.Unlock()
+	}
+	return dc.findDir(ctx, rootID, path, create, epoch)
 }
 
-// Unlocked findDir
+// lookupPath begins the lookup of path, one at a time. Call done after it.
+func (dc *DirCache) lookupPath(ctx context.Context, path string) (done func(), err error) {
+	for {
+		dc.findMu.Lock()
+		busy, ok := dc.finding[path]
+		if !ok {
+			busy = make(chan struct{})
+			if dc.finding == nil {
+				dc.finding = make(map[string]chan struct{})
+			}
+			dc.finding[path] = busy
+		}
+		dc.findMu.Unlock()
+		if !ok {
+			return func() {
+				dc.findMu.Lock()
+				delete(dc.finding, path)
+				dc.findMu.Unlock()
+				close(busy)
+			}, nil
+		}
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// getAtEpoch returns the cached ID of path unless the namespace has changed.
+func (dc *DirCache) getAtEpoch(path string, epoch uint64) (pathID string, ok bool, err error) {
+	dc.cacheMu.RLock()
+	defer dc.cacheMu.RUnlock()
+	if dc.epoch != epoch {
+		return "", false, ErrNamespaceChanged
+	}
+	pathID, ok = dc.cache[path]
+	return pathID, ok, nil
+}
+
+// findDir is FindDir below the root rootID, which was found.
 //
-// Call with a lock on mu
-func (dc *DirCache) _findDir(ctx context.Context, path string, create bool) (pathID string, err error) {
+// Call with a lock on mu unless pinRoot is set.
+func (dc *DirCache) findDir(ctx context.Context, rootID, path string, create bool, epoch uint64) (pathID string, err error) {
 	// If it is the root, then return it
 	if path == "" {
-		return dc.rootID, nil
+		return rootID, dc.CheckNamespace(epoch)
 	}
 
 	// If it is in the cache then return it
-	pathID, ok := dc.Get(path)
-	if ok {
-		return pathID, nil
+	pathID, ok, err := dc.getAtEpoch(path, epoch)
+	if err != nil || ok {
+		return pathID, err
+	}
+	if dc.pinRoot {
+		// A lookup holds its path and waits for the parent, never the reverse.
+		done, err := dc.lookupPath(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		pathID, ok, err = dc.getAtEpoch(path, epoch)
+		if err != nil || ok {
+			return pathID, err
+		}
 	}
 
 	// Split the path into directory, leaf
 	directory, leaf := SplitPath(path)
 
 	// Recurse and find pathID for parent directory
-	parentPathID, err := dc._findDir(ctx, directory, create)
+	parentPathID, err := dc.findDir(ctx, rootID, directory, create, epoch)
 	if err != nil {
 		return "", err
 
@@ -233,6 +684,9 @@ func (dc *DirCache) _findDir(ctx context.Context, path string, create bool) (pat
 	// Find the leaf in parentPathID
 	pathID, found, err := dc.fs.FindLeaf(ctx, parentPathID, leaf)
 	if err != nil {
+		return "", err
+	}
+	if err := dc.CheckNamespace(epoch); err != nil {
 		return "", err
 	}
 
@@ -248,10 +702,9 @@ func (dc *DirCache) _findDir(ctx context.Context, path string, create bool) (pat
 		}
 	}
 
-	// Store the leaf directory in the cache
-	dc.Put(path, pathID)
-
-	// fmt.Println("Dir", path, "is", pathID)
+	if err := dc.PutAtEpoch(path, pathID, epoch); err != nil {
+		return "", err
+	}
 	return pathID, nil
 }
 
@@ -286,9 +739,10 @@ func (dc *DirCache) FindPath(ctx context.Context, path string, create bool) (lea
 //
 // If create is set it will make the directory if not found
 func (dc *DirCache) FindRoot(ctx context.Context, create bool) error {
+	epoch := dc.NamespaceEpoch()
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	return dc._findRoot(ctx, create)
+	return dc._findRoot(ctx, create, epoch)
 }
 
 // _findRoot finds the root directory if not already found
@@ -298,13 +752,21 @@ func (dc *DirCache) FindRoot(ctx context.Context, create bool) error {
 // If create is set it will make the directory if not found.
 //
 // Call with mu held
-func (dc *DirCache) _findRoot(ctx context.Context, create bool) error {
+func (dc *DirCache) _findRoot(ctx context.Context, create bool, epoch uint64) error {
 	if dc.foundRoot {
-		return nil
+		return dc.CheckNamespace(epoch)
 	}
-	rootID, err := dc._findDir(ctx, dc.root, create)
+	if create {
+		dc.forgetAboveRoot()
+	}
+	rootID, err := dc.findDir(ctx, dc.rootID, dc.root, create, epoch)
 	if err != nil {
 		return err
+	}
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	if dc.epoch != epoch {
+		return ErrNamespaceChanged
 	}
 	dc.foundRoot = true
 	dc.rootID = rootID
@@ -312,13 +774,34 @@ func (dc *DirCache) _findRoot(ctx context.Context, create bool) error {
 	// Find the parent of the root while we still have the root
 	// directory tree cached
 	rootParentPath, _ := SplitPath(dc.root)
-	dc.rootParentID, _ = dc.Get(rootParentPath)
+	dc.rootParentID = dc.cache[rootParentPath]
+	if dc.pinRoot {
+		dc.mountRootID = rootID
+		if rootParentPath != "" {
+			dc.rootLineage = make(map[string]bool)
+			for parent := rootParentPath; parent != ""; parent, _ = SplitPath(parent) {
+				dc.rootLineage[dc.cache[parent]] = true
+			}
+		}
+	}
 
 	// Reset the tree based on dc.root
-	dc.Flush()
-	// Put the root directory in
-	dc.Put("", dc.rootID)
+	dc.cache = map[string]string{"": rootID}
+	dc.invCache = map[string]string{rootID: ""}
 	return nil
+}
+
+// forgetAboveRoot drops the folders that an earlier lookup cached above a root
+// that is not found. They can have moved since, so nothing is created in them
+// before they are resolved again. Call with mu held.
+func (dc *DirCache) forgetAboveRoot() {
+	if !dc.pinRoot {
+		return
+	}
+	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	dc.cache = map[string]string{"": dc.trueRootID}
+	dc.invCache = map[string]string{dc.trueRootID: ""}
 }
 
 // FoundRoot returns whether the root directory has been found yet
@@ -332,9 +815,10 @@ func (dc *DirCache) FoundRoot() bool {
 //
 // If create is set it will make the root directory if not found
 func (dc *DirCache) RootID(ctx context.Context, create bool) (ID string, err error) {
+	epoch := dc.NamespaceEpoch()
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	err = dc._findRoot(ctx, create)
+	err = dc._findRoot(ctx, create, epoch)
 	if err != nil {
 		return "", err
 	}
@@ -345,6 +829,7 @@ func (dc *DirCache) RootID(ctx context.Context, create bool) (ID string, err err
 //
 // If create is set it will make the root parent directory if not found (but not the root)
 func (dc *DirCache) RootParentID(ctx context.Context, create bool) (ID string, err error) {
+	epoch := dc.NamespaceEpoch()
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
 	if !dc.foundRoot {
@@ -353,7 +838,10 @@ func (dc *DirCache) RootParentID(ctx context.Context, create bool) (ID string, e
 		}
 		// Find the rootParentID without creating the root
 		rootParent, _ := SplitPath(dc.root)
-		rootParentID, err := dc._findDir(ctx, rootParent, create)
+		if create {
+			dc.forgetAboveRoot()
+		}
+		rootParentID, err := dc.findDir(ctx, dc.rootID, rootParent, create, epoch)
 		if err != nil {
 			return "", err
 		}
@@ -361,12 +849,15 @@ func (dc *DirCache) RootParentID(ctx context.Context, create bool) (ID string, e
 	} else if dc.rootID == dc.trueRootID {
 		return "", errors.New("is root directory")
 	}
-	return dc.rootParentID, nil
+	return dc.rootParentID, dc.CheckNamespace(epoch)
 }
 
-// ResetRoot resets the root directory to the absolute root and clears
-// the DirCache
+// ResetRoot clears the cache and resets root discovery unless the root is pinned.
 func (dc *DirCache) ResetRoot() {
+	if dc.pinRoot {
+		dc.InvalidateNamespace(nil)
+		return
+	}
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
 	dc.foundRoot = false

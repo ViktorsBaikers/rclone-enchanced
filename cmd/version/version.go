@@ -58,24 +58,13 @@ Note: before rclone version 1.55 the os/type and os/arch lines were merged,
       and the "go/version" line was tagged as "go version".
 
 If you supply the --check flag, then it will do an online check to
-compare your version with the latest release and the latest beta.
+compare your version with the latest release of this fork.
 
 ` + "```console" + `
 $ rclone version --check
-yours:  1.42.0.6
-latest: 1.42          (released 2018-06-16)
-beta:   1.42.0.5      (released 2018-06-17)
-` + "```" + `
-
-Or
-
-` + "```console" + `
-$ rclone version --check
-yours:  1.41
-latest: 1.42          (released 2018-06-16)
-  upgrade: https://downloads.rclone.org/v1.42
-beta:   1.42.0.5      (released 2018-06-17)
-  upgrade: https://beta.rclone.org/v1.42-005-g56e1e820
+yours:  1.0.0
+latest: 1.0.1                                    (released 2026-12-27)
+  upgrade: https://github.com/ViktorsBaikers/rclone-enchanced/releases/tag/v1.0.1
 ` + "```" + `
 
 If you supply the --deps flag then rclone will print a list of all the
@@ -106,6 +95,9 @@ func stripV(s string) string {
 	}
 	return s
 }
+
+// ReleasesURL is where this fork publishes its releases
+const ReleasesURL = "https://github.com/ViktorsBaikers/rclone-enchanced/releases"
 
 // GetVersion gets the version available for download
 func GetVersion(ctx context.Context, url string) (v *semver.Version, vs string, date time.Time, err error) {
@@ -140,30 +132,16 @@ func CheckVersion(ctx context.Context) {
 	}
 	const timeFormat = "2006-01-02"
 
-	printVersion := func(what, url string) {
-		v, vs, t, err := GetVersion(ctx, url+"version.txt")
-		if err != nil {
-			fs.Errorf(nil, "Failed to get rclone %s version: %v", what, err)
-			return
-		}
-		fmt.Printf("%-8s%-40v %20s\n",
-			what+":",
-			v,
-			"(released "+t.Format(timeFormat)+")",
-		)
-		if v.Compare(*vCurrent) > 0 {
-			fmt.Printf("  upgrade: %s\n", url+vs)
-		}
-	}
 	fmt.Printf("yours:  %-13s\n", vCurrent)
-	printVersion(
-		"latest",
-		"https://downloads.rclone.org/",
-	)
-	printVersion(
-		"beta",
-		"https://beta.rclone.org/",
-	)
+	v, vs, t, err := GetVersion(ctx, ReleasesURL+"/latest/download/version.txt")
+	if err != nil {
+		fs.Errorf(nil, "Failed to get rclone latest version: %v", err)
+		return
+	}
+	fmt.Printf("%-8s%-40v %20s\n", "latest:", v, "(released "+t.Format(timeFormat)+")")
+	if v.Compare(*vCurrent) > 0 {
+		fmt.Printf("  upgrade: %s\n", ReleasesURL+"/tag/"+vs)
+	}
 	if strings.HasSuffix(fs.Version, "-DEV") {
 		fmt.Println("Your version is compiled from git so comparisons may be wrong.")
 	}

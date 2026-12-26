@@ -30,6 +30,10 @@ the directory cache expires if the backend configured does not support
 polling for changes. If the backend supports polling, changes will be
 picked up within the polling interval.
 
+If a file is replaced directly on the cloud storage while a program has it open
+for writing on the mount, programs which read it through the mount at the same
+time can get bytes of both versions, without an error.
+
 You can send a `SIGHUP` signal to rclone for it to flush all
 directory caches, regardless of how old they are.  Assuming only one
 rclone instance is running, you can reset the cache like this:
@@ -104,6 +108,12 @@ closed and if they haven't been accessed for `--vfs-write-back`
 seconds. If rclone is quit or dies with files that haven't been
 uploaded, these will be uploaded next time rclone is run with the same
 flags.
+
+A file that a program was still writing when rclone or the machine stopped is
+not uploaded, as it could replace a good version on the remote. The mount shows
+it, and each start logs an error which says how to get it uploaded: copy it
+again, or if it is complete, copy it to another name and move that over it.
+Deleting it in the mount also deletes the file with this name on the remote.
 
 If using `--vfs-cache-max-size` or `--vfs-cache-min-free-space` note
 that the cache may exceed these quotas for two reasons. Firstly
@@ -185,12 +195,30 @@ the data that has been downloaded present in them.
 This mode should support all normal file system operations and is
 otherwise identical to `--vfs-cache-mode` writes.
 
-When reading a file rclone will read `--buffer-size` plus
+When reading a file rclone will read up to `--buffer-size` plus
 `--vfs-read-ahead` bytes ahead.  The `--buffer-size` is buffered in memory
-whereas the `--vfs-read-ahead` is buffered on disk.
+whereas the `--vfs-read-ahead` is buffered on disk.  With
+`--vfs-read-chunk-streams` above 1 the streams buffer in memory, so both are
+buffered on disk. Then at least one chunk for each stream is read ahead, and a
+long read has as much again on top.
+
+The `--vfs-read-ahead` is not used at once. The read ahead grows to four times
+what has been read without a gap, so a program which only looks into a file does
+not download all of it. This holds for any number of streams, also 0 and 1. A
+pause directly after a jump therefore collects less than one after some seconds
+of reading. While another reader waits for data elsewhere in the same file, a
+place which has not been read from for 5 seconds gets no more read ahead, or for
+1 second if it has at least half of `--vfs-read-ahead` in hand.
 
 When using this mode it is recommended that `--buffer-size` is not set
 too large and `--vfs-read-ahead` is set large if required.
+
+A downloader which is not read from for `--vfs-cache-downloader-idle-time`
+(default 5s) stops, and starts again on the next read. Increase this
+if an application reads slowly, for example when streaming audio. A
+downloader gives up after `--vfs-cache-downloader-max-errors` (default 10)
+errors. A read ends with an error if no byte arrives for a minute. There is no
+minimum speed, so a source which sends a byte now and then can hold it for long.
 
 **IMPORTANT** not all file systems support sparse files. In particular
 FAT/exFAT do not. Rclone will perform very badly if the cache

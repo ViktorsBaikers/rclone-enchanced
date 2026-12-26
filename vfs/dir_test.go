@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -122,7 +126,7 @@ func TestDirMethods(t *testing.T) {
 }
 
 func TestDirForgetAll(t *testing.T) {
-	_, vfs, dir, file1 := dirCreate(t)
+	r, vfs, dir, file1 := dirCreate(t)
 
 	// Make sure / and dir are in cache
 	_, err := vfs.Stat(file1.Path)
@@ -143,9 +147,35 @@ func TestDirForgetAll(t *testing.T) {
 	assert.True(t, dir.read.IsZero())
 
 	root.ForgetAll()
-	assert.Equal(t, 0, len(root.items))
+	assert.Equal(t, 1, len(root.items)) // the folder stays, as somebody may hold it
 	assert.Equal(t, 0, len(dir.items))
 	assert.True(t, root.read.IsZero())
+	assert.True(t, dir.read.IsZero())
+
+	// The next access reads each folder again, also with an unsent file
+	ctx := context.Background()
+	r.WriteObject(ctx, "dir/gone", "gone", t1)
+	r.WriteObject(ctx, "gonedir/file", "file", t1)
+	checkListing(t, dir, []string{"file1,14,false", "gone,4,false"})
+	checkListing(t, root, []string{"dir,0,true", "gonedir,0,true"})
+	fd, err := vfs.Create("dir/unsent")
+	require.NoError(t, err)
+	_, err = fd.Write([]byte("unsent"))
+	require.NoError(t, err)
+
+	require.NoError(t, operations.Purge(ctx, r.Fremote, "gonedir"))
+	gone, err := r.Fremote.NewObject(ctx, "dir/gone")
+	require.NoError(t, err)
+	require.NoError(t, gone.Remove(ctx))
+	r.WriteObject(ctx, "dir/new", "new", t1)
+	r.WriteObject(ctx, "newdir/file", "file", t1)
+	checkListing(t, root, []string{"dir,0,true", "gonedir,0,true"})
+	assert.True(t, root.ForgetAll())
+	assert.True(t, root.read.IsZero())
+	assert.True(t, dir.read.IsZero())
+	checkListing(t, root, []string{"dir,0,true", "newdir,0,true"})
+	checkListing(t, dir, []string{"file1,14,false", "new,3,false", "unsent,6,false"})
+	require.NoError(t, fd.Close())
 }
 
 func TestDirForgetPath(t *testing.T) {
@@ -384,12 +414,11 @@ func TestDirOpen(t *testing.T) {
 func TestDirCreate(t *testing.T) {
 	_, vfs, dir, _ := dirCreate(t)
 
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
+	before := time.Now()
 	file, err := dir.Create("potato", os.O_WRONLY|os.O_CREATE)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), file.Size())
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 
 	fd, err := file.Open(os.O_WRONLY | os.O_CREATE)
 	require.NoError(t, err)
@@ -429,11 +458,10 @@ func TestDirMkdir(t *testing.T) {
 	_, err := dir.Mkdir("file1")
 	assert.Error(t, err)
 
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
+	before := time.Now()
 	sub, err := dir.Mkdir("sub")
 	assert.NoError(t, err)
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 
 	// check the vfs
 	checkListing(t, dir, []string{"file1,14,false", "sub,0,true"})
@@ -562,8 +590,8 @@ func TestDirRemoveVirtuals(t *testing.T) {
 
 	// Remove the directory's contents and then the directory, before a
 	// listing has confirmed the contents are gone.
-	require.NoError(t, dir.RemoveName("file1"))
-	require.NoError(t, root.RemoveName("dir"))
+	require.NoError(t, dir.RemoveName("file1", false))
+	require.NoError(t, root.RemoveName("dir", true))
 
 	assert.False(t, root.ForgetAll(), "root holds virtual entries after rmdir")
 
@@ -595,11 +623,17 @@ func TestDirRemoveAll(t *testing.T) {
 func TestDirRemoveName(t *testing.T) {
 	r, vfs, dir, _ := dirCreate(t)
 
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
-	err := dir.RemoveName("file1")
+	require.NoError(t, r.Fremote.Mkdir(context.Background(), "dir/sub"))
+	dir.ForgetAll()
+	require.Equal(t, ENOTDIR, dir.RemoveName("file1", true))
+	require.Equal(t, EISDIR, dir.RemoveName("sub", false))
+	checkListing(t, dir, []string{"file1,14,false", "sub,0,true"})
+	require.NoError(t, dir.RemoveName("sub", true))
+
+	before := time.Now()
+	err := dir.RemoveName("file1", false)
 	require.NoError(t, err)
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 	checkListing(t, dir, []string(nil))
 	root, err := vfs.Root()
 	require.NoError(t, err)
@@ -610,8 +644,104 @@ func TestDirRemoveName(t *testing.T) {
 
 	// read only check
 	vfs.Opt.ReadOnly = true
-	err = dir.RemoveName("potato")
+	err = dir.RemoveName("potato", false)
 	assert.Equal(t, EROFS, err)
+}
+
+// A mount goes on using a file it knows after its directory was forgotten
+func TestDirRenameAfterForget(t *testing.T) {
+	for _, rename := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rename=%v", rename), func(t *testing.T) {
+			ctx := context.Background()
+			opt := vfscommon.Opt
+			opt.CacheMode = vfscommon.CacheModeFull
+			opt.WriteBack = fs.Duration(time.Hour)
+			r, vfs := newTestVFSOpt(t, &opt)
+			if f := r.Fremote.Features(); f.DirMove == nil && f.Move == nil && f.Copy == nil {
+				t.Skip("can't rename directories")
+			}
+			r.WriteObject(ctx, "dir/file", "one", t1)
+			root, err := vfs.Root()
+			require.NoError(t, err)
+			dir, err := vfs.Stat("dir")
+			require.NoError(t, err)
+			file, err := vfs.Stat("dir/file")
+			require.NoError(t, err)
+
+			dir.(*Dir).ForgetAll()
+			if rename {
+				require.NoError(t, root.Rename("dir", "dir2", root))
+			}
+
+			require.NoError(t, file.SetModTime(t2))
+			fd, err := file.Open(os.O_WRONLY | os.O_APPEND)
+			require.NoError(t, err)
+			_, err = fd.Write([]byte("+two"))
+			require.NoError(t, err)
+			assert.Equal(t, int64(7), file.Size())
+			require.NoError(t, fd.Close())
+			assert.Equal(t, int64(7), file.Size())
+			fd, err = file.Open(os.O_RDONLY)
+			require.NoError(t, err)
+			got, err := io.ReadAll(fd)
+			assert.NoError(t, err)
+			assert.Equal(t, "one+two", string(got))
+			require.NoError(t, fd.Close())
+			node, err := vfs.Stat(file.Path())
+			require.NoError(t, err)
+			require.NoError(t, node.Remove()) // or the end waits for its upload
+		})
+	}
+}
+
+// A mount goes on using the nodes it knows below a renamed directory
+func TestDirRenameKeepsNodes(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeFull} {
+		t.Run(mode.String(), func(t *testing.T) {
+			ctx := context.Background()
+			opt := vfscommon.Opt
+			opt.CacheMode = mode
+			r, vfs := newTestVFSOpt(t, &opt)
+			if f := r.Fremote.Features(); f.DirMove == nil && f.Move == nil && f.Copy == nil {
+				t.Skip("can't rename directories")
+			}
+			r.WriteObject(ctx, "dir/file", "one", t1)
+			r.WriteObject(ctx, "dir/sub/file", "two", t1)
+			r.WriteObject(ctx, "dir/sub/other", "three", t1)
+			root, err := vfs.Root()
+			require.NoError(t, err)
+			nodes := map[string]Node{}
+			for _, name := range []string{"dir/file", "dir/sub", "dir/sub/file"} {
+				nodes[name], err = vfs.Stat(name)
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, root.Rename("dir", "dir2", root))
+
+			assert.Equal(t, "dir2/sub", nodes["dir/sub"].Path())
+			other, err := nodes["dir/sub"].(*Dir).Stat("other")
+			require.NoError(t, err)
+			assert.Equal(t, "dir2/sub/other", other.Path())
+			for name, content := range map[string]string{"dir/file": "one", "dir/sub/file": "two"} {
+				node := nodes[name]
+				require.NoError(t, node.SetModTime(t2), name)
+				fd, err := node.Open(os.O_RDONLY)
+				require.NoError(t, err, name)
+				got, err := io.ReadAll(fd)
+				assert.NoError(t, err, name)
+				assert.Equal(t, content, string(got), name)
+				require.NoError(t, fd.Close())
+				again, err := vfs.Stat("dir2" + strings.TrimPrefix(name, "dir"))
+				require.NoError(t, err)
+				assert.Same(t, node, again, name)
+				o, err := r.Fremote.NewObject(ctx, again.Path())
+				require.NoError(t, err)
+				if r.Fremote.Precision() != fs.ModTimeNotSupported {
+					fstest.AssertTimeEqualWithPrecision(t, name, t2, o.ModTime(ctx), r.Fremote.Precision())
+				}
+			}
+		})
+	}
 }
 
 func TestDirRename(t *testing.T) {
@@ -648,11 +778,10 @@ func TestDirRename(t *testing.T) {
 	dir = node.(*Dir)
 
 	// Rename a file
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
+	before := time.Now()
 	err = dir.Rename("file1", "file2", root)
 	assert.NoError(t, err)
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 	checkListing(t, root, []string{"dir2,0,true", "file2,14,false"})
 	checkListing(t, dir, []string{"file3,15,false"})
 
@@ -697,7 +826,7 @@ func TestDirRename(t *testing.T) {
 	assert.True(t, ok, "dir.parent.items should have 'dir2' key before rename")
 	_, ok = dir.parent.items["dir3"]
 	assert.False(t, ok, "dir.parent.items should not have 'dir3' key before rename")
-	dir.renameTree("dir3") // rename dir2 to dir3
+	dir.renameTree("dir3", vfs.root) // rename dir2 to dir3
 	_, ok = dir.parent.items["dir2"]
 	assert.False(t, ok, "dir.parent.items should not have 'dir2' key after rename")
 	d, ok := dir.parent.items["dir3"]
@@ -896,9 +1025,160 @@ func TestDirRenameParentEntries(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		dir.rename(root, fs.NewDir("dir2", t1))
+		dir.rename(root, fs.NewDir("dir2", t1), nil)
 	}()
 	<-done
 
 	assert.Equal(t, before, slices.Sorted(maps.Keys(root.items)))
+}
+
+// TestDirModTimeRace checks that re-reading a parent's entries doesn't
+// race with reading the modification time of a child directory.
+func TestDirModTimeRace(t *testing.T) {
+	_, _, dir, _ := dirCreate(t)
+	root := dir.parent
+	require.NotNil(t, root)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = dir.ModTime()
+			}
+		}
+	}()
+	for range 2000 {
+		entries := fs.DirEntries{fs.NewDir("dir", time.Now())}
+		root.mu.Lock()
+		err := root._readDirFromEntries(entries, nil, time.Now(), 0)
+		root.mu.Unlock()
+		require.NoError(t, err)
+	}
+	close(stop)
+	wg.Wait()
+}
+
+// featuresFs counts the calls of Features: ForgetAll makes one each time
+type featuresFs struct {
+	fs.Fs
+	calls atomic.Int64
+}
+
+func (f *featuresFs) Features() *fs.Features {
+	f.calls.Add(1)
+	return f.Fs.Features()
+}
+
+// Without a DirCacheTime the clean up of a directory which holds a new file
+// must not start over all the time
+func TestDirCacheTimeZeroNewFile(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeWrites
+	opt.WriteBack = fs.Duration(time.Second)
+	opt.DirCacheTime = 0
+	r := fstest.NewRun(t)
+	f := &featuresFs{Fs: r.Fremote}
+	vfs := New(context.Background(), f, &opt)
+	defer cleanupVFS(t, vfs)
+	require.NoError(t, vfs.MkdirAll("dir/sub", 0777))
+	require.NoError(t, vfs.WriteFile("dir/sub/file", []byte("x"), 0777))
+	before := f.calls.Load()
+	time.Sleep(200 * time.Millisecond)
+	assert.Less(t, f.calls.Load()-before, int64(50))
+}
+
+func TestDirRenameOverDir(t *testing.T) {
+	r, vfs := newTestVFS(t)
+	features := r.Fremote.Features()
+	if features.DirMove == nil && features.Move == nil && features.Copy == nil {
+		t.Skip("can't rename directories")
+	}
+	ctx := context.Background()
+	from := r.WriteObject(ctx, "from/file", "new", t1)
+	to := r.WriteObject(ctx, "to/file", "old!", t2)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+
+	assert.Equal(t, ENOTEMPTY, root.Rename("from", "to", root))
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{from, to}, []string{"from", "to"}, r.Fremote.Precision())
+
+	_, err = root.Mkdir("empty")
+	require.NoError(t, err)
+	require.NoError(t, root.Rename("from", "empty", root))
+	from.Path = "empty/file"
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{from, to}, []string{"empty", "to"}, r.Fremote.Precision())
+}
+
+// The files that wait for their upload stay visible in a directory that is
+// moved into another one, whatever happens to that one.
+func TestDirRenameKeepsUnsentFiles(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, fs.Duration(time.Hour)
+	_, vfs := newTestVFSOpt(t, &opt)
+	require.NoError(t, vfs.Mkdir("a", 0o700))
+	require.NoError(t, vfs.Mkdir("b", 0o700))
+	require.NoError(t, vfs.WriteFile("a/film", []byte("data"), 0o600))
+	require.NoError(t, vfs.Rename("a", "b/a"))
+	_, err := vfs.ReadDir("b")
+	require.NoError(t, err)
+	require.NoError(t, vfs.Rename("b", "c"))
+	_, err = vfs.Stat("c/a/film")
+	require.NoError(t, err)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	assert.True(t, root.hasVirtual())
+	require.NoError(t, vfs.Remove("c/a/film"))
+	_, err = vfs.ReadDir("c/a")
+	require.NoError(t, err)
+	root.ForgetAll()
+	assert.False(t, root.hasVirtual())
+}
+
+// Files come and go in a directory while it is moved.
+func TestDirRenameCountsVirtuals(t *testing.T) {
+	_, vfs := newTestVFS(t)
+	for _, name := range []string{"a", "b", "a/x", "a/x/sub"} {
+		require.NoError(t, vfs.Mkdir(name, 0o700))
+	}
+	node, err := vfs.Stat("a/x/sub")
+	require.NoError(t, err)
+	sub, stop := node.(*Dir), make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					sub.addVirtual(1)
+					sub.addVirtual(-1)
+				}
+			}
+		})
+	}
+	for range 1000 {
+		require.NoError(t, vfs.Rename("a/x", "b/x"))
+		require.NoError(t, vfs.Rename("b/x", "a/x"))
+	}
+	close(stop)
+	wg.Wait()
+	var count func(d *Dir) int32
+	count = func(d *Dir) int32 {
+		n := int32(len(d.virtual))
+		for _, node := range d.items {
+			if dir, ok := node.(*Dir); ok {
+				n += count(dir)
+			}
+		}
+		assert.Equal(t, n, d._virtuals.Load(), d.path)
+		return n
+	}
+	count(vfs.root)
 }

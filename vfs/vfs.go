@@ -178,19 +178,26 @@ var (
 
 // VFS represents the top level filing system
 type VFS struct {
-	f           fs.Fs
-	ctx         context.Context
-	root        *Dir
-	Opt         vfscommon.Options
-	cache       *vfscache.Cache
-	cancel      context.CancelFunc
-	cancelCache context.CancelFunc
-	usageMu     sync.Mutex
-	usageTime   time.Time
-	usage       *fs.Usage
-	pollMu      sync.Mutex
-	pollChan    chan time.Duration
-	inUse       atomic.Int32 // count of number of opens
+	virtualMu        sync.Mutex // protects the counts of virtual entries, and the parents of directories against them
+	f                fs.Fs
+	ctx              context.Context
+	root             *Dir
+	Opt              vfscommon.Options
+	cache            *vfscache.Cache
+	cancel           context.CancelFunc
+	cancelCache      context.CancelFunc
+	releaseCacheRoot func()
+	usageMu          sync.Mutex
+	usageTime        time.Time
+	usage            *fs.Usage
+	pollMu           sync.Mutex
+	pollChan         chan time.Duration
+	namespace        *dirNamespace // only for backends with scoped notifications
+	refreshing       atomic.Pointer[treeRefresh]
+	inUse            atomic.Int32 // count of number of opens
+	renames          renames      // renames under way
+
+	dirReadWait func(time.Duration) // nil sleeps for real
 }
 
 // Keep track of active VFS keyed on fs.ConfigString(f)
@@ -211,6 +218,7 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	newCtx := context.Background()
 	newCtx = fs.CopyConfig(newCtx, ctx)
 	newCtx = filter.CopyConfig(newCtx, ctx)
+	newCtx = fs.WithoutUploadAdmissionJob(newCtx) // a VFS outlives the rc job that made it
 	ctx, cancel := context.WithCancel(newCtx)
 	vfs := &VFS{
 		f:      f,
@@ -250,7 +258,12 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 
 	// Start polling function
 	features := vfs.f.Features()
-	if do := features.ChangeNotify; do != nil {
+	if do := features.ScopedChangeNotify; do != nil {
+		vfs.namespace = &dirNamespace{listed: make(map[string]uint64), resets: make(chan struct{}, 1)}
+		vfs.pollChan = make(chan time.Duration)
+		do(vfs.ctx, vfs.namespace.invalidate, vfs.pollChan)
+		vfs.pollChan <- time.Duration(vfs.Opt.PollInterval)
+	} else if do := features.ChangeNotify; do != nil {
 		vfs.pollChan = make(chan time.Duration)
 		do(vfs.ctx, vfs.root.changeNotify, vfs.pollChan)
 		vfs.pollChan <- time.Duration(vfs.Opt.PollInterval)
@@ -275,7 +288,7 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 
 	// Refresh the dircache if required
 	if vfs.Opt.Refresh {
-		go vfs.refresh()
+		go vfs.refresh(refreshPause)
 	}
 
 	// Handle supported signals
@@ -285,16 +298,6 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	vfs.SetCacheMode(vfs.Opt.CacheMode)
 
 	return vfs
-}
-
-// refresh the directory cache for all directories
-func (vfs *VFS) refresh() {
-	defer vfscommon.RecoverPanic(vfs.f, nil)
-	fs.Debugf(vfs.f, "Refreshing VFS directory cache")
-	err := vfs.root.readDirTree()
-	if err != nil {
-		fs.Errorf(vfs.f, "Error refreshing VFS directory cache: %v", err)
-	}
 }
 
 // Reload VFS cache on SIGHUP
@@ -385,6 +388,20 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
 		vfs.Opt.CacheMode = cacheMode
 		vfs.cancelCache = cancel
 		vfs.cache = cache
+		// Restart-held guarded generations must be visible and resolved before
+		// anything else serves; nothing is queued or sent before this.
+		cache.SetLocalAdd(vfs.AddLocalVirtual)
+		cache.SetLocalRemove(vfs.RemoveLocalVirtual)
+		cache.SetUploaded(vfs.setUploaded)
+		cache.SetForget(func(name string) { vfs.root.ForgetPath(name, fs.EntryObject) })
+		cache.ReconcileGuarded(vfs.ctx)
+		// Offline quarantine takes the exclusive form of this same lock, so a
+		// running client refuses separation instead of losing held bytes.
+		if release, lockErr := vfscache.HoldCacheRoot(cache.DedicatedRootOSPath()); lockErr == nil {
+			vfs.releaseCacheRoot = release
+		} else {
+			fs.Debugf(nil, "vfs cache: root lock not taken: %v", lockErr)
+		}
 	}
 }
 
@@ -393,6 +410,15 @@ func (vfs *VFS) shutdownCache() {
 	if vfs.cancelCache != nil {
 		vfs.cancelCache()
 		vfs.cancelCache = nil
+		// Background reconciliations and syncs end with the cache context;
+		// none may write after the cache root is released.
+		if vfs.cache != nil {
+			vfs.cache.Wait()
+		}
+	}
+	if vfs.releaseCacheRoot != nil {
+		vfs.releaseCacheRoot()
+		vfs.releaseCacheRoot = nil
 	}
 }
 
@@ -612,6 +638,16 @@ func (vfs *VFS) OpenFile(name string, flags int, perm os.FileMode) (fd Handle, e
 		return nil, EINVAL
 	}
 
+	for range 10 {
+		fd, err = vfs.openFile(name, flags)
+		if err != ESTALE { // the file was replaced after the lookup
+			break
+		}
+	}
+	return fd, err
+}
+
+func (vfs *VFS) openFile(name string, flags int) (fd Handle, err error) {
 	node, err := vfs.Stat(name)
 	if err != nil {
 		if err != ENOENT || flags&os.O_CREATE == 0 {
@@ -687,6 +723,9 @@ func fillInMissingSizes(total, used, free, unknownFree int64) (newTotal, newUsed
 	// used is now defined
 	if free < 0 {
 		free = total - used
+		if free < 0 {
+			free = 0
+		}
 	}
 	return total, used, free
 }
@@ -937,16 +976,104 @@ func (vfs *VFS) AddVirtual(remote string, size int64, isDir bool) (err error) {
 	var parent, leaf string
 	if vfs.f.Features().CanHaveEmptyDirectories {
 		dir, leaf, err = vfs.StatParent(remote)
-	} else {
+	}
+	if dir == nil && (err == nil || err == ENOENT) {
 		// Create parent of virtual directory since backend can't have empty directories
+		// or it has gone, and the file in the cache would not show
 		parent, leaf = path.Split(remote)
+		gone := err != nil
 		dir, err = vfs.mkdirAll(parent, os.FileMode(vfs.Opt.DirPerms))
+		if gone && err == nil {
+			fs.Logf(remote, "the folder %q was not on the remote any more, so it was made again for this file", path.Dir(remote))
+		}
 	}
 	if err != nil {
 		return err
 	}
 	dir.AddVirtual(leaf, size, isDir)
 	return nil
+}
+
+// setUploaded gives the object of an uploaded file to its directory entry, if
+// there is one that does not have it. A later listing brings it otherwise.
+func (vfs *VFS) setUploaded(name string, o fs.Object) {
+	leaf := name
+	if vfs.Opt.Links {
+		leaf = strings.TrimSuffix(name, fs.LinkSuffix)
+	}
+	if f, ok := vfs.root.cachedNode(leaf).(*File); ok && f.CachePath() == name && f.getObject() != o {
+		f.setObject(o)
+	}
+}
+
+// AddLocalVirtual publishes a local-only entry for a held guarded generation.
+//
+// It never lists, creates or follows anything on the remote: a vanished or
+// file-valued ancestor becomes a local overlay directory instead. The
+// directory stays stale, so its listing is never reported as a success.
+func (vfs *VFS) AddLocalVirtual(remote string, size int64) error {
+	remote = strings.Trim(remote, "/")
+	if remote == "" {
+		return nil
+	}
+	segments := strings.Split(remote, "/")
+	dir := vfs.root
+	for i, leaf := range segments {
+		dir.mu.Lock()
+		if i == len(segments)-1 {
+			if file, ok := dir.items[leaf].(*File); ok {
+				file.setSize(size)
+				dir._addLocalNode(leaf, file)
+				dir.mu.Unlock()
+				return nil
+			}
+			file := newFile(dir, dir.path, nil, leaf)
+			file.setSize(size)
+			dir._addLocalNode(leaf, file)
+			dir.mu.Unlock()
+			return nil
+		}
+		child, ok := dir.items[leaf].(*Dir)
+		if !ok {
+			child = newDir(vfs, vfs.f, dir, fs.NewDir(path.Join(dir.path, leaf), time.Now()))
+			dir._addLocalNode(leaf, child)
+		} else {
+			if dir.local == nil {
+				dir.local = make(map[string]struct{})
+			}
+			dir.local[leaf] = struct{}{}
+		}
+		dir.mu.Unlock()
+		dir = child
+	}
+	return nil
+}
+
+// RemoveLocalVirtual drops the local-only file entry at remote, which an
+// adopted guarded generation no longer needs, and makes its directory stale so
+// the next listing binds the authoritative object.
+func (vfs *VFS) RemoveLocalVirtual(remote string) {
+	segments := strings.Split(strings.Trim(remote, "/"), "/")
+	dir := vfs.root
+	for _, leaf := range segments[:len(segments)-1] {
+		dir.mu.Lock()
+		child, ok := dir.items[leaf].(*Dir)
+		dir.mu.Unlock()
+		if !ok {
+			return
+		}
+		dir = child
+	}
+	leaf := segments[len(segments)-1]
+	dir.mu.Lock()
+	defer dir.mu.Unlock()
+	if _, ok := dir.local[leaf]; !ok {
+		return
+	}
+	delete(dir.local, leaf)
+	dir._deleteVirtual(leaf)
+	delete(dir.items, leaf)
+	dir._expire()
 }
 
 // Readlink returns the destination of the named symbolic link.
@@ -980,14 +1107,14 @@ func (vfs *VFS) Readlink(name string) (s string, err error) {
 // On Windows, a symlink to a non-existent oldname creates a file symlink;
 // if oldname is later created as a directory the symlink will not work.
 // It returns the node created
-func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
+func (vfs *VFS) CreateSymlink(oldname, newname string) (node Node, err error) {
 	if !vfs.Opt.Links {
 		fs.Errorf(newname, "symlinks not supported without the --links flag")
 		return nil, ENOSYS
 	}
 
 	// Destination can't exist
-	_, err := vfs.Stat(newname)
+	_, err = vfs.Stat(newname)
 	if err == nil {
 		return nil, EEXIST
 	} else if err != ENOENT {
@@ -1019,6 +1146,9 @@ func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
 
 	// Write the symlink data
 	_, err = fh.Write([]byte(strings.ReplaceAll(oldname, "\\", "/")))
+	if err != nil {
+		return nil, err
+	}
 
 	return file, nil
 }

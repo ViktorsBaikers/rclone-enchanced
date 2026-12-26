@@ -380,18 +380,37 @@ func CommonHash(ctx context.Context, fa, fb fs.Info) (hash.Type, *fs.HashesOptio
 // SameObject returns true if src and dst could be pointing to the
 // same object.
 func SameObject(src, dst fs.Object) bool {
+	return samePath(src, dst) || sameUniqueID(src, dst)
+}
+
+// sameUniqueID returns true if src and dst are two paths of one remote and
+// their base objects are one file, because the base backend sets UniqueIDs.
+// One of the paths is stale and deleting either deletes the only copy.
+func sameUniqueID(src, dst fs.Object) bool {
+	if !SameConfig(src.Fs(), dst.Fs()) {
+		return false
+	}
+	src, dst = fs.UnWrapObject(src), fs.UnWrapObject(dst)
+	return SameConfig(src.Fs(), dst.Fs()) && src.Fs().Features().UniqueIDs && sameID(src, dst)
+}
+
+// sameID returns true if src and dst both have the same known ID.
+func sameID(src, dst fs.Object) bool {
+	doSrcID, srcIDOK := src.(fs.IDer)
+	doDstID, dstIDOK := dst.(fs.IDer)
+	if !srcIDOK || !dstIDOK {
+		return false
+	}
+	srcID := doSrcID.ID()
+	return srcID != "" && srcID == doDstID.ID()
+}
+
+// samePath is SameObject without the check for UniqueIDs.
+func samePath(src, dst fs.Object) bool {
 	srcFs, dstFs := src.Fs(), dst.Fs()
 	if !SameConfig(srcFs, dstFs) {
 		// If same remote type then check ID of objects if available
-		doSrcID, srcIDOK := src.(fs.IDer)
-		doDstID, dstIDOK := dst.(fs.IDer)
-		if srcIDOK && dstIDOK && SameRemoteType(srcFs, dstFs) {
-			srcID, dstID := doSrcID.ID(), doDstID.ID()
-			if srcID != "" && srcID == dstID {
-				return true
-			}
-		}
-		return false
+		return SameRemoteType(srcFs, dstFs) && sameID(src, dst)
 	}
 	srcPath := path.Join(srcFs.Root(), src.Remote())
 	dstPath := path.Join(dstFs.Root(), dst.Remote())
@@ -433,8 +452,58 @@ func MoveTransfer(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string,
 	return move(ctx, fdst, dst, remote, src, true)
 }
 
+// CheckUploadAdmission guards original intent, not temporary or comparison transport.
+func CheckUploadAdmission(ctx context.Context, fdst fs.Fs, source fs.Object, destinationRemote string) error {
+	return checkUploadAdmission(ctx, fdst, source, destinationRemote, nil)
+}
+
+func checkUploadAdmission(ctx context.Context, fdst fs.Fs, source fs.Object, destinationRemote string, copyErr error) error {
+	if fs.IsUploadAdmissionError(copyErr) {
+		return copyErr
+	}
+	if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+		primary, usable := intent.Destination.(fs.Fs)
+		if !usable || intent.Source == nil {
+			return &fs.UploadAdmissionError{Err: errors.Join(copyErr, errors.New("original upload admission identity is unavailable"))}
+		}
+		fdst, source, destinationRemote = primary, intent.Source, intent.DestinationRemote
+	}
+	checker, ok := fdst.(fs.UploadAdmissionChecker)
+	if !ok {
+		return copyErr
+	}
+	admitted, reconcileErr := checker.CheckUploadAdmission(ctx, source, destinationRemote)
+	if reconcileErr != nil || (copyErr != nil && admitted) {
+		return &fs.UploadAdmissionError{Err: errors.Join(copyErr, reconcileErr)}
+	}
+	return copyErr
+}
+
+// ErrorNotVerified is returned instead of deleting the source of a move
+var ErrorNotVerified = errors.New("not removing source file: its upload did not finish and the destination has a newer file that was not verified: check the file at the destination" + fs.MoveAdvice)
+
+// UnverifiedMove reports whether an upload of src to remote started in this
+// command and did not succeed, so equal size and time do not prove that dst is
+// src. If replace is set, upload src again; otherwise a flag protects dst.
+func UnverifiedMove(ctx context.Context, fdst fs.Fs, dst, src fs.Object, remote string) (unverified, replace bool) {
+	f, ok := fdst.(interface {
+		UnfinishedUpload(ctx context.Context, source fs.Object, destinationRemote string) bool
+	})
+	if !ok || !f.UnfinishedUpload(ctx, src, remote) {
+		return false, false
+	}
+	ci := fs.GetConfig(ctx)
+	return true, !ci.IgnoreExisting && !(ci.UpdateOlder && dst != nil && dst.ModTime(ctx).After(src.ModTime(ctx)))
+}
+
 // move - see Move for help
 func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.Object, isTransfer bool) (newDst fs.Object, err error) {
+	if _, inherited := fs.UploadAdmissionIntentFromContext(ctx); !inherited {
+		ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: src, Destination: fdst, DestinationRemote: remote})
+	}
+	if err := CheckUploadAdmission(ctx, fdst, src, remote); err != nil {
+		return nil, err
+	}
 	origRemote := remote // avoid double-transform on fallback to copy
 	remote = transform.Path(ctx, remote, false)
 	if fs.FullPath(src) == fspath.JoinRootPath(fs.ConfigString(fdst), remote) {
@@ -471,13 +540,16 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 	if doMove := fdst.Features().Move; doMove != nil && (SameConfig(src.Fs(), fdst) || (SameRemoteType(src.Fs(), fdst) && (fdst.Features().ServerSideAcrossConfigs || ci.ServerSideAcrossConfigs))) {
 		// Delete destination if it exists and is not the same file as src (could be same file while seemingly different if the remote is case insensitive)
 		if dst != nil {
-			remote = transform.Path(ctx, dst.Remote(), false)
+			if !transform.Transforming(ctx) {
+				remote = dst.Remote()
+			}
 			if !SameObject(src, dst) {
 				err = DeleteFile(ctx, dst)
 				if err != nil {
 					return newDst, err
 				}
 			} else if src.Remote() == remote {
+				fs.LogfCtx(ctx, src, "Not moving file as it is the same file as the destination")
 				return newDst, nil
 			} else if needsMoveCaseInsensitive(fdst, fdst, remote, src.Remote(), false) {
 				doMove = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
@@ -493,6 +565,9 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 		in := tr.Account(ctx, nil) // account the transfer
 		in.ServerSideTransferStart()
 		newDst, err = doMove(ctx, src, remote)
+		if err != nil {
+			err = checkUploadAdmission(ctx, fdst, src, origRemote, err)
+		}
 		switch err {
 		case nil:
 			if newDst != nil && src.String() != newDst.String() {
@@ -516,6 +591,11 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 	// Move not found or didn't work so copy dst <- src
 	if SameConfig(src.Fs(), fdst) && needsMoveCaseInsensitive(fdst, fdst, remote, src.Remote(), false) {
 		return MoveCaseInsensitive(ctx, fdst, fdst, origRemote, src.Remote(), false, src)
+	}
+	if dst != nil && sameUniqueID(src, dst) {
+		// Deleting the source would delete the destination
+		fs.LogfCtx(ctx, src, "Not removing source file as it is the same file as the destination")
+		return dst, nil
 	}
 	if origRemote != remote {
 		dst = nil
@@ -776,6 +856,9 @@ func Retry(ctx context.Context, o any, maxTries int, fn func() error) (err error
 		if fserrors.ContextError(ctx, &err) {
 			break
 		}
+		if fserrors.IsFatalError(err) || fserrors.IsNoRetryError(err) || fserrors.IsNoLowLevelRetryError(err) {
+			break
+		}
 		// Retry if err returned a retry error
 		if fserrors.IsRetryError(err) || fserrors.ShouldRetry(err) {
 			fs.DebugfCtx(ctx, o, "Received error: %v - low level retry %d/%d", err, tries, maxTries)
@@ -923,10 +1006,7 @@ func ListLong(ctx context.Context, f fs.Fs, w io.Writer) error {
 // HashSum returns the human-readable hash for ht passed in.  This may
 // be UNSUPPORTED or ERROR. If it isn't returning a valid hash it will
 // return an error.
-func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag bool, o fs.Object) (string, error) {
-	var sum string
-	var err error
-
+func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag bool, o fs.Object) (sum string, err error) {
 	// If downloadFlag is true, download and hash the file.
 	// If downloadFlag is false, call o.Hash asking the remote for the hash
 	if downloadFlag {
@@ -935,6 +1015,8 @@ func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag
 
 		tr := accounting.Stats(ctx).NewTransfer(o, nil)
 		defer func() {
+			// Mark the returned error as counted so that callers don't count it again
+			err = fs.CountError(ctx, err)
 			tr.Done(ctx, err)
 		}()
 
@@ -1503,6 +1585,24 @@ func rcatSrc(ctx context.Context, fdst fs.Fs, dstFileName string, in io.ReadClos
 		sums := getSums()
 		size := int64(readCounter.BytesRead())
 		objInfo := object.NewStaticObjectInfo(dstFileName, modTime, size, false, sums, fsrc).WithMetadata(meta)
+		owner := fs.Info(fdst)
+		if intent, ok := fs.UploadAdmissionIntentFromContext(ctx); ok {
+			owner = intent.Destination
+		}
+		if _, aware := owner.(fs.UploadAdmissionChecker); aware {
+			_, durable := fs.UploadAdmissionStoreFromContext(ctx)
+			_, _, transient := fs.UploadAdmissionTransientScopeFromContext(ctx)
+			job := false
+			if cache.JobGetJobID != nil {
+				_, job = cache.JobGetJobID(fs.UploadAdmissionJobContext(ctx))
+			}
+			command := !fs.IsRCRequest(ctx) && fs.GetConfig(ctx).CommandRunID != 0
+			if !durable && !job && !command && !transient {
+				var release context.CancelFunc
+				ctx, release = fs.WithUploadAdmissionTransientScope(ctx)
+				defer release()
+			}
+		}
 		err = Retry(ctx, objInfo, ci.LowLevelRetries, func() error {
 			_, err = rs.Seek(0, io.SeekStart)
 			if err != nil {
@@ -1661,7 +1761,10 @@ func GetCompareDest(ctx context.Context) (CompareDest []fs.Fs, err error) {
 // be copied
 //
 // Returns True if src is in --compare-dest
-func compareDest(ctx context.Context, dst, src fs.Object, CompareDest fs.Fs) (NoNeedTransfer bool, err error) {
+func compareDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CompareDest fs.Fs, destinationRemote string) (NoNeedTransfer bool, err error) {
+	if err := CheckUploadAdmission(ctx, fdst, src, destinationRemote); err != nil {
+		return false, err
+	}
 	var remote string
 	if dst == nil {
 		remote = src.Remote()
@@ -1709,7 +1812,10 @@ func GetCopyDest(ctx context.Context, fdst fs.Fs) (CopyDest []fs.Fs, err error) 
 // be copied
 //
 // Returns True if src was copied from --copy-dest
-func copyDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CopyDest, backupDir fs.Fs) (NoNeedTransfer bool, err error) {
+func copyDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CopyDest, backupDir fs.Fs, destinationRemote string) (NoNeedTransfer bool, err error) {
+	if err := CheckUploadAdmission(ctx, fdst, src, destinationRemote); err != nil {
+		return false, err
+	}
 	var remote string
 	if dst == nil {
 		remote = src.Remote()
@@ -1733,6 +1839,9 @@ func copyDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CopyDest, bac
 			if dst != nil && fs.GetConfig(ctx).Immutable {
 				return false, nil
 			}
+			if _, inherited := fs.UploadAdmissionIntentFromContext(ctx); !inherited {
+				ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: src, Destination: fdst, DestinationRemote: destinationRemote})
+			}
 			if dst != nil && backupDir != nil {
 				err = MoveBackupDir(ctx, backupDir, dst)
 				if err != nil {
@@ -1741,8 +1850,11 @@ func copyDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CopyDest, bac
 				// If successful zero out the dstObj as it is no longer there
 				dst = nil
 			}
-			_, err := Copy(ctx, fdst, dst, remote, CopyDestFile)
+			_, err := Copy(ctx, fdst, dst, destinationRemote, CopyDestFile)
 			if err != nil {
+				if admissionErr := checkUploadAdmission(ctx, fdst, src, destinationRemote, err); fs.IsUploadAdmissionError(admissionErr) {
+					return false, admissionErr
+				}
 				fs.ErrorfCtx(ctx, src, "Destination found in --copy-dest, error copying")
 				return false, nil
 			}
@@ -1760,18 +1872,21 @@ func copyDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CopyDest, bac
 // does not need to be copied
 //
 // Returns True if src does not need to be copied
-func CompareOrCopyDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CompareOrCopyDest []fs.Fs, backupDir fs.Fs) (NoNeedTransfer bool, err error) {
+func CompareOrCopyDest(ctx context.Context, fdst fs.Fs, dst, src fs.Object, CompareOrCopyDest []fs.Fs, backupDir fs.Fs, destinationRemote string) (NoNeedTransfer bool, err error) {
+	if err := CheckUploadAdmission(ctx, fdst, src, destinationRemote); err != nil {
+		return false, err
+	}
 	ci := fs.GetConfig(ctx)
 	if len(ci.CompareDest) > 0 {
 		for _, compareF := range CompareOrCopyDest {
-			NoNeedTransfer, err := compareDest(ctx, dst, src, compareF)
+			NoNeedTransfer, err := compareDest(ctx, fdst, dst, src, compareF, destinationRemote)
 			if NoNeedTransfer || err != nil {
 				return NoNeedTransfer, err
 			}
 		}
 	} else if len(ci.CopyDest) > 0 {
 		for _, copyF := range CompareOrCopyDest {
-			NoNeedTransfer, err := copyDest(ctx, fdst, dst, src, copyF, backupDir)
+			NoNeedTransfer, err := copyDest(ctx, fdst, dst, src, copyF, backupDir, destinationRemote)
 			if NoNeedTransfer || err != nil {
 				return NoNeedTransfer, err
 			}
@@ -1847,7 +1962,7 @@ func NeedTransfer(ctx context.Context, dst, src fs.Object) bool {
 		if ok {
 			return !equalFn(ctx, src, dst)
 		}
-		if Equal(ctx, src, dst) && !SameObject(src, dst) {
+		if Equal(ctx, src, dst) && !samePath(src, dst) {
 			fs.DebugfCtx(ctx, src, "Unchanged skipping")
 			return false
 		}
@@ -2041,7 +2156,16 @@ func BackupDir(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, srcFileName string) 
 
 // MoveBackupDir moves a file to the backup dir
 func MoveBackupDir(ctx context.Context, backupDir fs.Fs, dst fs.Object) (err error) {
+	// dst.Remote() is already transformed, so don't transform it again
+	if transform.Transforming(ctx) {
+		var ci *fs.ConfigInfo
+		ctx, ci = fs.AddConfig(ctx)
+		ci.NameTransform = nil
+	}
 	remoteWithSuffix := SuffixName(ctx, dst.Remote())
+	if err = CheckUploadAdmission(ctx, backupDir, dst, remoteWithSuffix); err != nil {
+		return err
+	}
 	overwritten, _ := backupDir.NewObject(ctx, remoteWithSuffix)
 	_, err = Move(ctx, backupDir, overwritten, remoteWithSuffix, dst)
 	return err
@@ -2064,6 +2188,12 @@ func needsMoveCaseInsensitive(fdst fs.Fs, fsrc fs.Fs, dstFileName string, srcFil
 // returns nil, nil if !needsMoveCaseInsensitive.
 // this does not account a transfer -- the caller should do that if desired.
 func MoveCaseInsensitive(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName string, srcFileName string, cp bool, srcObj fs.Object) (newDst fs.Object, err error) {
+	if _, inherited := fs.UploadAdmissionIntentFromContext(ctx); !inherited {
+		ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: srcObj, Destination: fdst, DestinationRemote: dstFileName})
+	}
+	if err := CheckUploadAdmission(ctx, fdst, srcObj, dstFileName); err != nil {
+		return nil, err
+	}
 	logger, _ := GetLogger(ctx)
 
 	// Choose operations
@@ -2124,18 +2254,32 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 		Op = Copy
 	}
 
+	if !cp {
+		ctx = fs.WithMove(ctx)
+	}
+
 	// Find src object
 	srcObj, err := fsrc.NewObject(ctx, srcFileName)
 	if err != nil {
 		logger(ctx, TransferError, srcObj, nil, err)
 		return err
 	}
+	if _, inherited := fs.UploadAdmissionIntentFromContext(ctx); !inherited {
+		ctx = fs.WithUploadAdmissionIntent(ctx, fs.UploadAdmissionIntent{Source: srcObj, Destination: fdst, DestinationRemote: dstFileName})
+	}
+	if err := CheckUploadAdmission(ctx, fdst, srcObj, dstFileName); err != nil {
+		return err
+	}
 
 	// Find dst object if it exists
 	var dstObj fs.Object
 	if !ci.NoCheckDest {
-		dstObj, err = fdst.NewObject(ctx, dstFileName)
-		if errors.Is(err, fs.ErrorObjectNotFound) {
+		sourceRemote := srcObj.Remote()
+		discoveryCtx := fs.WithUploadAdmissionDiscovery(ctx, srcObj.Fs(), &sourceRemote)
+		dstObj, err = fdst.NewObject(discoveryCtx, dstFileName)
+		if fs.IsUploadAdmissionError(err) {
+			return err
+		} else if errors.Is(err, fs.ErrorObjectNotFound) {
 			dstObj = nil
 		} else if err != nil {
 			logger(ctx, TransferError, nil, dstObj, err)
@@ -2175,9 +2319,13 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 			return err
 		}
 	}
-	needTransfer := NeedTransfer(ctx, dstObj, srcObj)
-	if needTransfer {
-		NoNeedTransfer, err := CompareOrCopyDest(ctx, fdst, dstObj, srcObj, copyDestDir, backupDir)
+	unverified, replace := false, false
+	if !cp {
+		unverified, replace = UnverifiedMove(ctx, fdst, dstObj, srcObj, dstFileName)
+	}
+	needTransfer := replace || NeedTransfer(ctx, dstObj, srcObj)
+	if needTransfer && !unverified {
+		NoNeedTransfer, err := CompareOrCopyDest(ctx, fdst, dstObj, srcObj, copyDestDir, backupDir, dstFileName)
 		if err != nil {
 			return err
 		}
@@ -2210,7 +2358,11 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 		if ci.IgnoreExisting {
 			fs.DebugfCtx(ctx, srcObj, "Not removing source file as destination file exists and --ignore-existing is set")
 			logger(ctx, Match, srcObj, dstObj, nil)
-		} else if !SameObject(srcObj, dstObj) {
+		} else if unverified {
+			fs.ErrorfCtx(ctx, srcObj, "%v", ErrorNotVerified)
+			err = fs.CountError(ctx, fmt.Errorf("%s: %w", srcObj.Remote(), ErrorNotVerified))
+			logger(ctx, TransferError, srcObj, dstObj, err)
+		} else if dstObj == nil || !SameObject(srcObj, dstObj) {
 			err = DeleteFile(ctx, srcObj)
 			logger(ctx, Differ, srcObj, dstObj, nil)
 		}
