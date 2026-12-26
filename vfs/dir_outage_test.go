@@ -300,3 +300,16 @@ func TestB3VFSListingOutage(t *testing.T) {
 		})
 	}
 }
+
+// The cache adds each file that waits for its upload before there is a mount.
+func TestAddVirtualDoesNotWaitForAnOutage(t *testing.T) {
+	inOutage(t, awayError(true), func(t *testing.T, f *awayFs, v *VFS, dir *Dir) {
+		f.Features().CanHaveEmptyDirectories = true
+		v.lookupOutage = lookupOutage
+		start := time.Now()
+		for _, name := range []string{"away/season/a", "away/season/b", "away/season/c"} {
+			require.Error(t, v.AddVirtual(name, 1, false))
+		}
+		require.LessOrEqual(t, time.Since(start), 12*time.Second)
+	})
+}

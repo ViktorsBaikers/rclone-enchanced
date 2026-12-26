@@ -1226,6 +1226,10 @@ func TestSSEReplayGivenUp(t *testing.T) {
 		b3WriteFrame(t, w, b3Ready("replay", 10))
 		<-closed
 	}
+	unreadable := func(attempt b3WireAttempt) { // an event of a newer server
+		event := strings.Replace(b3Event(11, "x"), "file.created", "file.moved", 1)
+		attempt.fixed(http.StatusOK, b3StrictHeaders(), b3Ready("replay", 10)+event)
+	}
 	unreachable := func(attempt b3WireAttempt) { attempt.reply <- b3WireReply{err: io.EOF} }
 	for _, tc := range []struct {
 		name  string
@@ -1235,6 +1239,7 @@ func TestSSEReplayGivenUp(t *testing.T) {
 		{"server error", slices.Repeat([]func(b3WireAttempt){serverError}, sseReplayAttempts), true},
 		{"no answer", slices.Repeat([]func(b3WireAttempt){noAnswer}, sseReplayAttempts), true},
 		{"no replay", slices.Repeat([]func(b3WireAttempt){noReplay}, sseReplayAttempts), true},
+		{"unreadable event", slices.Repeat([]func(b3WireAttempt){unreadable}, sseReplayAttempts), true},
 		{"silent after the replay", slices.Repeat([]func(b3WireAttempt){silentLater}, 2*sseReplayAttempts), false},
 		{"unreachable", slices.Repeat([]func(b3WireAttempt){unreachable}, 3*sseReplayAttempts), false},
 		{"not in a row", slices.Concat(slices.Repeat([]func(b3WireAttempt){serverError}, sseReplayAttempts-1),

@@ -4,6 +4,7 @@ package mount2
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path"
 	"syscall"
@@ -49,12 +50,15 @@ func (n *Node) String() string {
 }
 
 // lookup a Node in a directory
-func (n *Node) lookupVfsNodeInDir(leaf string) (vfsNode vfs.Node, errno syscall.Errno) {
+func (n *Node) lookupVfsNodeInDir(ctx context.Context, leaf string) (vfsNode vfs.Node, errno syscall.Errno) {
 	dir, ok := n.node.(*vfs.Dir)
 	if !ok {
 		return nil, syscall.ENOTDIR
 	}
-	vfsNode, err := dir.Stat(leaf)
+	vfsNode, err := dir.StatContext(ctx, leaf)
+	if err != nil && errors.Is(err, ctx.Err()) {
+		return nil, syscall.EINTR
+	}
 	return vfsNode, translateError(err)
 }
 
@@ -190,7 +194,7 @@ var _ = (fusefs.NodeOpener)((*Node)(nil))
 // populate their fuse.EntryOut arguments.
 func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (inode *fusefs.Inode, errno syscall.Errno) {
 	defer log.Trace(n, "name=%q", name)("inode=%v, attr=%v, errno=%v", &inode, &out, &errno)
-	vfsNode, errno := n.lookupVfsNodeInDir(name)
+	vfsNode, errno := n.lookupVfsNodeInDir(ctx, name)
 	if errno != 0 {
 		return nil, errno
 	}
@@ -378,7 +382,7 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	// }
 
 	// Find the created node
-	vfsNode, errno := n.lookupVfsNodeInDir(name)
+	vfsNode, errno := n.lookupVfsNodeInDir(ctx, name)
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}

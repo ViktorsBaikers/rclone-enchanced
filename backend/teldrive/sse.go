@@ -222,13 +222,15 @@ func (f *Fs) runOrderedSSE(ctx context.Context, notify func(orderedChange) error
 			cursor = next
 		}
 		hadCursor := start.token != ""
-		if hadCursor && !proven && next == start && (attempt.status >= 500 || attempt.timedOut) {
+		// An event that this client cannot read comes again with each replay.
+		unreadable := attempt.outcome == sseProtocol
+		if hadCursor && next == start && (unreadable || !proven && (attempt.status >= 500 || attempt.timedOut)) {
 			replays++
 		} else {
 			replays = 0
-		}
-		if hadCursor && proven {
-			replayLimit = sseReplayAttempts
+			if hadCursor && proven {
+				replayLimit = sseReplayAttempts
+			}
 		}
 		switch attempt.outcome {
 		case sseAuth:

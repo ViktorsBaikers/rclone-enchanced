@@ -553,6 +553,16 @@ func newInode() (inode uint64) {
 // It is the equivalent of os.Stat - Node contains the os.FileInfo
 // interface.
 func (vfs *VFS) Stat(path string) (node Node, err error) {
+	return vfs.statWith(path, (*Dir).Stat)
+}
+
+// statNow is Stat which does not wait for a server that is away. The start of the
+// cache looks up the folder of each file which waits for its upload.
+func (vfs *VFS) statNow(path string) (node Node, err error) {
+	return vfs.statWith(path, (*Dir).stat)
+}
+
+func (vfs *VFS) statWith(path string, stat func(*Dir, string) (Node, error)) (node Node, err error) {
 	path = strings.Trim(path, "/")
 	node = vfs.root
 	for path != "" {
@@ -571,7 +581,7 @@ func (vfs *VFS) Stat(path string) (node Node, err error) {
 			// We need to look in a directory, but found a file
 			return nil, ENOENT
 		}
-		node, err = dir.Stat(name)
+		node, err = stat(dir, name)
 		if err != nil {
 			return nil, err
 		}
@@ -581,9 +591,13 @@ func (vfs *VFS) Stat(path string) (node Node, err error) {
 
 // StatParent finds the parent directory and the leaf name of a path
 func (vfs *VFS) StatParent(name string) (dir *Dir, leaf string, err error) {
+	return vfs.statParentWith(name, vfs.Stat)
+}
+
+func (vfs *VFS) statParentWith(name string, stat func(string) (Node, error)) (dir *Dir, leaf string, err error) {
 	name = strings.Trim(name, "/")
 	parent, leaf := path.Split(name)
-	node, err := vfs.Stat(parent)
+	node, err := stat(parent)
 	if err != nil {
 		return nil, "", err
 	}
@@ -899,7 +913,7 @@ func (vfs *VFS) mkdirAll(name string, perm os.FileMode) (dir *Dir, err error) {
 		return vfs.root, nil
 	}
 	var parent, leaf string
-	dir, leaf, err = vfs.StatParent(name)
+	dir, leaf, err = vfs.statParentWith(name, vfs.statNow)
 	if err == ENOENT {
 		parent, leaf = path.Split(name)
 		dir, err = vfs.mkdirAll(parent, perm)
@@ -978,7 +992,7 @@ func (vfs *VFS) AddVirtual(remote string, size int64, isDir bool) (err error) {
 	var dir *Dir
 	var parent, leaf string
 	if vfs.f.Features().CanHaveEmptyDirectories {
-		dir, leaf, err = vfs.StatParent(remote)
+		dir, leaf, err = vfs.statParentWith(remote, vfs.statNow)
 	}
 	if dir == nil && (err == nil || err == ENOENT) {
 		// Create parent of virtual directory since backend can't have empty directories

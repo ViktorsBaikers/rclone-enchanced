@@ -2285,7 +2285,11 @@ func (item *Item) reload(ctx context.Context) error {
 	id := item.writeBackID
 	item.mu.Unlock()
 	item.queueFromChange(id)
-	return item.addVirtual()
+	err = item.addVirtual()
+	if err != nil && ctx.Value(reloadRetryKey{}) == nil {
+		go item.addVirtualLater(item.c.ctx) // not in syncWG: a listing can hang until the VFS has ended
+	}
+	return err
 }
 
 // _checkNewer holds the upload of a file which waited while rclone did not run if
@@ -2367,6 +2371,21 @@ func (item *Item) addVirtual() error {
 		return fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
 	}
 	return nil
+}
+
+// addVirtualLater lists an item once its folder can be looked up. The remote can be
+// away at the start, and the upload, which would list it, a day later.
+func (item *Item) addVirtualLater(ctx context.Context) {
+	for wait := time.Second; ; wait = min(2*wait, time.Minute) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if !item.IsDirty() || item.addVirtual() == nil {
+			return
+		}
+	}
 }
 
 // check the fingerprint of an object and update the item or delete
