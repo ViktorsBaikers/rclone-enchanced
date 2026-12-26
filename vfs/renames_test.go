@@ -426,7 +426,9 @@ func TestRenameStress(t *testing.T) {
 	for seed := range int64(4) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			r, _, v := newHookVFS(t)
+			upload := uploadNow
 			if seed%2 == 1 {
+				upload = waitForUploads                              // the queue does not stand still
 				v.Opt.WriteBack = fs.Duration(20 * time.Millisecond) // the cache has these options too
 			}
 			var dirs []*Dir
@@ -489,7 +491,7 @@ func TestRenameStress(t *testing.T) {
 			}
 			view, _ := everyFile(t, v)
 			assert.Equal(t, want, view)
-			uploadNow(t, v)
+			upload(t, v)
 			view, remote := everyFile(t, v)
 			assert.Equal(t, want, view)
 			assert.Equal(t, want, remote)

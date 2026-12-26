@@ -55,6 +55,11 @@ func uploadNow(t *testing.T, v *VFS) {
 	for _, queued := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
 		require.NoError(t, v.cache.QueueSetExpiry(queued.ID, time.Now(), 0))
 	}
+	waitForUploads(t, v)
+}
+
+func waitForUploads(t *testing.T, v *VFS) {
+	t.Helper()
 	require.Eventually(t, func() bool {
 		s := v.cache.Stats()
 		return s["uploadsQueued"].(int)+s["uploadsInProgress"].(int) == 0
