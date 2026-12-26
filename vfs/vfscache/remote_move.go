@@ -56,7 +56,8 @@ func (c *Cache) ReplacesUnknown(name string) bool {
 
 // RecordDirMove is RecordMove for a directory. The record stays until Resume,
 // as the files in it are renamed one by one. It is needed also if nothing waits,
-// as a file can change during the rename.
+// as a file can change during the rename. Then a kill has to find it, but the
+// rename does not wait for the disk, which takes longer than all the rest.
 func (pause *Pause) RecordDirMove(name, newName string) (err error) {
 	c := pause.c
 	if c.guarded() {
@@ -71,7 +72,7 @@ func (pause *Pause) RecordDirMove(name, newName string) (err error) {
 	if err = c.fillRecord(&info, clean(name), clean(newName), names...); err != nil {
 		return err
 	}
-	pause.dirRecord, err = (&Item{c: c})._record(info, true, "")
+	pause.dirRecord, err = (&Item{c: c})._record(info, len(pause.items) > 0, "")
 	return err
 }
 
