@@ -1,0 +1,117 @@
+# Build, lint and tests of this fork. Runs for pull requests, and before a release.
+# Never add tag, release, package-write, deploy or secret-bearing steps.
+
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: '1.27.5'
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.15.0
+          # revive only finds missing comments and names like ParentId in the code taken over from tgdrive.
+          args: --disable revive
+
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build, vet and tests
+            key: plain
+            run: |
+              go build ./...
+              go vet ./backend/teldrive/... ./vfs/... ./lib/dircache/... ./cmd/quarantine/... ./cmd/mount ./cmd/mountlib ./cmd/version ./cmd/selfupdate
+              go -C cmd/mount/bazil vet ./...
+              go test -count=1 ./vfs/... ./backend/teldrive/... ./lib/dircache/... ./cmd/quarantine/... ./cmd/version
+          - name: Race test, VFS cache
+            key: race
+            run: go test -race -count=1 -timeout 30m ./vfs/vfscache/...
+          - name: Race test, VFS and mount
+            key: race
+            # The mount tests skip without FUSE, which would hide that nothing was tested.
+            run: |
+              sudo apt-get update -q && sudo apt-get install -yq fuse3
+              test -w /dev/fuse
+              go test -race -count=1 -timeout 30m $(go list ./vfs/... | grep -v /vfs/vfscache) ./cmd/mount ./cmd/mountlib
+          - name: Race test, teldrive 1/3
+            key: race
+            shard: 0
+          - name: Race test, teldrive 2/3
+            key: race
+            shard: 1
+          - name: Race test, teldrive 3/3
+            key: race
+            shard: 2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache: false
+
+      - name: Cache Go build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ matrix.key }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-${{ matrix.key }}-${{ env.GO_VERSION }}-
+
+      - name: Test
+        if: matrix.run
+        run: ${{ matrix.run }}
+
+      # One package takes most of the time, so every third of its tests runs in a job of its own.
+      - name: Test one third of the teldrive backend
+        if: matrix.shard != null
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          go test -race -list . ./backend/teldrive | grep -E '^(Test|Example|Fuzz)' > "$RUNNER_TEMP/tests"
+          names=$(awk -v shard="$SHARD" 'NR % 3 == shard' "$RUNNER_TEMP/tests" | paste -sd '|')
+          test -n "$names"
+          go test -race -count=1 -timeout 30m -run "^($names)$" ./backend/teldrive
+          if [ "$SHARD" = 0 ]; then
+            go test -race -count=1 $(go list ./backend/teldrive/... | grep -v '/teldrive$')
+          fi
