@@ -20,6 +20,7 @@ import (
 const (
 	cacheStatusFiles = 500     // the server takes no more in one report
 	cacheStatusBytes = 1 << 20 // nor this
+	cacheStatusHeld  = 1000    // characters of a reason, of which it takes 8,192
 
 	cacheStatusLimit = 10 * time.Second // for one report
 
@@ -92,6 +93,15 @@ func cacheStatusClient(host, dir string) string {
 	return hex.EncodeToString(id[:16])
 }
 
+// cutHeld cuts a reason, which can have the whole answer of a server in it: with
+// one that is too long the server refuses the report.
+func cutHeld(reason string) string {
+	if r := []rune(reason); len(r) > cacheStatusHeld {
+		return string(r[:cacheStatusHeld]) + "…"
+	}
+	return reason
+}
+
 // sendCacheStatus returns the HTTP status of the answer, or 0 without one.
 //
 // It uses neither the pacers nor the connections of the other requests, so it can
@@ -117,7 +127,7 @@ func (f *Fs) sendCacheStatus(ctx context.Context, client string, status fs.Cache
 			DueInSeconds: int64(max(file.DueIn, 0)),
 			Tries:        file.Tries,
 			Uploading:    file.Uploading,
-			Held:         file.Held,
+			Held:         cutHeld(file.Held),
 		})
 	}
 	body, err := json.Marshal(report)

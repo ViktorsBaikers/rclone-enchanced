@@ -242,6 +242,12 @@ func TestCacheStatusSize(t *testing.T) {
 
 	require.Equal(t, http.StatusNoContent, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}))
 	assert.Contains(t, s.reports()[1], `"files":[]`)
+
+	status.Files = []fs.WaitingFile{{Held: strings.Repeat("ж", 9000)}, {Held: strings.Repeat("ж", cacheStatusHeld)}}
+	require.Equal(t, http.StatusNoContent, f.sendCacheStatus(t.Context(), "id", status))
+	require.NoError(t, json.Unmarshal([]byte(s.reports()[2]), &report))
+	assert.Equal(t, strings.Repeat("ж", cacheStatusHeld)+"…", report.Files[0].Held)
+	assert.Equal(t, strings.Repeat("ж", cacheStatusHeld), report.Files[1].Held)
 }
 
 // TestCacheStatusTimes checks when reports start, with the clock of synctest.
