@@ -3,47 +3,156 @@
 <!-- markdownlint-disable-next-line no-inline-html -->
 [<img src="https://rclone.org/img/logo_on_dark__horizontal_color.svg" width="50%" alt="rclone logo">](https://rclone.org/#gh-dark-mode-only)
 
-[Website](https://rclone.org) |
-[Documentation](https://rclone.org/docs/) |
-[Download](https://rclone.org/downloads/) |
-[Contributing](CONTRIBUTING.md) |
-[Changelog](https://rclone.org/changelog/) |
-[Installation](https://rclone.org/install/) |
-[Forum](https://forum.rclone.org/)
+[Releases](https://github.com/ViktorsBaikers/rclone-enchanced/releases) |
+[TelDrive backend](docs/content/teldrive.md) |
+[TelDrive server](https://github.com/ViktorsBaikers/teldrive-enchanced) |
+[rclone documentation](https://rclone.org/docs/) |
+[Contributing](CONTRIBUTING.md)
 
-[![CI](https://github.com/ViktorsBaikers/rclone-enchanced/actions/workflows/ci.yml/badge.svg)](https://github.com/ViktorsBaikers/rclone-enchanced/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ViktorsBaikers/rclone-enchanced)](https://github.com/ViktorsBaikers/rclone-enchanced/releases/latest)
+[![Build](https://github.com/ViktorsBaikers/rclone-enchanced/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/ViktorsBaikers/rclone-enchanced/actions/workflows/release.yml)
 
-# Rclone
+# rclone-enchanced
 
 Rclone *("rsync for cloud storage")* is a command-line program to sync files and
 directories to and from different cloud storage providers.
 
-## This fork
+This fork adds the backend `teldrive`, which stores files in Telegram through a
+[TelDrive server](https://github.com/ViktorsBaikers/teldrive-enchanced). It also
+repairs faults in the mount and its cache that could stop playback or damage
+files waiting for upload. All other storage providers come from rclone, and the
+command is still `rclone`.
 
-This is a fork of [rclone](https://github.com/rclone/rclone) with the backend
-`teldrive` and a safer VFS cache. It belongs together with
-[teldrive-enchanced](https://github.com/ViktorsBaikers/teldrive-enchanced):
-install both, the server first. The links above lead to the original rclone,
-whose downloads do not contain the backend.
+It needs teldrive-enchanced 1.0.0 or later. It cannot upload to the original
+TelDrive 2.0.20.
 
-The fork counts its own versions, starting with 1.0.0, which contains rclone
-1.76.1 and later changes from its branch `master`. Install a
-[release](https://github.com/ViktorsBaikers/rclone-enchanced/releases):
+- [Compared with the originals](#compared-with-the-originals)
+- [Install](#install)
+- [Connect to TelDrive](#connect-to-teldrive)
+- [Replace an older version](#replace-an-older-version)
+- [Known limits](#known-limits)
+- [Storage providers](#storage-providers)
 
-- **Debian and Ubuntu:** download the `.deb`, then `sudo apt install ./rclone-enchanced-*.deb`.
-- **Fedora, RHEL and openSUSE:** download the `.rpm` and install it with `dnf` or `zypper`.
-  Both packages replace the package `rclone`; the command is still `rclone`.
-- **Other systems:** unpack the `.zip` and put `rclone` on your `PATH`.
-  The macOS files are built without `rclone mount`; use `rclone nfsmount` there.
-- **Docker:** `ghcr.io/viktorsbaikers/rclone-enchanced:latest`.
+## Compared with the originals
 
-The image tag `:main` is the current state of the branch `main`. To publish a
-version, create a release with a new tag such as `v1.0.0` on the branch `main`;
-the files and the image follow after the tests.
+We compared this fork with version 1.76.1 of
+[tgdrive/rclone](https://github.com/tgdrive/rclone), the original rclone with the
+TelDrive backend, on one Linux machine. The fork was tested with builds from 24 to
+26 December 2026, the last days before 1.0.0.
 
-`rclone version --check` shows whether this fork has a newer release.
-`rclone selfupdate` does not install anything here, because it would replace
-the fork with the original rclone.
+| Test | tgdrive 1.76.1 | This fork |
+| --- | --- | --- |
+| Write a 3.2 GB film into the mount, median of 5 | 1,083 MB/s | 2,186 MB/s |
+| Write 5,000 files of 4 KB, median of 5 | 2.91 s | 2.19 s |
+| Write 5,000 files of 100 KB, median of 5 | 3.22 s | 2.85 s, but the ranges overlap |
+| Rewrite 2,000 small cached files with 8 threads on a busy disk | 1.6 to 2.1 s | 2.8 to 17 s |
+| List requests for a walk through 8,376 folders with `--vfs-refresh` | 328 to 987 | 33 |
+| Wrong data when it starts on a cache whose rclone 1.76.1 was killed while programs wrote | 17 of 76 runs | 0 of 496 runs |
+| Files damaged when others open them while they are written | 20 of 25 | 0 of 25 |
+| Upload delay of 30 s, with a restart every 10 s | not sent in 12 starts | sent after 30 s in total |
+| Another film starts while 16 lost files are being read | 0 of 6 runs | 6 of 6 runs |
+| One reader at full speed over Telegram, 16 bots, median | 65 and 74 MB/s | 191 MB/s |
+
+The fork did better in eight of the ten tests and tgdrive's version in one. The
+100 KB test shows no clear difference. The last two rows also depend on the
+server: the first column used TelDrive 2.0.20, the second teldrive-enchanced.
+
+A lost file is one whose message no longer exists in Telegram.
+
+### Differences in behaviour
+
+| | rclone 1.76.1 | tgdrive 1.76.1 | This fork 1.0.0 |
+| --- | --- | --- | --- |
+| TelDrive backend | no | yes | yes |
+| Uploads to TelDrive 2.0.20 | no | yes | no |
+| Uploads to teldrive-enchanced 1.0.0 | no | not tested | yes |
+| `.deb` and `.rpm` packages | yes | no | yes |
+| `rclone selfupdate` | yes | installs rclone without TelDrive | off |
+| File cut off by a crash before its upload | uploaded as it is | uploaded as it is | held and named in the log |
+| Changed on the server while a local change waits | overwritten | overwritten | the local file is held |
+
+Version 1.0.0 contains rclone 1.76.1 and the changes on rclone's `master` up to
+commit `ef60470c5`.
+
+## Install
+
+On Debian and Ubuntu, download the `.deb` from the
+[latest release](https://github.com/ViktorsBaikers/rclone-enchanced/releases/latest)
+and install it:
+
+```bash
+sudo apt install ./rclone-enchanced-v1.0.0-linux-amd64.deb
+```
+
+On Fedora, use the `.rpm`:
+
+```bash
+sudo dnf install ./rclone-enchanced-v1.0.0-linux-amd64.rpm
+```
+
+Both packages replace the package `rclone`, and system updates will not bring it
+back.
+
+For Windows, macOS and other Linux systems, unpack the `.zip` and put `rclone` on
+your `PATH`. The macOS build has no `rclone mount`; `rclone nfsmount` is there
+instead. Mounting on Windows needs [WinFsp](https://winfsp.dev/).
+
+The Docker image is `ghcr.io/viktorsbaikers/rclone-enchanced:latest`. The tag
+`:main` is the unreleased state of the branch.
+
+1.0.0 has been run on Linux amd64. The Windows, macOS and ARM builds have not been
+tried yet.
+
+`rclone version --check` tells you when a newer release is out.
+
+## Connect to TelDrive
+
+Create a key in TelDrive under **Settings → API keys**, then:
+
+```bash
+rclone config create teldrive teldrive \
+  api_host=https://drive.example.com \
+  api_key=YOUR_TELDRIVE_API_KEY
+rclone lsf teldrive:
+```
+
+Mount it with a cache. Set the size to what your disk can spare:
+
+```bash
+mkdir -p ~/teldrive
+rclone mount teldrive: ~/teldrive \
+  --vfs-cache-mode full \
+  --vfs-cache-max-size 100G
+```
+
+Put backend options such as `chunk_size` in `rclone.conf`. As `--teldrive-*` flags
+they give the mount a new, empty cache folder, and files that still wait in the
+old one are not sent.
+
+[The backend's page](docs/content/teldrive.md) lists all options.
+
+## Replace an older version
+
+1. Let the old rclone finish its uploads, then stop the mount.
+2. Update the TelDrive server to teldrive-enchanced.
+3. Install this version and start the mount with the same options. It takes over
+   the cache.
+
+While files are held, do not start an older rclone on the same cache: it would
+upload them as they are.
+
+## Known limits
+
+- Programs that rewrite many small cached files at once are slower than with
+  1.76.1 (see the table).
+- A download resumed after its first part was uploaded stays held until you copy
+  the file once: `cp X X.new && mv X.new X`. The same happens after a second
+  `rsync --inplace`.
+- A new file that waits for upload replaces a file of the same name that another
+  client uploaded in the meantime, without a message.
+- Moving a file to another folder and renaming it takes two requests. If the
+  server fails between them for more than about 40 s, the file keeps its old name
+  in the new folder.
 
 ## Storage providers
 
@@ -212,21 +321,21 @@ These backends adapt or modify other storage providers
 - Can [serve](https://rclone.org/commands/rclone_serve/) local or remote files
   over HTTP/WebDAV/FTP/SFTP/DLNA
 
-## Installation & documentation
+## Documentation
 
-Please see the [rclone website](https://rclone.org/) for:
+The [rclone website](https://rclone.org/) covers everything outside the TelDrive
+backend: [configuration](https://rclone.org/docs/),
+[commands](https://rclone.org/commands/), [storage providers](https://rclone.org/overview/)
+and the [FAQ](https://rclone.org/faq/). Its downloads do not contain TelDrive.
 
-- [Installation](https://rclone.org/install/)
-- [Documentation & configuration](https://rclone.org/docs/)
-- [Changelog](https://rclone.org/changelog/)
-- [FAQ](https://rclone.org/faq/)
-- [Storage providers](https://rclone.org/overview/)
-- [Forum](https://forum.rclone.org/)
-- ...and more
+## Contributing
 
-## Downloads
+[CONTRIBUTING.md](CONTRIBUTING.md) is the guide of the original project. Changes that
+have nothing to do with TelDrive are better sent
+[there](https://github.com/rclone/rclone), where all users get them.
 
-- <https://rclone.org/downloads/>
+To publish a version, create a release with a new tag such as `v1.0.1` on `main`.
+The tests run, then the files and the image are added.
 
 ## License
 
