@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
@@ -553,6 +554,36 @@ func TestMkdirDuringDirRename(t *testing.T) {
 			assert.ErrorIs(t, err, ENOENT)
 		})
 	}
+}
+
+// rclone is killed after the remote has renamed a directory. A file in it was
+// changed only during the rename, so nothing waited when that began.
+func TestKillAfterChangeDuringDirRename(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "a/s/f", "old")
+	node, err := v.Stat("a/s/f")
+	require.NoError(t, err)
+	killed := t.TempDir()
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op != "dirmoved" {
+			return nil
+		}
+		h, err := node.Open(os.O_WRONLY | os.O_TRUNC)
+		require.NoError(t, err)
+		_, err = h.Write([]byte("new"))
+		require.NoError(t, err)
+		require.NoError(t, h.Close())
+		return linkFiles(killed)
+	}
+	require.NoError(t, v.Rename("a", "b"))
+	f.hook = nil
+	require.NoError(t, config.SetCacheDir(killed)) // newHookVFS sets it back
+	v = restartVFS(t, v)
+	defer v.Shutdown()
+	uploadNow(t, v)
+	view, remote := everyFile(t, v)
+	assert.Equal(t, map[string]string{"b/s/f": "new"}, remote)
+	assert.Equal(t, remote, view)
 }
 
 // A remove by name finds the file also if its directory was never listed before and
