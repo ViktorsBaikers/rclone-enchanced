@@ -172,7 +172,7 @@ func TestCacheStatusHangingServer(t *testing.T) {
 	require.NoError(t, v.WriteFile("film", []byte("hello"), 0o600))
 	s.eventually("film", []byte("hello"))
 	v.Shutdown()
-	assert.Less(t, time.Since(start), defaultCacheStatusTimes.limit)
+	assert.Less(t, time.Since(start), cacheStatusLimit)
 	select {
 	case <-cancelled:
 	case <-time.After(5 * time.Second):
@@ -186,9 +186,9 @@ func TestCacheStatusServerAway(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	f := &Fs{outage: new(outage)}
 	f.sseSrv = rest.NewClient(server.Client()).SetRoot(server.URL)
-	assert.Equal(t, http.StatusNotFound, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}, time.Second))
+	assert.Equal(t, http.StatusNotFound, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}))
 	server.Close()
-	assert.Zero(t, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}, time.Second))
+	assert.Zero(t, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}))
 	assert.Empty(t, logs.String())
 	assert.Zero(t, f.outage.since)
 }
@@ -200,7 +200,7 @@ func TestCacheStatusSize(t *testing.T) {
 	for range cacheStatusFiles {
 		status.Files = append(status.Files, fs.WaitingFile{Remote: strings.Repeat("x", 4000), DueIn: -3})
 	}
-	require.Equal(t, http.StatusNoContent, f.sendCacheStatus(t.Context(), "id", status, 10*time.Second))
+	require.Equal(t, http.StatusNoContent, f.sendCacheStatus(t.Context(), "id", status))
 	body := s.reports()[0]
 	assert.LessOrEqual(t, len(body), cacheStatusBytes)
 	var report api.CacheStatus
@@ -209,7 +209,7 @@ func TestCacheStatusSize(t *testing.T) {
 	assert.Len(t, report.Files, cacheStatusFiles/2)
 	assert.Zero(t, report.Files[0].DueInSeconds)
 
-	require.Equal(t, http.StatusNoContent, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}, 10*time.Second))
+	require.Equal(t, http.StatusNoContent, f.sendCacheStatus(t.Context(), "id", fs.CacheStatus{}))
 	assert.Contains(t, s.reports()[1], `"files":[]`)
 }
 
@@ -220,6 +220,7 @@ func TestCacheStatusTimes(t *testing.T) {
 		name    string
 		waiting int
 		code    int           // 0 for no answer
+		first   int           // of the first report, if not code
 		takes   time.Duration // each report
 		changes []time.Duration
 		until   time.Duration
@@ -238,6 +239,7 @@ func TestCacheStatusTimes(t *testing.T) {
 		{name: "403", waiting: 1, code: 403, until: 3700 * s, want: []time.Duration{0, 3600 * s}},
 		{name: "404", waiting: 1, code: 404, changes: []time.Duration{1 * s}, until: 3700 * s, want: []time.Duration{0, 3600 * s}},
 		{name: "405", waiting: 1, code: 405, until: 3700 * s, want: []time.Duration{0, 3600 * s}},
+		{name: "404 of a proxy", waiting: 1, code: 404, first: 204, until: 40 * s, want: []time.Duration{0, 15 * s, 30 * s}},
 		{name: "413", waiting: 1, code: 413, until: 3700 * s, want: []time.Duration{0, 3600 * s}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -248,14 +250,18 @@ func TestCacheStatusTimes(t *testing.T) {
 				f := &Fs{sseSrv: rest.NewClient(&http.Client{Transport: uploadTestTransport(func(r *http.Request) (*http.Response, error) {
 					mu.Lock()
 					got = append(got, time.Since(start))
+					code := test.code
+					if len(got) == 1 && test.first != 0 {
+						code = test.first
+					}
 					mu.Unlock()
 					if !waitSSE(r.Context(), test.takes) {
 						return nil, r.Context().Err()
 					}
-					if test.code == 0 {
+					if code == 0 {
 						return nil, errors.New("away")
 					}
-					return &http.Response{StatusCode: test.code, Body: http.NoBody, Request: r}, nil
+					return &http.Response{StatusCode: code, Body: http.NoBody, Request: r}, nil
 				})}).SetRoot("http://teldrive")}
 				changed := make(chan struct{}, 1)
 				for _, at := range test.changes {

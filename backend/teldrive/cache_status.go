@@ -16,66 +16,64 @@ import (
 	"github.com/rclone/rclone/lib/rest"
 )
 
-// Limits of the server for one report.
 const (
-	cacheStatusFiles = 500
-	cacheStatusBytes = 1 << 20
+	cacheStatusFiles = 500     // the server takes no more in one report
+	cacheStatusBytes = 1 << 20 // nor this
+
+	cacheStatusLimit = 10 * time.Second // for one report
+
+	// pauses after a report
+	cacheStatusWaiting = 15 * time.Second // while files wait
+	cacheStatusIdle    = time.Minute
+	cacheStatusChanged = 5 * time.Second // at least, after a change of the queue
+	cacheStatusRefused = time.Hour       // by a server that does not know reports
 )
-
-// cacheStatusTimes are the pauses after a report, and how long one can take.
-type cacheStatusTimes struct {
-	waiting time.Duration // while files wait
-	idle    time.Duration
-	changed time.Duration // at least, after a change of the queue
-	refused time.Duration // by a server that does not know reports
-	limit   time.Duration
-}
-
-var defaultCacheStatusTimes = cacheStatusTimes{
-	waiting: 15 * time.Second,
-	idle:    time.Minute,
-	changed: 5 * time.Second,
-	refused: time.Hour,
-	limit:   10 * time.Second,
-}
 
 // ReportCacheStatus tells the server what waits in the VFS cache, for its page.
 func (f *Fs) ReportCacheStatus(ctx context.Context, status func(maxFiles int) fs.CacheStatus, changed <-chan struct{}) {
-	go f.reportCacheStatus(ctx, status, changed, defaultCacheStatusTimes)
+	go f.reportCacheStatus(ctx, status, changed)
 }
 
-func (f *Fs) reportCacheStatus(ctx context.Context, status func(maxFiles int) fs.CacheStatus, changed <-chan struct{}, times cacheStatusTimes) {
+func (f *Fs) reportCacheStatus(ctx context.Context, status func(maxFiles int) fs.CacheStatus, changed <-chan struct{}) {
 	id := make([]byte, 16)
 	_, _ = rand.Read(id) // never fails
 	client := hex.EncodeToString(id)
+	accepted := false
 	for ctx.Err() == nil {
 		select {
 		case <-changed: // this report has it
 		default:
 		}
 		current := status(cacheStatusFiles)
-		code := f.sendCacheStatus(ctx, client, current, times.limit)
+		code := f.sendCacheStatus(ctx, client, current)
 		sent := time.Now()
-		pause, wake := times.idle, changed
+		pause, wake := cacheStatusIdle, changed
 		if current.WaitingFiles > 0 {
-			pause = times.waiting
+			pause = cacheStatusWaiting
 		}
+		refused := false
 		switch code {
-		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
-			http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge:
-			fs.Debugf(f, "TelDrive takes no report of the VFS cache (HTTP %d), next try in %v", code, times.refused)
-			pause, wake = times.refused, nil
-		default:
-			if code < 200 || code > 299 {
-				wake = nil
-			}
+		case http.StatusNotFound, http.StatusMethodNotAllowed:
+			// A proxy gives these too while TelDrive restarts.
+			refused = !accepted
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestEntityTooLarge:
+			refused = true
+		}
+		if refused {
+			fs.Debugf(f, "TelDrive takes no report of the VFS cache (HTTP %d), next try in %v", code, cacheStatusRefused)
+			pause = cacheStatusRefused
+		}
+		if code >= 200 && code <= 299 {
+			accepted = true
+		} else {
+			wake = nil
 		}
 		timer := time.NewTimer(pause)
 		select {
 		case <-ctx.Done():
 		case <-timer.C:
 		case <-wake:
-			waitSSE(ctx, time.Until(sent.Add(times.changed)))
+			waitSSE(ctx, time.Until(sent.Add(cacheStatusChanged)))
 		}
 		timer.Stop()
 	}
@@ -85,8 +83,8 @@ func (f *Fs) reportCacheStatus(ctx context.Context, status func(maxFiles int) fs
 //
 // It uses neither the pacers nor the connections of the other requests, so it can
 // not hold them up.
-func (f *Fs) sendCacheStatus(ctx context.Context, client string, status fs.CacheStatus, limit time.Duration) int {
-	ctx, cancel := context.WithTimeout(ctx, limit)
+func (f *Fs) sendCacheStatus(ctx context.Context, client string, status fs.CacheStatus) int {
+	ctx, cancel := context.WithTimeout(ctx, cacheStatusLimit)
 	defer cancel()
 	host, _ := os.Hostname()
 	report := api.CacheStatus{
