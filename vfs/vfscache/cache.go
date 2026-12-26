@@ -293,13 +293,54 @@ func (c *Cache) Stats() (out rc.Params) {
 func (c *Cache) Queue() (out rc.Params) {
 	out = make(rc.Params)
 	queue := c.writeback.Queue()
-	for i := range queue {
-		if item := c.DirtyItem(queue[i].Name); item != nil && queue[i].Held == "" {
-			queue[i].Held = item.cutOffReason() // or it is only known once the upload is due
-		}
-	}
+	c.findHeld(queue)
 	out["queue"] = queue
 	return out
+}
+
+// findHeld adds the reason to files that were cut off, which is otherwise only
+// known once the upload is due.
+func (c *Cache) findHeld(queue []writeback.QueueInfo) {
+	for i := range queue {
+		if item := c.DirtyItem(queue[i].Name); item != nil && queue[i].Held == "" {
+			queue[i].Held = item.cutOffReason()
+		}
+	}
+}
+
+// Changed returns a channel which gets a value after changes of the upload
+// queue. It is for one reader.
+func (c *Cache) Changed() <-chan struct{} {
+	return c.writeback.Changed()
+}
+
+// Status returns the space for the cache and what waits in the upload queue,
+// with at most maxFiles of its files.
+func (c *Cache) Status(maxFiles int) fs.CacheStatus {
+	queue := c.writeback.Queue()
+	status := fs.CacheStatus{WaitingFiles: len(queue)}
+	for i := range queue {
+		status.WaitingBytes += queue[i].Size
+	}
+	queue = queue[:min(len(queue), maxFiles)]
+	c.findHeld(queue)
+	for _, file := range queue {
+		status.Files = append(status.Files, fs.WaitingFile{
+			Remote:    file.Name,
+			Size:      file.Size,
+			DueIn:     file.Expiry,
+			Tries:     file.Tries,
+			Uploading: file.Uploading,
+			Held:      file.Held,
+		})
+	}
+	if du, err := diskusage.New(c.dedicated); err == nil {
+		status.TotalBytes, status.FreeBytes = int64(du.Total), int64(du.Available)
+	}
+	c.mu.Lock()
+	status.UsedBytes = c.used
+	c.mu.Unlock()
+	return status
 }
 
 // QueueSetExpiry updates the expiry of a single item in the upload queue

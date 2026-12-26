@@ -66,6 +66,8 @@ type WriteBack struct {
 
 	suspended bool // no upload starts, see Suspend
 
+	changed chan struct{} // has a value after a change of the queue
+
 	terminalStops bool // fatal and backend cancellations stop an item; only with guarded upload
 }
 
@@ -95,9 +97,24 @@ func New(ctx context.Context, opt *vfscommon.Options) *WriteBack {
 		items:  writeBackItems{},
 		lookup: make(map[Handle]*writeBackItem),
 		opt:    opt,
+
+		changed: make(chan struct{}, 1),
 	}
 	heap.Init(&wb.items)
 	return wb
+}
+
+// Changed returns a channel which gets a value after changes of the queue. It
+// is for one reader.
+func (wb *WriteBack) Changed() <-chan struct{} {
+	return wb.changed
+}
+
+func (wb *WriteBack) noteChange() {
+	select {
+	case wb.changed <- struct{}{}:
+	default:
+	}
 }
 
 // writeBackItem stores an Item awaiting writeback
@@ -338,6 +355,7 @@ func (wb *WriteBack) SetID(pid *Handle) {
 func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putFn PutFn) Handle {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	defer wb.noteChange()
 
 	wbItem, ok := wb.lookup[id]
 	if !ok {
@@ -393,6 +411,7 @@ func (wb *WriteBack) _remove(id Handle) (found bool) {
 func (wb *WriteBack) Remove(id Handle) (found bool) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	defer wb.noteChange()
 
 	return wb._remove(id)
 }
@@ -403,6 +422,7 @@ func (wb *WriteBack) Remove(id Handle) (found bool) {
 func (wb *WriteBack) Rename(id Handle, name string) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	defer wb.noteChange()
 
 	wbItem, ok := wb.lookup[id]
 	if !ok {
@@ -442,6 +462,7 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	defer wb.noteChange()
 	putFn := wbItem.putFn
 	wbItem.tries++
 
@@ -650,6 +671,7 @@ func (wb *WriteBack) processItems(ctx context.Context) {
 		//fs.Debugf(wbItem.name, "uploading = true %p item %p", wbItem, wbItem.item)
 		wbItem.uploading = true
 		wb.uploads++
+		wb.noteChange()
 		newCtx, cancel := context.WithCancel(ctx)
 		wbItem.cancel = cancel
 		wbItem.done = make(chan struct{})
@@ -734,6 +756,7 @@ var ErrorIDNotFound = errors.New("id not found in queue")
 func (wb *WriteBack) SetExpiry(id Handle, expiry time.Time, relative time.Duration) error {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
+	defer wb.noteChange()
 
 	wbItem, ok := wb.lookup[id]
 	if !ok {

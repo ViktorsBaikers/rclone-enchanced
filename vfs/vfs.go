@@ -405,6 +405,9 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
 		} else {
 			fs.Debugf(nil, "vfs cache: root lock not taken: %v", lockErr)
 		}
+		if do := vfs.f.Features().ReportCacheStatus; do != nil {
+			do(ctx, cache.Status, cache.Changed())
+		}
 	}
 }
 

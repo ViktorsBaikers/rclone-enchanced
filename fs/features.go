@@ -99,6 +99,9 @@ type Features struct {
 	// ScopedChangeNotify acknowledges a batch only after its memory stale barrier.
 	ScopedChangeNotify func(context.Context, func(ChangeScope) error, <-chan time.Duration)
 
+	// ReportCacheStatus tells the remote what waits in the VFS cache.
+	ReportCacheStatus func(ctx context.Context, status func(maxFiles int) CacheStatus, changed <-chan struct{})
+
 	// UnWrap returns the Fs that this Fs is wrapping
 	UnWrap func() Fs
 
@@ -317,6 +320,9 @@ func (ft *Features) Fill(ctx context.Context, f Fs) *Features {
 	if do, ok := f.(ScopedChangeNotifier); ok {
 		ft.ScopedChangeNotify = do.ScopedChangeNotify
 	}
+	if do, ok := f.(CacheStatusReporter); ok {
+		ft.ReportCacheStatus = do.ReportCacheStatus
+	}
 	if do, ok := f.(UnWrapper); ok {
 		ft.UnWrap = do.UnWrap
 	}
@@ -434,6 +440,9 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	if mask.ScopedChangeNotify == nil {
 		ft.ScopedChangeNotify = nil
 	}
+	if mask.ReportCacheStatus == nil {
+		ft.ReportCacheStatus = nil
+	}
 	// if mask.UnWrap == nil {
 	// 	ft.UnWrap = nil
 	// }
@@ -505,6 +514,12 @@ func (ft *Features) Wrap(f Fs) *Features {
 	ftCopy.ScopedChangeNotify = nil
 	if do, ok := f.(ScopedChangeNotifier); ok && ft.ScopedChangeNotify != nil {
 		ftCopy.ScopedChangeNotify = do.ScopedChangeNotify
+	}
+	// The remote below would get paths which it does not have, or must not learn as
+	// with crypt.
+	ftCopy.ReportCacheStatus = nil
+	if do, ok := f.(CacheStatusReporter); ok && ft.ReportCacheStatus != nil {
+		ftCopy.ReportCacheStatus = do.ReportCacheStatus
 	}
 	return ftCopy
 }
@@ -611,6 +626,35 @@ type ChangeScope struct {
 // Its poll channel has the same lifetime and pause semantics as ChangeNotify.
 type ScopedChangeNotifier interface {
 	ScopedChangeNotify(context.Context, func(ChangeScope) error, <-chan time.Duration)
+}
+
+// CacheStatus says what waits for its upload in the VFS cache of a remote.
+type CacheStatus struct {
+	TotalBytes, FreeBytes int64 // of the disk with the cache, 0 if not known
+	UsedBytes             int64 // by the cache
+	WaitingFiles          int
+	WaitingBytes          int64
+	Files                 []WaitingFile // uploading first, then the next one due first; can be fewer than WaitingFiles
+}
+
+// WaitingFile is a file in the VFS cache which is not uploaded yet.
+type WaitingFile struct {
+	Remote    string
+	Size      int64
+	DueIn     float64 // seconds until the upload, negative if it is late
+	Tries     int
+	Uploading bool
+	Held      string // why the file is not uploaded, or ""
+}
+
+// CacheStatusReporter is an optional interface for Fs
+type CacheStatusReporter interface {
+	// ReportCacheStatus tells the remote what waits in the VFS cache until ctx
+	// is done. It returns at once and works in the background.
+	//
+	// status can be called at any time and returns at most maxFiles files.
+	// changed gets a value after changes of the queue.
+	ReportCacheStatus(ctx context.Context, status func(maxFiles int) CacheStatus, changed <-chan struct{})
 }
 
 // EntryType can be associated with remote paths to identify their type
