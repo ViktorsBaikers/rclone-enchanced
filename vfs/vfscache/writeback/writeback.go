@@ -6,6 +6,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -141,6 +142,7 @@ type writeBackItem struct {
 	conflicts int                // consecutive upload conflicts
 	again     *time.Timer        // runs lookAgain
 	lastErr   string             // text of the last logged failure
+	stopped   string             // why it is not tried again, only valid while neither on the heap nor uploading
 }
 
 // A writeBackItems implements a priority queue by implementing
@@ -528,6 +530,7 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 		}
 		if terminal {
 			fs.Errorf(wbItem.name, "vfs cache: upload aborted terminally: %v", err)
+			wbItem.stopped = fmt.Sprintf("upload stopped, write or rename it or restart rclone to try again: %v", err)
 			wb._resetTimer()
 			close(wbItem.done)
 			return
@@ -718,6 +721,8 @@ func (wb *WriteBack) Queue() []QueueInfo {
 		held := wbItem.held
 		if held == "" && wbItem.conflicts >= maxUploadConflicts {
 			held = conflictHoldReason // until the server answers something else
+		} else if held == "" && !wbItem.onHeap && !wbItem.uploading {
+			held = wbItem.stopped
 		}
 		items = append(items, QueueInfo{
 			Name:      wbItem.name,

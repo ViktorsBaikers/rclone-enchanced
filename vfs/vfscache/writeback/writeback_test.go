@@ -1240,6 +1240,9 @@ func TestB4FatalWriteBackNotRetried(t *testing.T) {
 			checkNotOnHeap(t, wb, wbItem)
 			checkInLookup(t, wb, wbItem)
 			assert.Empty(t, wbItem.held)
+			reason := wb.Queue()[0].Held
+			assert.Contains(t, reason, test.err.Error())
+			assert.Contains(t, reason, "write or rename it")
 
 			// More than two delay intervals must not schedule another attempt.
 			time.Sleep(250 * time.Millisecond)
@@ -1254,6 +1257,11 @@ func TestB4FatalWriteBackNotRetried(t *testing.T) {
 			checkNotOnHeap(t, wb, wbItem)
 			assert.True(t, sink.contains("upload aborted terminally"))
 			assert.False(t, sink.contains("upload succeeded"))
+
+			wb.Add(id, "terminal", 4, true, func(context.Context) error { return nil })
+			assert.Empty(t, wb.Queue()[0].Held, "it is tried again")
+			waitUntilNoTransfers(t, wb)
+			assert.Eventually(t, func() bool { return len(wb.Queue()) == 0 }, time.Second, time.Millisecond)
 		})
 	}
 
