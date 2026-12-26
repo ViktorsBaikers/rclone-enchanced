@@ -943,3 +943,28 @@ func TestPendingFileIsListedAfterAnOutageAtTheStart(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 	require.Equal(t, "not uploaded", mustRead(t, v, "folder/file"))
 }
+
+func TestShutdownDoesNotWaitForTheListingOfAPendingFile(t *testing.T) {
+	_, f, v := newHookVFS(t)
+	require.NoError(t, v.MkdirAll("folder", 0o777))
+	mustWrite(t, v, "folder/file", os.O_CREATE|os.O_WRONLY, "not uploaded")
+	var started atomic.Bool
+	hangs := make(chan struct{}, 100)
+	f.hook = func(ctx context.Context, _, _ string) error {
+		if started.Load() {
+			hangs <- struct{}{}
+			<-ctx.Done()
+		}
+		return awayError(true)
+	}
+	v = restartVFS(t, v)
+	started.Store(true)
+	<-hangs
+	ended := make(chan struct{})
+	go func() { v.Shutdown(); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the end of the mount waits for a listing")
+	}
+}

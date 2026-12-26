@@ -2287,7 +2287,7 @@ func (item *Item) reload(ctx context.Context) error {
 	item.queueFromChange(id)
 	err = item.addVirtual()
 	if err != nil && ctx.Value(reloadRetryKey{}) == nil {
-		item.c.syncWG.Go(func() { item.addVirtualLater(item.c.ctx) })
+		go item.addVirtualLater(item.c.ctx) // not in syncWG: a listing can hang until the VFS has ended
 	}
 	return err
 }
@@ -2376,13 +2376,13 @@ func (item *Item) addVirtual() error {
 // addVirtualLater lists an item once its folder can be looked up. The remote can be
 // away at the start, and the upload, which would list it, a day later.
 func (item *Item) addVirtualLater(ctx context.Context) {
-	for wait := time.Second; item.IsDirty(); wait = min(2*wait, time.Minute) {
+	for wait := time.Second; ; wait = min(2*wait, time.Minute) {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
 		}
-		if item.addVirtual() == nil {
+		if !item.IsDirty() || item.addVirtual() == nil {
 			return
 		}
 	}
