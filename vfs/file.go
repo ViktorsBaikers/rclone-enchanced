@@ -358,7 +358,9 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		}
 		// Rename in the cache and update the node with the new details
 		fs.Debugf(f.Path(), "Updating file with %v %p", newObject, f)
+		committed := false
 		commit := func(swap func() error) error {
+			committed = true
 			finish := func() error {
 				err := swap()
 				if err == nil || newObject != nil {
@@ -388,8 +390,14 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			if newObject == nil {
 				return err // the file is only in the cache, under its old name
 			}
+			if !committed {
+				_ = commit(func() error { return err })
+			}
 			// The changes of the file that was replaced must not follow.
 			d.vfs.cache.Remove(newPath)
+			if d.vfs.cache.DirtyItem(oldPath) != nil {
+				return fmt.Errorf("the file on the remote was renamed to %q, but its changes that are not uploaded have the old name: %w", newPath, err)
+			}
 		}
 		if other != nil {
 			d.addObject(newFile(d, d.Path(), other, oldLeaf))
@@ -467,8 +475,9 @@ func (f *File) findObject() error {
 // the cache item of its path, and the name leads to the old file or to the new
 // one.
 //
-// If the file has moved on the remote, to newObject, its name changes whatever
-// swap returns.
+// If the file has moved on the remote, to newObject, its name changes also if swap
+// fails, unless it has changes that are not uploaded. Then f stays with those, and
+// newName gets a file of its own.
 func (f *File) commitRename(destDir *Dir, newName string, newObject fs.Object, swap func() error) error {
 	f.mu.RLock()
 	d, leaf := f.d, f.leaf
@@ -508,6 +517,15 @@ func (f *File) commitRename(destDir *Dir, newName string, newObject fs.Object, s
 	if err != nil && newObject == nil {
 		stay()
 		failed = true
+		return err
+	}
+	if err != nil && d.vfs.cache.DirtyItem(f._cachePath()) != nil {
+		failed = true
+		f.o = nil
+		if d == destDir {
+			d._addNode(leaf, f, true) // the remote does not list it
+		}
+		destDir._addNode(newName, newFile(destDir, destDir.path, newObject, newName), true)
 		return err
 	}
 	if d == destDir {

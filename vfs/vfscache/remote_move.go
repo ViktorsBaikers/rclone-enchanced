@@ -33,12 +33,30 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool)
 		MoveCheck: true, Fingerprint: fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint),
 		Dirty: c.DirtyItem(name) != nil,
 	}
+	if info.Dirty {
+		if err := c.checkRoom(clean(newName)); err != nil {
+			return err
+		}
+	}
 	if err := c.fillRecord(&info, clean(name), clean(newName)); err != nil {
 		return err
 	}
 	record, err := (&Item{c: c})._record(info, true, "")
 	pause.record = record
 	return err
+}
+
+// checkRoom finds out whether a file in the cache can get newName, as long as the
+// one on the remote has not moved.
+func (c *Cache) checkRoom(newName string) error {
+	osPath, err := c.createItemDir(newName)
+	if err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(osPath); err == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("vfs cache: something that is no file is in the way in the cache: %q", osPath)
+	}
+	return nil
 }
 
 // ReplacesUnknown reports whether the changes under name are to replace a file on

@@ -3455,7 +3455,10 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 
 	item.mu.Lock()
 	if err != nil {
-		item.o, item.guardJournal, item.info.Fingerprint = oldObject, oldJournal, oldInfo.Fingerprint
+		if newObj == nil { // else what is not cached can only be read from that
+			item.o = oldObject
+		}
+		item.guardJournal, item.info.Fingerprint = oldJournal, oldInfo.Fingerprint
 		item.info.UploadGeneration, item.info.UploadAdmission, item.info.UploadGuard = oldInfo.UploadGeneration, oldInfo.UploadAdmission, oldInfo.UploadGuard
 		item.info.Unclosed = oldInfo.Unclosed
 		item.admissionErr, item.admissionFrozen, item.mayReplace = oldAdmissionErr, oldFrozen, oldMayReplace
