@@ -210,7 +210,9 @@ func (f *File) renameDir(pause *vfscache.Pause) {
 	if gone || dPath == newPath {
 		return
 	}
+	committed := false
 	commit := func(swap func() error) error {
+		committed = true
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.d != d || f.dPath != dPath || f._cachePath() != cachePath {
@@ -218,7 +220,7 @@ func (f *File) renameDir(pause *vfscache.Pause) {
 		}
 		err := swap()
 		f.dPath = newPath
-		if d.vfs.cache != nil && d.vfs.cache.DirtyItem(f._cachePath()) != nil {
+		if d.vfs.cache != nil && (d.vfs.cache.DirtyItem(f._cachePath()) != nil || err != nil && d.vfs.cache.DirtyItem(cachePath) != nil) {
 			f.o = nil // it has the old name, and the listing leaves changed files alone
 		}
 		return err
@@ -230,7 +232,10 @@ func (f *File) renameDir(pause *vfscache.Pause) {
 		err = commit(func() error { return nil })
 	}
 	if err != nil {
-		fs.Errorf(cachePath, "Dir.Rename to %q failed in Cache: %v", newPath, err)
+		if !committed {
+			_ = commit(func() error { return err })
+		}
+		fs.Errorf(cachePath, "Dir.Rename to %q failed in Cache: %v", newPath, err) // DirRename tries again
 	}
 }
 

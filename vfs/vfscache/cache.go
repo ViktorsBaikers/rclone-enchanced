@@ -398,13 +398,26 @@ func (c *Cache) withReserve(save func() error) error {
 	return err
 }
 
+// checkReserve fails if the disk is so full that the metadata of a file could not
+// be saved.
+func (c *Cache) checkReserve() error {
+	c.reserveMu.Lock()
+	defer c.reserveMu.Unlock()
+	err := c._fillReserve()
+	if fi, statErr := os.Stat(filepath.Join(c.metaTmp, reserveFile)); err != nil && (statErr != nil || fi.Size() < reserveStep) {
+		return fmt.Errorf("vfs cache: no space for metadata: %w", err)
+	}
+	return nil
+}
+
 // _fillReserve makes the reserve as large as it should be, or as the disk allows.
+// Then it returns an error.
 //
 // Call with reserveMu held.
-func (c *Cache) _fillReserve() {
+func (c *Cache) _fillReserve() error {
 	osPath := filepath.Join(c.metaTmp, reserveFile)
 	if fi, err := os.Stat(osPath); err == nil && fi.Size() >= reserveSize {
-		return
+		return nil
 	}
 	err := createDir(c.metaTmp)
 	if err == nil {
@@ -419,6 +432,7 @@ func (c *Cache) _fillReserve() {
 	if err != nil {
 		fs.Debugf(c.fremote, "vfs cache: no full reserve for metadata: %v", err)
 	}
+	return err
 }
 
 // finishSaves finishes the moves which a crash interrupted and removes
@@ -1615,6 +1629,32 @@ func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (e
 
 	fs.Infof(oldDirName, "vfs cache: renamed dir in cache to %q", newDirName)
 	return err
+}
+
+// LeftBehind returns the files with unsent changes in the directory dir, after
+// DirRename could not take all along. The others lose their items: what a program
+// writes to one that it has open would get lost under the old name, so that fails.
+func (c *Cache) LeftBehind(dir string) (changed []string) {
+	for _, name := range c.below(clean(dir) + "/") {
+		c.mu.Lock()
+		item := c.item[name]
+		if item == nil {
+			c.mu.Unlock()
+			continue
+		}
+		item.mu.Lock()
+		if item.info.Dirty {
+			changed = append(changed, name)
+			c.mu.Unlock()
+		} else {
+			item.stale = true
+			c._detach(item, "left behind by the rename of a folder")
+			c.mu.Unlock()
+			item._unlink()
+		}
+		item.mu.Unlock()
+	}
+	return changed
 }
 
 // dropUnused forgets the item of name if it is nothing but the name. Somebody who
