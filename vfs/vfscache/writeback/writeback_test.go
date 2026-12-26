@@ -631,6 +631,38 @@ func TestWriteBackSetExpiry(t *testing.T) {
 }
 
 // Test queuing more than fs.Config.Transfers
+func TestWriteBackChanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wb, cancel := newTestWriteBack(t)
+		defer cancel()
+		changed := func(want bool, what string) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case <-wb.Changed():
+				assert.True(t, want, what)
+			default:
+				assert.False(t, want, what)
+			}
+		}
+		changed(false, "new")
+		pi := newPutItem(t)
+		id := wb.Add(0, "one", 10, true, pi.put)
+		wb.Add(0, "two", 10, true, pi.put)
+		changed(true, "add")
+		changed(false, "one value for all changes")
+		wb.Rename(id, "three")
+		changed(true, "rename")
+		require.NoError(t, wb.SetExpiry(id, time.Now(), 0))
+		<-pi.started
+		changed(true, "start of an upload")
+		pi.finish(errors.New("failed"))
+		changed(true, "failed upload")
+		assert.True(t, wb.Remove(id))
+		changed(true, "remove")
+	})
+}
+
 func TestWriteBackMaxQueue(t *testing.T) {
 	ctx := context.Background()
 	ci := fs.GetConfig(ctx)
@@ -1208,6 +1240,9 @@ func TestB4FatalWriteBackNotRetried(t *testing.T) {
 			checkNotOnHeap(t, wb, wbItem)
 			checkInLookup(t, wb, wbItem)
 			assert.Empty(t, wbItem.held)
+			reason := wb.Queue()[0].Held
+			assert.Contains(t, reason, test.err.Error())
+			assert.Contains(t, reason, "write or rename it")
 
 			// More than two delay intervals must not schedule another attempt.
 			time.Sleep(250 * time.Millisecond)
@@ -1222,6 +1257,11 @@ func TestB4FatalWriteBackNotRetried(t *testing.T) {
 			checkNotOnHeap(t, wb, wbItem)
 			assert.True(t, sink.contains("upload aborted terminally"))
 			assert.False(t, sink.contains("upload succeeded"))
+
+			wb.Add(id, "terminal", 4, true, func(context.Context) error { return nil })
+			assert.Empty(t, wb.Queue()[0].Held, "it is tried again")
+			waitUntilNoTransfers(t, wb)
+			assert.Eventually(t, func() bool { return len(wb.Queue()) == 0 }, time.Second, time.Millisecond)
 		})
 	}
 

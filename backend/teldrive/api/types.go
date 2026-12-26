@@ -219,3 +219,25 @@ type EventEnvelope struct {
 	Before json.RawMessage `json:"before,omitempty"`
 	After  json.RawMessage `json:"after,omitempty"`
 }
+
+// CacheStatus is a report of what waits in the VFS cache for its upload.
+type CacheStatus struct {
+	Program         string        `json:"program"`
+	Host            string        `json:"host"`
+	CacheTotalBytes int64         `json:"cacheTotalBytes"` // of the disk, 0 if not known
+	CacheFreeBytes  int64         `json:"cacheFreeBytes"`
+	CacheUsedBytes  int64         `json:"cacheUsedBytes"`
+	WaitingFiles    int           `json:"waitingFiles"` // all, not only those in Files
+	WaitingBytes    int64         `json:"waitingBytes"`
+	Files           []WaitingFile `json:"files"`
+}
+
+// WaitingFile is one file of a CacheStatus.
+type WaitingFile struct {
+	Path         string `json:"path"` // from the root of the drive
+	Size         int64  `json:"size"`
+	DueInSeconds int64  `json:"dueInSeconds"`
+	Tries        int    `json:"tries"`
+	Uploading    bool   `json:"uploading"`
+	Held         string `json:"held,omitempty"`
+}

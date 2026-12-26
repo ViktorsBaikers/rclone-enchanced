@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,11 +35,15 @@ import (
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
-// NB as Cache and Item are tightly linked it is necessary to have a
-// total lock ordering between them. So Cache.mu must always be
-// taken before Item.mu to avoid deadlocks.
+// The order of the locks, for all of vfs and vfscache:
 //
-// Cache may call into Item but care is needed if Item calls Cache
+//	Dir.mu, File.mu, Cache.mu, Item.mu
+//	downloaders.mu, Item.mu
+//	writeback.mu, Item.mu
+//
+// Only who holds Cache.mu may hold the locks of two items. So nobody who holds an
+// Item.mu waits for another Item.mu or for Cache.mu, and with Cache.mu held it is
+// safe to wait for any Item.mu. preservedMu, pausedMu and syncMu come last.
 
 // FIXME need to purge cache nodes which don't have backing files and aren't dirty
 // these may get created by the VFS layer or may be orphans from reload()
@@ -293,13 +296,54 @@ func (c *Cache) Stats() (out rc.Params) {
 func (c *Cache) Queue() (out rc.Params) {
 	out = make(rc.Params)
 	queue := c.writeback.Queue()
-	for i := range queue {
-		if item := c.DirtyItem(queue[i].Name); item != nil && queue[i].Held == "" {
-			queue[i].Held = item.cutOffReason() // or it is only known once the upload is due
-		}
-	}
+	c.findHeld(queue)
 	out["queue"] = queue
 	return out
+}
+
+// findHeld adds the reason to files that were cut off, which is otherwise only
+// known once the upload is due.
+func (c *Cache) findHeld(queue []writeback.QueueInfo) {
+	for i := range queue {
+		if item := c.DirtyItem(queue[i].Name); item != nil && queue[i].Held == "" {
+			queue[i].Held = item.cutOffReason()
+		}
+	}
+}
+
+// Changed returns a channel which gets a value after changes of the upload
+// queue. It is for one reader.
+func (c *Cache) Changed() <-chan struct{} {
+	return c.writeback.Changed()
+}
+
+// Status returns the space for the cache and what waits in the upload queue,
+// with at most maxFiles of its files.
+func (c *Cache) Status(maxFiles int) fs.CacheStatus {
+	queue := c.writeback.Queue()
+	status := fs.CacheStatus{Dir: c.root, WaitingFiles: len(queue)}
+	for i := range queue {
+		status.WaitingBytes += queue[i].Size
+	}
+	queue = queue[:min(len(queue), maxFiles)]
+	c.findHeld(queue)
+	for _, file := range queue {
+		status.Files = append(status.Files, fs.WaitingFile{
+			Remote:    file.Name,
+			Size:      file.Size,
+			DueIn:     file.Expiry,
+			Tries:     file.Tries,
+			Uploading: file.Uploading,
+			Held:      file.Held,
+		})
+	}
+	if du, err := diskusage.New(c.dedicated); err == nil {
+		status.TotalBytes, status.FreeBytes = int64(du.Total), int64(du.Available)
+	}
+	c.mu.Lock()
+	status.UsedBytes = c.used
+	c.mu.Unlock()
+	return status
 }
 
 // QueueSetExpiry updates the expiry of a single item in the upload queue
@@ -609,9 +653,11 @@ func (c *Cache) _makeRoom(name string) (released bool) {
 			item.endGrace()
 			c.mu.Lock()
 		}
-		if c.item[item.GetName()] == item {
-			c.removeNotInUse(item, 0, false)
+		item.mu.Lock() // nobody looks again later, so this waits for a busy item
+		if c.item[item.name] == item {
+			c._removeNotInUse(item, 0, false)
 		}
+		item.mu.Unlock()
 	}
 	if err == nil && fi.IsDir() {
 		c.purgeEmptyDirs(name, false)
@@ -741,11 +787,69 @@ func (c *Cache) DirtyItem(name string) (item *Item) {
 	name = clean(name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	item = c.item[name]
-	if item != nil && !item.IsDirty() {
-		item = nil
+	for {
+		item = c.item[name]
+		if item == nil {
+			return nil
+		}
+		// An item can hold its lock while the disk syncs, and the others must not
+		// wait for that. Meanwhile a file with changes can get the name.
+		c.mu.Unlock()
+		dirty := item.IsDirty()
+		c.mu.Lock()
+		if c.item[name] != item {
+			continue
+		}
+		if !dirty {
+			return nil
+		}
+		return item
 	}
-	return item
+}
+
+// items returns all items. Their locks can then be taken without the one of the
+// cache.
+func (c *Cache) items() []*Item {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Collect(maps.Values(c.item))
+}
+
+// oldestFirst returns the items that keep does not hold back, by their time of
+// access. It calls keep with the item mutex locked.
+func (c *Cache) oldestFirst(keep func(item *Item) bool) (items []*Item) {
+	type accessed struct {
+		item  *Item
+		atime time.Time
+	}
+	var found []accessed
+	for _, item := range c.items() {
+		item.mu.Lock()
+		if !keep(item) {
+			found = append(found, accessed{item, item.info.ATime})
+		}
+		item.mu.Unlock()
+	}
+	slices.SortFunc(found, func(a, b accessed) int { return a.atime.Compare(b.atime) })
+	for _, f := range found {
+		items = append(items, f.item)
+	}
+	return items
+}
+
+// _tryLock locks an item for the cleaner, unless it is busy or not in the cache
+// any more. Then its files can be those of another item.
+//
+// call with cache mutex locked
+func (c *Cache) _tryLock(item *Item) bool {
+	if !item.mu.TryLock() {
+		return false
+	}
+	if c.item[item.name] != item {
+		item.mu.Unlock()
+		return false
+	}
+	return true
 }
 
 // HeldItem returns the sticky held reason for name, or "" if it is runnable.
@@ -1878,29 +1982,61 @@ func (c *Cache) KickCleaner() {
 // removeNotInUse removes items not in use with a possible maxAge cutoff
 // called with cache mutex locked and up-to-date c.used (as we update it directly here)
 func (c *Cache) removeNotInUse(item *Item, maxAge time.Duration, emptyOnly bool) {
-	removed, spaceFreed := item.RemoveNotInUse(maxAge, emptyOnly)
+	if !c._tryLock(item) {
+		return // the next run looks again
+	}
+	defer item.mu.Unlock()
+	c._removeNotInUse(item, maxAge, emptyOnly)
+}
+
+// _removeNotInUse is removeNotInUse for an item that is in the cache.
+//
+// call with cache mutex and item mutex locked
+func (c *Cache) _removeNotInUse(item *Item, maxAge time.Duration, emptyOnly bool) {
+	removed, spaceFreed := item._removeNotInUse(maxAge, emptyOnly)
 	// The item space might be freed even if we get an error after the cache file is removed
 	// The item will not be removed or reset the cache data is dirty (DataDirty)
 	c.used -= spaceFreed
 	if removed {
-		fs.Infof(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s was removed, freed %d bytes", maxAge, emptyOnly, item.GetName(), spaceFreed)
+		fs.Infof(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s was removed, freed %d bytes", maxAge, emptyOnly, item.name, spaceFreed)
 		// Remove the entry
 		c._drop(item)
 	} else {
-		fs.Debugf(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s not removed, freed %d bytes", maxAge, emptyOnly, item.GetName(), spaceFreed)
+		fs.Debugf(c.fremote, "vfs cache RemoveNotInUse (maxAge=%d, emptyOnly=%v): item %s not removed, freed %d bytes", maxAge, emptyOnly, item.name, spaceFreed)
 	}
 }
 
 // _drop forgets an item whose files were removed to free space, unless a file
 // handle holds it.
 //
-// call with cache mutex locked
+// call with cache mutex and item mutex locked
 func (c *Cache) _drop(item *Item) {
-	item.mu.Lock()
-	defer item.mu.Unlock()
 	if item.handles == 0 {
 		delete(c.item, item.name)
 	}
+}
+
+// _reset is Item.Reset, but forgets an item that was removed. It returns false if
+// the item is busy.
+//
+// call with cache mutex locked and up-to-date c.used (as we update it directly here)
+func (c *Cache) _reset(item *Item) (ok bool, err error) {
+	if !c._tryLock(item) {
+		return false, nil
+	}
+	defer item.mu.Unlock()
+	resetResult, spaceFreed, err := item._reset()
+	// The item space might be freed even if we get an error after the cache file is removed
+	// The item will not be removed or reset if the cache data is dirty (DataDirty)
+	c.used -= spaceFreed
+	fs.Infof(c.fremote, "vfs cache purgeClean item.Reset %s: %s, freed %d bytes", item.name, resetResult.String(), spaceFreed)
+	if resetResult == RemovedNotInUse {
+		c._drop(item)
+	}
+	if err != nil {
+		fs.Errorf(c.fremote, "vfs cache purgeClean item.Reset %s reset failed, err = %v, freed %d bytes", item.name, err, spaceFreed)
+	}
+	return true, err
 }
 
 // Retry failed resets during purgeClean()
@@ -1914,8 +2050,7 @@ func (c *Cache) retryFailedResets() {
 		fs.Debugf(c.fremote, "vfs cache reset: before redoing reset errItems = %v", c.errItems)
 		for itemName := range c.errItems {
 			if retryItem, ok := c.item[itemName]; ok {
-				_, _, err := retryItem.Reset()
-				if err == nil || !fserrors.IsErrNoSpace(err) {
+				if ok, err := c._reset(retryItem); ok && (err == nil || !fserrors.IsErrNoSpace(err)) {
 					// TODO: not trying to handle non-ENOSPC errors yet
 					delete(c.errItems, itemName)
 				}
@@ -1932,38 +2067,23 @@ func (c *Cache) retryFailedResets() {
 // Remove cache files that are not dirty until the quota is satisfied
 func (c *Cache) purgeClean() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.quotasOK() {
+	ok := c.quotasOK()
+	c.mu.Unlock()
+	if ok {
 		return
 	}
 
-	var items Items
+	items := c.oldestFirst(func(item *Item) bool { return item.info.Dirty })
 
-	// Make a slice of clean cache files
-	for _, item := range c.item {
-		if !item.IsDirty() {
-			items = append(items, item)
-		}
-	}
-
-	sort.Sort(items)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	// Reset items until the quota is OK
 	for _, item := range items {
 		if c.quotasOK() || c.ctx.Err() != nil {
 			break
 		}
-		resetResult, spaceFreed, err := item.Reset()
-		// The item space might be freed even if we get an error after the cache file is removed
-		// The item will not be removed or reset if the cache data is dirty (DataDirty)
-		c.used -= spaceFreed
-		fs.Infof(c.fremote, "vfs cache purgeClean item.Reset %s: %s, freed %d bytes", item.GetName(), resetResult.String(), spaceFreed)
-		if resetResult == RemovedNotInUse {
-			c._drop(item)
-		}
-		if err != nil {
-			fs.Errorf(c.fremote, "vfs cache purgeClean item.Reset %s reset failed, err = %v, freed %d bytes", item.GetName(), err, spaceFreed)
+		if _, err := c._reset(item); err != nil {
 			c.errItems[item.name] = err
 		}
 	}
@@ -2008,17 +2128,15 @@ func (c *Cache) purgeEmptyDirs(dir string, leaveRoot bool) {
 
 // updateUsed updates c.used so it is accurate
 func (c *Cache) updateUsed() (used int64) {
+	preservedUsed := c.usedByPreserved()
+	used = preservedUsed
+	for _, item := range c.items() {
+		used += item.getDiskSize()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	newUsed := int64(0)
-	for _, item := range c.item {
-		newUsed += item.getDiskSize()
-	}
-	c.preservedUsed = c.usedByPreserved()
-	newUsed += c.preservedUsed
-	c.used = newUsed
-	return newUsed
+	c.preservedUsed, c.used = preservedUsed, used
+	return used
 }
 
 // Check the available space for a disk is in limits.
@@ -2065,22 +2183,16 @@ func (c *Cache) purgeOverQuota() {
 	c.updateUsed()
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.quotasOK() {
+	ok := c.quotasOK()
+	c.mu.Unlock()
+	if ok {
 		return
 	}
 
-	var items Items
+	items := c.oldestFirst(func(item *Item) bool { return item.opens != 0 || item.info.Dirty })
 
-	// Make a slice of unused files
-	for _, item := range c.item {
-		if !item.inUse() {
-			items = append(items, item)
-		}
-	}
-
-	sort.Sort(items)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	// Remove items until the quota is OK
 	for _, item := range items {
@@ -2215,13 +2327,13 @@ func (c *Cache) clean(kicked bool) {
 	// Stats
 	c.mu.Lock()
 	newItems, newUsed := len(c.item), fs.SizeSuffix(c.used)
+	c.mu.Unlock()
 	var inUse []*Item
-	for _, item := range c.item {
+	for _, item := range c.items() {
 		if item.inUse() {
 			inUse = append(inUse, item)
 		}
 	}
-	c.mu.Unlock()
 	totalInUse := len(inUse)
 	for _, item := range inUse {
 		item.saveRead()
@@ -2273,9 +2385,7 @@ func (c *Cache) cleaner(ctx context.Context) {
 
 // TotalInUse returns the number of items in the cache which are InUse
 func (c *Cache) TotalInUse() (n int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, item := range c.item {
+	for _, item := range c.items() {
 		if item.inUse() {
 			n++
 		}

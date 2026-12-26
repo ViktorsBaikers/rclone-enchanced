@@ -526,7 +526,7 @@ func TestWriteBackErrorNamesFile(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			s := newWrapServer(t)
 			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPut || !strings.HasPrefix(reason, "/parts") && !strings.HasPrefix(reason, "503") && strings.HasSuffix(r.URL.Path, "/uploads") {
+				if strings.Contains(r.URL.Path, "/parts/") || !strings.HasPrefix(reason, "/parts") && !strings.HasPrefix(reason, "503") && strings.HasSuffix(r.URL.Path, "/uploads") {
 					answer(w, r)
 					return
 				}

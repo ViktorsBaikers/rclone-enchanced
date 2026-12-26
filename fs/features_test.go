@@ -39,3 +39,23 @@ func TestFeaturesMaskRestrictions(t *testing.T) {
 		}
 	}
 }
+
+type statusFs struct{ fs.Fs }
+
+func (statusFs) ReportCacheStatus(context.Context, func(int) fs.CacheStatus, <-chan struct{}) {}
+
+// TestReportCacheStatusOfWrapper checks that only a wrapper with its own method
+// reports.
+func TestReportCacheStatusOfWrapper(t *testing.T) {
+	ctx := context.Background()
+	plain, err := mockfs.NewFs(ctx, "test", "root", nil)
+	require.NoError(t, err)
+	reports := (&fs.Features{}).Fill(ctx, statusFs{plain})
+	require.NotNil(t, reports.ReportCacheStatus)
+	assert.Nil(t, reports.Wrap(plain).ReportCacheStatus)
+	assert.NotNil(t, reports.Wrap(statusFs{plain}).ReportCacheStatus)
+	assert.Nil(t, (&fs.Features{}).Wrap(statusFs{plain}).ReportCacheStatus)
+	assert.Nil(t, reports.Mask(ctx, plain).ReportCacheStatus)
+	reports = (&fs.Features{}).Fill(ctx, statusFs{plain})
+	assert.Nil(t, reports.Disable("ReportCacheStatus").ReportCacheStatus)
+}

@@ -217,8 +217,12 @@ A downloader which is not read from for `--vfs-cache-downloader-idle-time`
 (default 5s) stops, and starts again on the next read. Increase this
 if an application reads slowly, for example when streaming audio. A
 downloader gives up after `--vfs-cache-downloader-max-errors` (default 10)
-errors. A read ends with an error if no byte arrives for a minute. There is no
-minimum speed, so a source which sends a byte now and then can hold it for long.
+errors. A read ends with an error if no byte arrives for a minute. While a
+TelDrive server works and has not refused the read, it waits for Telegram for up
+to 3 minutes. On a mount a program can wait twice as long, about 6 minutes: if
+the read was a read ahead of the kernel, the kernel asks once more before it
+gives the error to the program. There is no minimum speed, so a source which
+sends a byte now and then can hold it for long.
 
 **IMPORTANT** not all file systems support sparse files. In particular
 FAT/exFAT do not. Rclone will perform very badly if the cache

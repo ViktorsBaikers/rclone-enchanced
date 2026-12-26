@@ -211,15 +211,57 @@ func (f *seekableFeed) RangeSeek(ctx context.Context, offset int64, whence int, 
 	return n, err
 }
 
+// patientSource is a remote whose server may need long to get the bytes from
+// the storage behind it.
+type patientSource interface {
+	// StillTries reports whether the server works, so that it is worth to wait
+	// for a read. err is its last error, or nil. It is false if that is the
+	// answer of the server.
+	StillTries(ctx context.Context, err error) bool
+}
+
+// _askServer finds out whether the server works, for the readers who have
+// waited for long. The answer comes later.
+//
+// Call with the mutex held
+func (dls *Downloaders) _askServer(since time.Time) {
+	if dls.patient == nil || time.Since(dls.asked) < askEvery {
+		return
+	}
+	dls.asked = time.Now()
+	last := dls.lastError(since)
+	dls.wg.Go(func() {
+		ctx, cancel := context.WithTimeout(dls.ctx, askTimeout)
+		defer cancel()
+		tries := dls.patient.StillTries(ctx, last)
+		dls.mu.Lock()
+		defer dls.mu.Unlock()
+		if tries {
+			dls.answered = time.Now()
+		} else {
+			dls.answered = time.Time{}
+		}
+	})
+}
+
+// lastError returns the last error of the source since then, or nil.
+func (dls *Downloaders) lastError(since time.Time) error {
+	if last := dls.sourceErr.Load(); last != nil && !last.at.Before(since) {
+		return last.err
+	}
+	return nil
+}
+
 // stallError ends a waiter for which nothing arrives.
 type stallError struct {
-	since time.Time     // when the last byte arrived
-	ended []*downloader // the downloaders it was waiting for
+	since  time.Time     // when the last byte arrived
+	waited time.Duration // since then
+	ended  []*downloader // the downloaders it was waiting for
 }
 
 // Error returns the message without the last error of the source
 func (e *stallError) Error() string {
-	return fmt.Sprintf("no data from the source for %v", stallLimit)
+	return fmt.Sprintf("no data from the source for %v", e.waited.Round(time.Second))
 }
 
 // wait lets the downloaders end, so that the next read starts a new one, and
@@ -236,16 +278,17 @@ func (e *stallError) wait(dls *Downloaders) error {
 	case <-ended:
 	case <-time.After(time.Second):
 	}
-	last := dls.sourceErr.Load()
-	if last == nil || last.at.Before(e.since) {
+	last := dls.lastError(e.since)
+	if last == nil {
 		return e
 	}
 	// Not wrapped: it must not look like a cancelled upload or a missing file.
-	return fmt.Errorf("%w, last error: %v", e, last.err)
+	return fmt.Errorf("%w, last error: %v", e, last)
 }
 
 // _failStalled ends the waiters and the downloaders for which no byte arrived
-// for stallLimit. A younger waiter gets a new downloader in place of its own.
+// for stallLimit. A younger waiter gets a new downloader in place of its own, and
+// so does one whose server works, until patientLimit.
 //
 // Call with the mutex held
 func (dls *Downloaders) _failStalled() {
@@ -269,14 +312,18 @@ func (dls *Downloaders) _failStalled() {
 				}
 			}
 		}
-		if time.Since(w.since) < stallLimit {
+		waited := time.Since(w.since)
+		if waited >= stallLimit-askTimeout-backgroundKickerInterval {
+			dls._askServer(w.since)
+		}
+		if waited < stallLimit || waited < patientLimit && time.Since(dls.answered) < answerValid {
 			waiters = append(waiters, w)
 			continue
 		}
 		for _, dl := range serving {
 			dl.cancel()
 		}
-		w.errChan <- &stallError{since: w.since, ended: serving}
+		w.errChan <- &stallError{since: w.since, waited: waited, ended: serving}
 	}
 	dls.waiters = waiters
 	for _, dl := range dls.dls {

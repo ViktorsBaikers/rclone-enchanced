@@ -836,6 +836,44 @@ func TestCacheQueue(t *testing.T) {
 	require.True(t, ok)
 }
 
+func TestCacheStatus(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.WriteBack = fs.Duration(time.Hour)
+	_, c := newTestCacheOpt(t, opt)
+	started, finish := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(finish) })
+	wait := func(context.Context) error {
+		started <- struct{}{}
+		<-finish
+		return nil
+	}
+	now := time.Now()
+	for i := range 600 {
+		id := c.writeback.Add(0, fmt.Sprintf("%03d", i), int64(i), true, wait)
+		require.NoError(t, c.writeback.SetExpiry(id, now.Add(time.Duration(1000-i)*time.Second), 0))
+		if i == 7 {
+			require.NoError(t, c.writeback.SetExpiry(id, now, 0))
+			<-started
+		}
+	}
+	status := c.Status(500)
+	assert.Equal(t, c.root, status.Dir)
+	assert.Equal(t, 600, status.WaitingFiles)
+	assert.Equal(t, int64(600*599/2), status.WaitingBytes)
+	require.Len(t, status.Files, 500)
+	assert.Equal(t, "007", status.Files[0].Remote)
+	assert.True(t, status.Files[0].Uploading)
+	for i, file := range status.Files[1:] {
+		require.Equal(t, fmt.Sprintf("%03d", 599-i), file.Remote)
+		require.False(t, file.Uploading)
+		require.InDelta(t, 401+i, file.DueIn, 30)
+	}
+	assert.Positive(t, status.FreeBytes)
+	assert.Greater(t, status.TotalBytes, status.FreeBytes)
+	assert.Len(t, c.Status(1000).Files, 600)
+}
+
 func TestCacheQueueSetExpiry(t *testing.T) {
 	_, c := newTestCache(t)
 
