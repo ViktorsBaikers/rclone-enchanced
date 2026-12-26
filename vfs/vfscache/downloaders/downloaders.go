@@ -36,7 +36,8 @@ const (
 	// Without this a source that does not answer holds the reader for hours
 	stallLimit = 60 * time.Second
 	// The same while the server works and has not refused the read: the storage
-	// behind it may need longer. TelDrive itself tries for about 80 s
+	// behind it may need longer. TelDrive itself tries for about 80 s, or 40 s with
+	// download-stream-bots 1
 	patientLimit = 180 * time.Second
 	// how often to ask such a server, how long it may take to answer, and how
 	// long that counts
