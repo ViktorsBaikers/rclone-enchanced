@@ -72,30 +72,12 @@ var cmdSelfUpdate = &cobra.Command{
 	Run: func(command *cobra.Command, args []string) {
 		ctx := context.Background()
 		cmd.CheckArgs(0, 0, command, args)
-		if Opt.Package == "" {
-			Opt.Package = "zip"
-		}
-		gotActionFlags := Opt.Stable || Opt.Beta || Opt.Output != "" || Opt.Version != "" || Opt.Package != "zip"
-		if Opt.Check && !gotActionFlags {
+		if Opt.Check {
 			versionCmd.CheckVersion(ctx)
 			return
 		}
-		if Opt.Package != "zip" {
-			if Opt.Package != "deb" && Opt.Package != "rpm" {
-				fs.Fatalf(nil, "--package should be one of zip|deb|rpm")
-			}
-			if runtime.GOOS != "linux" {
-				fs.Fatalf(nil, ".deb and .rpm packages are supported only on Linux")
-			} else if os.Geteuid() != 0 && !Opt.Check {
-				fs.Fatalf(nil, ".deb and .rpm must be installed by root")
-			}
-			if Opt.Output != "" && !Opt.Check {
-				fmt.Println("Warning: --output is ignored with --package deb|rpm")
-			}
-		}
-		if err := InstallUpdate(context.Background(), &Opt); err != nil {
-			fs.Fatalf(nil, "Error: %v", err)
-		}
+		// rclone.org has no build with the teldrive backend, so an update from there would break every teldrive remote.
+		fs.Fatalf(nil, "selfupdate would replace this fork with the original rclone, which has no teldrive backend. Download a release from %s", versionCmd.ReleasesURL)
 	},
 }
 

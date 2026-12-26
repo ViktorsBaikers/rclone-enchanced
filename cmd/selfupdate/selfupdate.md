@@ -1,3 +1,9 @@
+**This fork does not update itself.** The command only works with `--check`.
+Without it, it stops with an error, because rclone.org has no build with the
+`teldrive` backend. Download a release from
+<https://github.com/ViktorsBaikers/rclone-enchanced/releases>. The rest of this
+page describes the original rclone.
+
 This command downloads the latest release of rclone and replaces the
 currently running binary. The download is verified with a hashsum and
 cryptographically signed signature; see [the release signing
