@@ -18,7 +18,7 @@ ARG TARGETARCH
 ARG TARGETVARIANT
 ARG VERSION
 
-COPY build/rclone-${VERSION}-linux-${TARGETARCH}${TARGETVARIANT:+-$TARGETVARIANT}.zip /tmp/rclone.zip
+COPY build/rclone-enchanced-${VERSION}-linux-${TARGETARCH}${TARGETVARIANT:+-$TARGETVARIANT}.zip /tmp/rclone.zip
 
 RUN unzip /tmp/rclone.zip -d /tmp && \
     mv /tmp/rclone-*-linux-${TARGETARCH}${TARGETVARIANT:+-$TARGETVARIANT}/rclone /usr/local/bin/rclone && \

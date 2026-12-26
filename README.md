@@ -30,7 +30,9 @@ The fork counts its own versions, starting with 1.0.0, which contains rclone
 1.76.1 and later changes from its branch `master`. Install a
 [release](https://github.com/ViktorsBaikers/rclone-enchanced/releases):
 
-- **Debian and Ubuntu:** download the `.deb`, then `sudo dpkg -i rclone-*.deb`.
+- **Debian and Ubuntu:** download the `.deb`, then `sudo apt install ./rclone-enchanced-*.deb`.
+- **Fedora, RHEL and openSUSE:** download the `.rpm` and install it with `dnf` or `zypper`.
+  Both packages replace the package `rclone`; the command is still `rclone`.
 - **Other systems:** unpack the `.zip` and put `rclone` on your `PATH`.
   The macOS files are built without `rclone mount`; use `rclone nfsmount` there.
 - **Docker:** `ghcr.io/viktorsbaikers/rclone-enchanced:latest`.

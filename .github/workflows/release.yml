@@ -90,7 +90,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          sudo dpkg -i "build/rclone-$VERSION-linux-amd64.deb"
+          sudo dpkg -i "build/rclone-enchanced-$VERSION-linux-amd64.deb"
           rclone version | tee /dev/stderr | grep -qF "rclone $VERSION"
           rclone help backend teldrive > /dev/null
           rclone mount --help > /dev/null
@@ -140,12 +140,12 @@ jobs:
               git log --no-merges --format='- %s' "$previous..HEAD"
             fi
           } > notes.md
-          (cd build && sha256sum -- rclone-* > SHA256SUMS)
+          (cd build && sha256sum -- rclone-enchanced-* > SHA256SUMS)
           # A release made on the web page exists already and keeps its text.
           if ! gh release view "$VERSION" > /dev/null 2>&1; then
             prerelease=()
             if [[ $VERSION == *-* ]]; then prerelease=(--prerelease); fi
-            gh release create "$VERSION" --verify-tag --title "rclone $VERSION" --notes-file notes.md "${prerelease[@]}"
+            gh release create "$VERSION" --verify-tag --title "rclone-enchanced ${VERSION#v}" --notes-file notes.md "${prerelease[@]}"
           fi
           gh release upload "$VERSION" --clobber build/*
 
