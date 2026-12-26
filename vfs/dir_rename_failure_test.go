@@ -200,8 +200,8 @@ func TestDirRenameSecondTryInCache(t *testing.T) {
 // failed rename, also by those who open it then.
 func TestRenameFailsForPartlyCachedFile(t *testing.T) {
 	for _, dir := range []bool{false, true} {
-		for _, restart := range []bool{false, true} {
-			t.Run(map[bool]string{false: "file", true: "folder"}[dir]+map[bool]string{true: " restart"}[restart], func(t *testing.T) {
+		for _, then := range []string{"write", "restart", "again", "elsewhere"} {
+			t.Run(map[bool]string{false: "file ", true: "folder "}[dir]+then, func(t *testing.T) {
 				r, f, v := newHookVFS(t)
 				content := make([]byte, 1<<20)
 				for i := range content {
@@ -232,26 +232,39 @@ func TestRenameFailsForPartlyCachedFile(t *testing.T) {
 				require.Error(t, v.Rename(from, to))
 				f.hook = nil
 				unblock()
-				if restart {
-					require.NoError(t, h.Close())
-					v = restartVFS(t, v)
+				name, moved := "d/f", "e"
+				if dir {
+					moved = "e/f"
 				}
-				got, err := v.ReadFile("d/f")
-				require.NoError(t, err)
-				assert.True(t, string(want) == string(got), "second reader")
-				if !restart {
+				if then != "write" {
+					require.NoError(t, h.Close())
+				}
+				switch then {
+				case "restart":
+					v = restartVFS(t, v)
+				case "again":
+					require.NoError(t, v.Rename(name, moved))
+					name = moved
+				case "elsewhere":
+					require.NoError(t, v.Rename(name, "x"))
+					name = "x"
+				}
+				if dir || then == "write" || then == "restart" { // else the upload is the first to read
+					got, err := v.ReadFile(name)
+					require.NoError(t, err)
+					assert.True(t, string(want) == string(got), "second reader")
+				}
+				if then == "write" {
 					_, err = h.WriteAt([]byte("END"), int64(len(want)))
 					require.NoError(t, err)
 					want = append(want, "END"...)
 					require.NoError(t, h.Close())
 				}
 				uploadNow(t, v)
-				assert.True(t, string(want) == getRemote(t, r, "d/f"), "upload")
-				moved := "e"
-				if dir {
-					moved = "e/f"
+				assert.True(t, string(want) == getRemote(t, r, name), "upload")
+				if name != moved {
+					assert.True(t, string(content) == getRemote(t, r, moved), "moved file")
 				}
-				assert.True(t, string(content) == getRemote(t, r, moved), "moved file")
 			})
 		}
 	}
