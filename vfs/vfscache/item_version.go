@@ -81,6 +81,9 @@ func (s source) Size() int64 {
 	return s.Object.Size()
 }
 
+// UnWrap returns the object, for what a wrapped remote can tell of it.
+func (s source) UnWrap() fs.Object { return s.Object }
+
 // Open opens the object after a check of its version.
 func (s source) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	s.item.mu.Lock()

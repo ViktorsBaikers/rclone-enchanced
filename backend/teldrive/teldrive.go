@@ -521,6 +521,19 @@ func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, err
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
 }
 
+// StillTries reports whether TelDrive works, so that a read which gets no bytes
+// may go on waiting for Telegram. err is the last error of the read, or nil: an
+// answer of TelDrive ends the wait, except that Telegram does not find the
+// place for now.
+func (f *Fs) StillTries(ctx context.Context, err error) bool {
+	if code := apiErrorCode(err); code != "" && code != "telegram_part_unavailable" {
+		return false
+	}
+	var user api.UserProfile
+	_, err = f.srv.CallJSON(ctx, &rest.Opts{Method: http.MethodGet, Path: "/api/v1/me"}, nil, &user)
+	return err == nil && user.UserId != 0
+}
+
 // outageNotice is how long the server must be away before the log tells of it.
 const outageNotice = 3 * time.Second
 

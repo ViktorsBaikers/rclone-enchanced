@@ -35,6 +35,15 @@ const (
 	// how long a reader waits without a new byte before it gets an error.
 	// Without this a source that does not answer holds the reader for hours
 	stallLimit = 60 * time.Second
+	// The same while the server works and has not refused the read: the storage
+	// behind it may need longer. TelDrive itself tries for about 80 s, or 40 s with
+	// download-stream-bots 1
+	patientLimit = 180 * time.Second
+	// how often to ask such a server, how long it may take to answer, and how
+	// long that counts
+	askEvery    = 10 * time.Second
+	askTimeout  = 10 * time.Second
+	answerValid = 25 * time.Second
 	// If a downloader is within this range or --buffer-size
 	// whichever is the larger, we will reuse the downloader
 	minWindow = 1024 * 1024
@@ -95,6 +104,7 @@ type Downloaders struct {
 	wg     sync.WaitGroup
 
 	sourceErr atomic.Pointer[sourceError] // last error of src
+	patient   patientSource               // nil if src has no such server
 
 	// Read write
 	mu         sync.Mutex
@@ -107,6 +117,8 @@ type Downloaders struct {
 	closing    bool
 	lostLogged bool      // has logged that the content of the file is lost
 	slowLogged time.Time // when logSlow has logged
+	asked      time.Time // when the server was last asked whether it works
+	answered   time.Time // when it last said so
 }
 
 // waiter is a range we are waiting for and a channel to signal when
@@ -171,6 +183,7 @@ func New(ctx context.Context, item Item, opt *vfscommon.Options, remote string, 
 		src:    src,
 		remote: remote,
 	}
+	dls.patient, _ = fs.UnWrapObject(src).Fs().(patientSource)
 	dls.wg.Go(func() {
 		ticker := time.NewTicker(backgroundKickerInterval)
 		defer ticker.Stop()
