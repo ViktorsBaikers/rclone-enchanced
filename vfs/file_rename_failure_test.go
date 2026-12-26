@@ -6,11 +6,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -158,4 +160,51 @@ func TestRenameChangedFailsInCacheAfterMove(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The changes can not be uploaded under the old name between the failure in the
+// cache and the end of the rename. The program would not get the error, and the new
+// name has the version before them.
+func TestRenameFailsInCacheBeforeUpload(t *testing.T) {
+	r, f, v := newHookVFS(t)
+	putRemote(t, r, "old", "0123456789")
+	putRemote(t, r, "dir/new", "replaced")
+	changeEnd(t, v, "old")
+	h, err := v.Open("dir/new")
+	require.NoError(t, err)
+	item := v.cache.DirtyItem("old")
+	reading, renaming := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	unblock := func() {}
+	f.hook = func(ctx context.Context, op, remote string) error {
+		switch op + " " + remote {
+		case "open dir/new": // the rename waits for it after the failure
+			first.Do(func() {
+				close(reading)
+				<-renaming
+				for end := time.Now().Add(time.Second); item.IsDirty() && time.Now().Before(end); time.Sleep(time.Millisecond) {
+					for _, queued := range v.cache.Queue()["queue"].([]writeback.QueueInfo) {
+						_ = v.cache.QueueSetExpiry(queued.ID, time.Now(), 0)
+					}
+				}
+			})
+		case "moved dir/new":
+			unblock = blockName(t, v, "dir/new")
+			close(renaming)
+		}
+		return nil
+	}
+	var read sync.WaitGroup
+	read.Go(func() { _, _ = h.Read(make([]byte, 1)) })
+	<-reading
+	require.Error(t, v.Rename("old", "dir/new"))
+	assert.True(t, item.IsDirty())
+	unblock()
+	read.Wait()
+	require.NoError(t, h.Close())
+	want := map[string]string{"old": "0123456new", "dir/new": "0123456789"}
+	uploadNow(t, v)
+	view, remote := everyFile(t, v)
+	assert.Equal(t, want, view)
+	assert.Equal(t, want, remote)
 }

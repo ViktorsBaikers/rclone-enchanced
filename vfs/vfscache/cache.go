@@ -1524,8 +1524,9 @@ func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, erro
 
 // RenameCaptured renames the item in cache with the destination from
 // CaptureRename. A directory rename never re-captures. pause, if not nil, may
-// hold the uploads of the item and ends for it. commit, if not nil, has to run
-// its argument, which changes the name.
+// hold the uploads of the item and ends for it. If this fails, it holds them, or
+// one could end before the caller asks for the changes. commit, if not nil, has to
+// run its argument, which changes the name.
 func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture, pause *Pause, commit func(swap func() error) error) (err error) {
 	if commit == nil {
 		commit = func(swap func() error) error { return swap() }

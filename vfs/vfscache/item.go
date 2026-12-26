@@ -3485,7 +3485,11 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		}
 	}
 	item.waited = item.waited && err != nil // a program chose the new name
-	item.admissionChanging, item.pause = false, nil
+	if err == nil || pause == nil {
+		item.admissionChanging, item.pause = false, nil
+	} else if !slices.Contains(pause.items, item) {
+		pause.items = append(pause.items, item)
+	}
 	item.cond.Broadcast()
 	item.mu.Unlock()
 	if err == nil {
