@@ -1637,6 +1637,11 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		close(done)
 	}()
 	ctx = fs.WithUploadAdmissionStore(ctx, &itemAdmissionStore{item: item, generation: generation})
+	if item.opens > 0 {
+		// A download for a reader has changed the time of the data. The last close
+		// sets it back, and the next attempt would not fit the upload that has begun.
+		item._setModTime(item.info.ModTime)
+	}
 	// Transfer the temp file to the remote
 	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
 	if errors.Is(err, fs.ErrorObjectNotFound) && !item.guardActive {
