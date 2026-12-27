@@ -1625,8 +1625,11 @@ func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (e
 		}
 	}
 
-	// Old path should be empty now so remove it
+	// Old path should be empty now so remove it. A reset, which holds the lock,
+	// may just have removed a file that it makes again.
+	c.mu.Lock()
 	c.purgeEmptyDirs(oldDirName[:len(oldDirName)-1], false)
+	c.mu.Unlock()
 
 	fs.Infof(oldDirName, "vfs cache: renamed dir in cache to %q", newDirName)
 	return err

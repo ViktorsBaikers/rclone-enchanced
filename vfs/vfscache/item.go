@@ -2703,6 +2703,21 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 		return SkippedEmpty, 0, nil
 	}
 
+	// After a rename of a folder above, the object is only looked up when it is
+	// needed. Without it the open file would become an empty one.
+	if item.o == nil {
+		return SkippedPendingAccess, 0, nil
+	}
+
+	osPath, err := item.c.createItemDir(item.name) // a rename can have removed it
+	if err != nil {
+		if item.beingReset && !fserrors.IsErrNoSpace(err) {
+			item.beingReset = false
+			item.cond.Broadcast()
+		}
+		return ResetFailed, 0, err
+	}
+
 	item.beingReset = true
 
 	/* Error handling from this point on (setting item.fd and item.beingReset):
@@ -2760,16 +2775,13 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 		fs.Errorf(item.o, "vfs cache item removed when it was writing/uploaded")
 	}
 
-	// can we have an item with no dirty data (so that we can get here) and nil item.o at the same time?
-	fso := item.o
-	checkErr(item._checkObject(fso))
+	checkErr(item._checkObject(item.o))
 	if err != nil {
 		item.beingReset = false
 		item.cond.Broadcast()
 		return ResetFailed, spaceFreed, err
 	}
 
-	osPath := item.c.toOSPath(item.name)
 	checkErr(item._createFile(osPath))
 	if err != nil {
 		item._remove("cache reset failed on _createFile, removed cache data file")
@@ -2782,9 +2794,7 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 	}
 
 	// Create the downloaders
-	if item.o != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
-	}
+	item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 
 	/* The item will stay in the beingReset state if we get an error that prevents us from
 	reaching this point.  The cache purge loop will redo the failed Reset. */

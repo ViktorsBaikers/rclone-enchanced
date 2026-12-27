@@ -166,6 +166,51 @@ func TestResetKeepsVersion(t *testing.T) {
 	assert.NotEqual(t, "BBBBBBBB", string(buf))
 }
 
+// A program goes on with an open file, and what it writes is a change of that,
+// also if the cleaner takes the data after the folder was renamed or together with
+// the folder in the cache.
+func TestResetOfOpenFileInFolder(t *testing.T) {
+	for name, act := range map[string]func(t *testing.T, c *Cache){
+		"folder renamed": func(t *testing.T, c *Cache) {
+			ctx := context.Background()
+			o, err := c.fremote.NewObject(ctx, "d/f")
+			require.NoError(t, err)
+			_, err = c.fremote.Features().Move(ctx, o, "e/f")
+			require.NoError(t, err)
+			require.NoError(t, c.DirRename("d", "e", nil))
+		},
+		"folder removed": func(t *testing.T, c *Cache) {
+			require.NoError(t, os.RemoveAll(c.toOSPath("d")))
+			require.NoError(t, os.RemoveAll(c.toOSPathMeta("d")))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
+			ctx := context.Background()
+			r.WriteObject(ctx, "d/f", "0123456789", time.Now().Add(-time.Hour))
+			o, err := r.Fremote.NewObject(ctx, "d/f")
+			require.NoError(t, err)
+			item, _ := c.get("d/f")
+			require.NoError(t, item.Open(o))
+			buf := make([]byte, 10)
+			_, err = item.ReadAt(buf, 0)
+			require.NoError(t, err)
+			act(t, c)
+			_, _, err = item.Reset()
+			require.NoError(t, err)
+
+			_, err = item.WriteAt([]byte("NEW"), 4)
+			require.NoError(t, err)
+			_, err = item.ReadAt(buf, 0)
+			require.NoError(t, err)
+			assert.Equal(t, "0123NEW789", string(buf))
+			require.NoError(t, item.Close(nil))
+			require.NoError(t, item.store(ctx, nil))
+			assert.Equal(t, "0123NEW789", readRemote(t, r, item.GetName()))
+		})
+	}
+}
+
 // The resets after a full disk are repeated while other files come and go.
 func TestRetryFailedResetsWhileInUse(t *testing.T) {
 	_, c := newWrappedCache(t, func(f fs.Fs) fs.Fs { return f }, 24*time.Hour)
