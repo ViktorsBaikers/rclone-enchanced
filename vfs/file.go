@@ -444,6 +444,16 @@ func (vfs *VFS) replacedObject(ctx context.Context, cachePath string) (fs.Object
 	return o, nil
 }
 
+// _lacksObject reports whether the file was uploaded from the cache, but f has no
+// object. Call with the lock held.
+func (f *File) _lacksObject() bool {
+	if f.o != nil || f.gone {
+		return false
+	}
+	item := f.d.vfs.cache.Item(f._cachePath())
+	return item.WrittenBack() && !item.IsDirty() && item.Exists()
+}
+
 // findObject looks up the remote file if it was uploaded from the cache but the
 // directory entry has no object. Without one the cache would take it for a file
 // that was deleted on the remote.
@@ -451,12 +461,7 @@ func (f *File) findObject() error {
 	for {
 		// With the lock held the path does not change, so no other file has the item
 		f.mu.RLock()
-		cache, remote, name := f.d.vfs.cache, f.d.vfs.f, f._cachePath()
-		find := false
-		if f.o == nil && !f.gone {
-			item := cache.Item(name)
-			find = item.WrittenBack() && !item.IsDirty() && item.Exists()
-		}
+		remote, name, find := f.d.vfs.f, f._cachePath(), f._lacksObject()
 		f.mu.RUnlock()
 		if !find {
 			return nil
