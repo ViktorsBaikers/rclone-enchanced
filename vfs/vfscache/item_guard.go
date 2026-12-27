@@ -269,6 +269,9 @@ func (item *Item) _beginMutation(ctx context.Context, preserveOriginal bool) (be
 	if item.stale {
 		return false, errStale // the bytes would be lost without a word
 	}
+	if err := item._putBack(); err != nil {
+		return false, err
+	}
 	if !item.guardActive {
 		return item._beginWrite()
 	}
@@ -904,6 +907,11 @@ func (item *Item) _beginWrite() (bool, error) {
 		item.admissionChanging = false
 		item.cond.Broadcast()
 		return false, errStale
+	}
+	if err := item._putBack(); err != nil {
+		item.admissionChanging = false
+		item.cond.Broadcast()
+		return false, err
 	}
 	item.info.Dirty = true
 	item.info.Unclosed = item.info.Unclosed || !item.writeWasDirty && !item.guardActive

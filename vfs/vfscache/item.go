@@ -96,6 +96,7 @@ type Item struct {
 	mutationUncertain bool         // a local mutation marker outlived its data sync
 	renames           int          // number of renames, which replace the downloaders
 	unlinked          bool         // the name was removed or taken by another item
+	aside             string       // where the data of the open file is while something is in the way of its name, see _setAside
 	left              bool         // another file has got the name, see Leave
 	stale             bool         // unlinked because the remote object was replaced
 	lost              fs.Object    // the remote does not have this version of the file any more
@@ -738,8 +739,8 @@ func (item *Item) _fsync(release bool) (err error) {
 //
 // call with the lock held
 func (item *Item) _saveSynced(sync bool) (err error) {
-	if item.unlinked {
-		return nil // the metadata path may belong to another item
+	if item.unlinked || item.aside != "" {
+		return nil // the metadata path may belong to another item or can not be there
 	}
 	item._stopSaveTimer()
 	defer func() { item.admissionUnsaved = err != nil }()
@@ -1246,6 +1247,16 @@ func (item *Item) GetSize() (size int64, err error) {
 	return item._getSize()
 }
 
+// _dataPath returns the path of the backing file.
+//
+// call with mutex held
+func (item *Item) _dataPath() string {
+	if item.aside != "" {
+		return item.aside
+	}
+	return item.c.toOSPath(item.name) // No locking in Cache
+}
+
 // _exists returns whether the backing file for the item exists or not
 //
 // call with mutex held
@@ -1253,8 +1264,7 @@ func (item *Item) _exists() bool {
 	if item.unlinked {
 		return false // the path belongs to another item
 	}
-	osPath := item.c.toOSPath(item.name) // No locking in Cache
-	_, err := os.Stat(osPath)
+	_, err := os.Stat(item._dataPath())
 	return err == nil
 }
 
@@ -1367,9 +1377,10 @@ func (item *Item) openUnlessUploaded(o fs.Object, uploads int) (err error) {
 		if err == nil || err == errUploaded {
 			break
 		}
-		fs.Errorf(item.name, "vfs cache: failed to open item: %v", err)
+		name := item.GetName()
+		fs.Errorf(name, "vfs cache: failed to open item: %v", err)
 		if !fserrors.IsErrNoSpace(err) && err.Error() != "no space left on device" {
-			fs.Errorf(item.name, "Non-out-of-space error encountered during open")
+			fs.Errorf(name, "Non-out-of-space error encountered during open")
 			break
 		}
 		item.c.KickCleaner()
@@ -1411,6 +1422,9 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 	osPath, err := item.c.createItemDir(item.name) // No locking in Cache
 	if err != nil {
 		return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
+	}
+	if err = item._putBack(); err != nil {
+		return err
 	}
 
 	version := item.info.Fingerprint
@@ -1933,7 +1947,7 @@ func (item *Item) saveRead() {
 		item.cond.Wait()
 	}
 	if item.fd == nil || item.info.Rs.Size() == item.savedRead || item.info.Dirty || item._mustSync() ||
-		item.unlinked || item.admissionChanging || item.admissionErr != nil {
+		item.unlinked || item.aside != "" || item.admissionChanging || item.admissionErr != nil {
 		return
 	}
 	info, osPathMeta := item.info, item.c.toOSPathMeta(item.name)
@@ -2073,8 +2087,13 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 		if item.info.Dirty && !item._isUnchanged() {
 			checkErr(item._syncData())
 		}
+		blocked := item._putBack()
 		checkErr(item.fd.Close())
 		item.fd = nil
+		if blocked != nil {
+			item._remove("something is in the way of its name")
+			return err
+		}
 	}
 	if item.modified {
 		item.info.Unclosed = false
@@ -2489,8 +2508,8 @@ func (item *Item) _removeFile(reason string) {
 	if item.unlinked {
 		return // the path belongs to another item
 	}
-	osPath := item.c.toOSPath(item.name) // No locking in Cache
-	err := os.Remove(osPath)
+	err := os.Remove(item._dataPath())
+	item.aside = ""
 	if err != nil {
 		if !notExist(err) {
 			fs.Errorf(item.name, "vfs cache: failed to remove cache file as %s: %v", reason, err)
@@ -2710,6 +2729,9 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 	}
 
 	osPath, err := item.c.createItemDir(item.name) // a rename can have removed it
+	if err == nil {
+		err = item._putBack()
+	}
 	if err != nil {
 		if item.beingReset && !fserrors.IsErrNoSpace(err) {
 			item.beingReset = false
@@ -3033,8 +3055,7 @@ func (item *Item) _setModTime(modTime time.Time) {
 		return // the path belongs to another item
 	}
 	fs.Debugf(item.name, "vfs cache: setting modification time to %v", modTime)
-	osPath := item.c.toOSPath(item.name) // No locking in Cache
-	err := os.Chtimes(osPath, modTime, modTime)
+	err := os.Chtimes(item._dataPath(), modTime, modTime)
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to set modification time of cached file: %v", err)
 	}
@@ -3525,26 +3546,32 @@ func (item *Item) move(name, newName string, sync, overwrites bool, pause *Pause
 	c := item.c
 	c.beginMove(name, newName)
 	defer c.endMove(name, newName)
-	item.mu.Lock()
-	record, saves := "", item.saves
-	hasData := item.fd != nil || item._exists()
-	if hasData {
-		record, err = item._recordMove(name, newName, sync, pause)
+	record, saves := "", 0
+	recordMove := func() (err error) {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		record, saves = "", item.saves
+		if item._hasData() {
+			if record, err = item._recordMove(name, newName, sync, pause); err != nil && item._setAside(err) {
+				err = nil
+			}
+		}
+		return err
 	}
-	item.mu.Unlock()
-	if err != nil {
+	if err = recordMove(); err != nil {
 		return nil, err
 	}
 	err = commit(func() (err error) {
 		for {
-			if replaced, err = item.swap(name, newName, record, overwrites, pause); err != errDataAppeared {
+			replaced, err = item.swap(name, newName, record, overwrites, pause)
+			if err == errSetAside {
+				err = os.Remove(record)
+				record = ""
+			} else if err == errDataAppeared {
+				err = recordMove()
+			} else {
 				return err
 			}
-			hasData = true
-			item.mu.Lock()
-			saves = item.saves
-			record, err = item._recordMove(name, newName, sync, pause)
-			item.mu.Unlock()
 			if err != nil {
 				return err
 			}
@@ -3556,7 +3583,7 @@ func (item *Item) move(name, newName string, sync, overwrites bool, pause *Pause
 		}
 		return nil, err
 	}
-	if hasData {
+	if record != "" {
 		item.mu.Lock()
 		item._finishMove(name, record, sync, saves)
 		item.mu.Unlock()
@@ -3614,6 +3641,72 @@ func (item *Item) _record(info Info, sync bool, record string) (string, error) {
 // errDataAppeared says that the item was opened after the look for its data.
 var errDataAppeared = errors.New("vfs cache item: opened during a move")
 
+// errSetAside says that the item can have the new name, but not its data.
+var errSetAside = errors.New("vfs cache item: data was set aside")
+
+// _hasData reports whether the item has data that moves with its name.
+//
+// call with the lock held
+func (item *Item) _hasData() bool {
+	return item.aside == "" && (item.fd != nil || item._exists())
+}
+
+// _setAside takes the data of a file without changes away from its name, if
+// programs have it open and it can not follow a rename because of cause. The
+// remote file has its new name already, so the item has to get that too, or what
+// the programs write would be lost or get the old name. _putBack ends it.
+//
+// call with the lock held
+func (item *Item) _setAside(cause error) bool {
+	if item.unlinked || item.info.Dirty || item.opens == 0 && item.handles == 0 {
+		return false
+	}
+	fs.Errorf(item.name, "vfs cache: the data of the open file can not follow a rename yet: %v", cause)
+	if item.fd == nil {
+		item._remove("it can not follow a rename")
+		return !item._exists()
+	}
+	err := createDir(item.c.metaTmp)
+	var tmp *os.File
+	if err == nil {
+		tmp, err = os.CreateTemp(item.c.metaTmp, ".aside-*") // the next start removes it
+	}
+	if err == nil {
+		if err = errors.Join(tmp.Close(), os.Rename(item.c.toOSPath(item.name), tmp.Name())); err != nil {
+			err = errors.Join(err, os.Remove(tmp.Name()))
+		}
+	}
+	if err != nil {
+		fs.Errorf(item.name, "vfs cache: failed to set the data aside: %v", err)
+		return false
+	}
+	item._removeMeta("its data was set aside")
+	item.aside = tmp.Name()
+	return true
+}
+
+// _putBack gives the data its name after _setAside, before anything changes it
+// or looks for it there.
+//
+// call with the lock held
+func (item *Item) _putBack() error {
+	if item.aside == "" || item.unlinked {
+		return nil
+	}
+	osPath, err := item.c.createItemDir(item.name)
+	if err == nil {
+		err = rename(item.aside, osPath)
+	}
+	if err == nil {
+		item.aside = ""
+		err = syncDir(filepath.Dir(osPath))
+	}
+	if err != nil {
+		return fmt.Errorf("vfs cache item: the data can not have its name after a rename: %w", err)
+	}
+	return nil
+}
+
 // swap moves the data of the item, if there is a record, to newName and gives
 // it that name. It returns the item which had the name before, if any. If there
 // is data without a record it returns errDataAppeared. overwrites is as for
@@ -3631,7 +3724,7 @@ func (item *Item) swap(name, newName, record string, overwrites bool, pause *Pau
 	if item.unlinked {
 		return nil, errUnlinked
 	}
-	if record == "" && (item.fd != nil || item._exists()) {
+	if record == "" && item._hasData() {
 		return nil, errDataAppeared // or it would stay behind under the old name
 	}
 	if replaced != nil && !overwrites && replaced.info.Dirty {
@@ -3662,6 +3755,9 @@ func (item *Item) swap(name, newName, record string, overwrites bool, pause *Pau
 				_ = replaced.fd.Close()
 				replaced.fd = nil
 			}
+			if item._setAside(err) {
+				return nil, errSetAside
+			}
 			return nil, err
 		}
 	} else {
@@ -3673,6 +3769,9 @@ func (item *Item) swap(name, newName, record string, overwrites bool, pause *Pau
 	if replaced != nil {
 		replaced._stopSaveTimer()
 		replaced._waitDisk()
+		if replaced.aside != "" {
+			replaced._removeFile("replaced by another file")
+		}
 		replaced.unlinked = true
 	}
 	item._waitDisk()

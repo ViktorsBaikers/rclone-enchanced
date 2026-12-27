@@ -176,9 +176,9 @@ func TestRenameStressWithFailures(t *testing.T) {
 					}
 					if err == nil && closeErr == nil {
 						s.contents = s.contents[:off] + text + s.contents[off+len(text):]
-					} else if locked || strings.Contains(fmt.Sprint(err, closeErr), "internal error") {
+					} else if locked || !strings.Contains(fmt.Sprint(err), "the data can not have its name") {
 						assert.NoError(t, errors.Join(err, closeErr), name)
-					} // else its folder moved without its unchanged file
+					} // else something is still in the way of the new name of its folder
 				}
 				moving.RUnlock()
 			}

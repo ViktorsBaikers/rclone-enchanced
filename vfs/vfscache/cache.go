@@ -1142,7 +1142,7 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 			continue
 		}
 		if err != nil {
-			fs.Infof(item.name, "vfs cache: guarded generation stays held: %v", err)
+			fs.Infof(item.GetName(), "vfs cache: guarded generation stays held: %v", err)
 		}
 		if adopted {
 			// The clean item is discoverable through a normal listing, which
