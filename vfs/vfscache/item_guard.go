@@ -266,8 +266,11 @@ func (item *Item) _admissionStateLocked() (fs.UploadAdmissionState, bool) {
 // authoritative file. Call with item.mu held; item.mu may be released during
 // backend calls, which the mutation gate protects across all handles.
 func (item *Item) _beginMutation(ctx context.Context, preserveOriginal bool) (began bool, err error) {
-	if item.stale {
-		return false, errStale // the bytes would be lost without a word
+	if item.stale != nil {
+		return false, item.stale // the bytes would be lost without a word
+	}
+	if err := item._putBack(); err != nil {
+		return false, err
 	}
 	if !item.guardActive {
 		return item._beginWrite()
@@ -900,10 +903,15 @@ func (item *Item) _beginWrite() (bool, error) {
 			return false, fmt.Errorf("vfs cache item: failed to sync data: %w", err)
 		}
 	}
-	if item.stale { // replaced on the remote while the lock was free
+	if item.stale != nil { // set while the lock was free
 		item.admissionChanging = false
 		item.cond.Broadcast()
-		return false, errStale
+		return false, item.stale
+	}
+	if err := item._putBack(); err != nil {
+		item.admissionChanging = false
+		item.cond.Broadcast()
+		return false, err
 	}
 	item.info.Dirty = true
 	item.info.Unclosed = item.info.Unclosed || !item.writeWasDirty && !item.guardActive

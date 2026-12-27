@@ -1142,7 +1142,7 @@ func (c *Cache) ReconcileGuarded(ctx context.Context) {
 			continue
 		}
 		if err != nil {
-			fs.Infof(item.name, "vfs cache: guarded generation stays held: %v", err)
+			fs.Infof(item.GetName(), "vfs cache: guarded generation stays held: %v", err)
 		}
 		if adopted {
 			// The clean item is discoverable through a normal listing, which
@@ -1303,7 +1303,7 @@ func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
 	item, _ := c._get(name)
 	item.mu.Lock()
 	if (created || item.left) && item.handles > 0 && item.owner != owner && !item.info.Dirty {
-		item.stale = true
+		item.stale = errStale
 		item.mu.Unlock()
 		c.mu.Unlock()
 		c.remove(name, item, "file was deleted or replaced on the remote")
@@ -1400,7 +1400,7 @@ func (c *Cache) detachOther(item *Item, o fs.Object, uploads int) bool {
 		c.mu.Unlock()
 		return true
 	}
-	item.stale = true
+	item.stale = errStale
 	c._detach(item, "stale (remote is different)")
 	c.mu.Unlock()
 	item._unlink()
@@ -1643,25 +1643,33 @@ func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (e
 // writes to one that it has open would get lost under the old name, so that fails.
 func (c *Cache) LeftBehind(dir string) (changed []string) {
 	for _, name := range c.below(clean(dir) + "/") {
-		c.mu.Lock()
-		item := c.item[name]
-		if item == nil {
-			c.mu.Unlock()
-			continue
-		}
-		item.mu.Lock()
-		if item.info.Dirty {
+		if c.StaysBehind(name) {
 			changed = append(changed, name)
-			c.mu.Unlock()
-		} else {
-			item.stale = true
-			c._detach(item, "left behind by the rename of a folder")
-			c.mu.Unlock()
-			item._unlink()
 		}
-		item.mu.Unlock()
 	}
 	return changed
+}
+
+// StaysBehind is LeftBehind for one file, which Rename could not take along. It
+// reports whether that has unsent changes.
+func (c *Cache) StaysBehind(name string) (changed bool) {
+	c.mu.Lock()
+	item := c.item[clean(name)]
+	if item == nil {
+		c.mu.Unlock()
+		return false
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.info.Dirty {
+		c.mu.Unlock()
+		return true
+	}
+	item.stale = errLeftBehind
+	c._detach(item, "left behind by a rename")
+	c.mu.Unlock()
+	item._unlink()
+	return false
 }
 
 // dropUnused forgets the item of name if it is nothing but the name. Somebody who

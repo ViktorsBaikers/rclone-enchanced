@@ -686,7 +686,8 @@ Two other kinds of files also wait in the cache. Their errors name the way out:
 - the remote has another file with this name: rename this one or delete the
   other one on the remote. rclone looks again every 5 minutes and then uploads
   this one, without a restart. If a program writes this one again, it replaces
-  the other one;
+  the other one. If the other one has the same size and hash, as when a kill came
+  right after the upload, rclone takes this one as uploaded by itself;
 - data whose metadata can not be read, see above.
 
 ## Limitations
