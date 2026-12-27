@@ -257,7 +257,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c.cond = sync.Cond{L: &c.mu}
 
 	c.reserveMu.Lock()
-	c._fillReserve()
+	_ = c._fillReserve() // logged there
 	c.reserveMu.Unlock()
 	c.hasCleaner.Store(true)
 	c.syncWG.Go(func() { c.cleaner(ctx) })
@@ -394,7 +394,7 @@ func (c *Cache) withReserve(save func() error) error {
 		}
 		err = save()
 	}
-	c._fillReserve()
+	_ = c._fillReserve() // logged there
 	return err
 }
 
@@ -2357,7 +2357,7 @@ func (c *Cache) clean(kicked bool) {
 	}
 
 	c.reserveMu.Lock()
-	c._fillReserve()
+	_ = c._fillReserve() // logged there
 	c.reserveMu.Unlock()
 
 	// Was kicked?
