@@ -100,7 +100,7 @@ type Item struct {
 	unlinked          bool         // the name was removed or taken by another item
 	aside             string       // where the data of the open file is while something is in the way of its name, see _setAside
 	left              bool         // another file has got the name, see Leave
-	stale             bool         // unlinked because the remote object was replaced
+	stale             error        // unlinked while it is open, and why a write would be lost
 	lost              fs.Object    // the remote does not have this version of the file any more
 	lostUntil         time.Time    // when to ask for it again, as it can come back from the trash
 	mayReplace        bool         // dirty and renamed, sent before or from an earlier run, so it can replace a remote file unknown here
@@ -210,6 +210,7 @@ var (
 	errHeldCutOff error = &writeback.HeldError{Reason: errCutOff.Error()}
 	errUnlinked         = errors.New("vfs cache: file was removed or replaced before this handle used it")
 	errStale            = errors.New("vfs cache: file was replaced on the remote while it was open")
+	errLeftBehind       = errors.New("vfs cache: file was renamed while it was open, but its cached data could not follow: open it again to change it")
 )
 
 // fsync is replaced in tests.

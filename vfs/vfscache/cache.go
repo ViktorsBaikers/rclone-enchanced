@@ -1303,7 +1303,7 @@ func (c *Cache) HandleItem(name string, owner any, created bool) *Item {
 	item, _ := c._get(name)
 	item.mu.Lock()
 	if (created || item.left) && item.handles > 0 && item.owner != owner && !item.info.Dirty {
-		item.stale = true
+		item.stale = errStale
 		item.mu.Unlock()
 		c.mu.Unlock()
 		c.remove(name, item, "file was deleted or replaced on the remote")
@@ -1400,7 +1400,7 @@ func (c *Cache) detachOther(item *Item, o fs.Object, uploads int) bool {
 		c.mu.Unlock()
 		return true
 	}
-	item.stale = true
+	item.stale = errStale
 	c._detach(item, "stale (remote is different)")
 	c.mu.Unlock()
 	item._unlink()
@@ -1665,7 +1665,7 @@ func (c *Cache) StaysBehind(name string) (changed bool) {
 		c.mu.Unlock()
 		return true
 	}
-	item.stale = true
+	item.stale = errLeftBehind
 	c._detach(item, "left behind by a rename")
 	c.mu.Unlock()
 	item._unlink()

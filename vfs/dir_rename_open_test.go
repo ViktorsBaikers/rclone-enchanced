@@ -250,6 +250,9 @@ func TestRenameLosesDataOfOpenFile(t *testing.T) {
 			unblock()
 			_, err = h.WriteAt([]byte("NEW"), 2)
 			require.Error(t, err)
+			if lost == "not kept" {
+				assert.ErrorContains(t, err, "its cached data could not follow")
+			}
 			_ = h.Close()
 			uploadNow(t, v)
 			want := map[string]string{"b": contents}
