@@ -1,6 +1,7 @@
 package teldrive
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -191,7 +192,10 @@ func (s *moveServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPatch && action == "":
 		var body api.UpdateFileInformation
 		assert.NoError(s.t, json.NewDecoder(r.Body).Decode(&body))
-		name = body.Name
+		if body.ModTime != nil {
+			file.ModTime = *body.ModTime
+		}
+		name = cmp.Or(body.Name, name)
 	default:
 		s.t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusBadRequest)

@@ -142,3 +142,40 @@ func TestKillDuringUpload(t *testing.T) {
 		})
 	}
 }
+
+// The server has a later file with the contents of one that waits for its upload. That
+// is taken as uploaded and gets the time of the one that waited.
+func TestWaitingFileIsOnServer(t *testing.T) {
+	cacheDir := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { require.NoError(t, config.SetCacheDir(cacheDir)) })
+	s := newWrapServer(t)
+	mount := func(writeBack time.Duration) *vfs.VFS {
+		ctx, opt := wrapContext(t), vfscommon.Opt
+		opt.CacheMode, opt.WriteBack = vfscommon.CacheModeFull, rclonefs.Duration(writeBack)
+		return vfs.New(ctx, s.plain(ctx, "", false), &opt)
+	}
+	s.put("film", 1000, []byte("base"))
+	v := mount(time.Hour)
+	defer func() { v.Shutdown() }()
+	require.NoError(t, v.WriteFile("film", []byte("mine"), 0o600))
+	node, err := v.Stat("film")
+	require.NoError(t, err)
+	modTime := node.ModTime()
+	v.Shutdown()
+	s.put("film", time.Now().Add(time.Hour).Unix(), []byte("mine"))
+	s.mu.Lock()
+	id := s.at("film").Id
+	s.mu.Unlock()
+
+	v = mount(20 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.at("film").ModTime.Equal(modTime.Truncate(time.Second))
+	}, 20*time.Second, 20*time.Millisecond)
+	assert.Zero(t, s.requested("POST /api/v1/uploads"))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Equal(t, id, s.at("film").Id)
+}
