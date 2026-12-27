@@ -400,7 +400,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			}
 			// The changes of the file that was replaced must not follow.
 			d.vfs.cache.Remove(newPath)
-			if d.vfs.cache.DirtyItem(oldPath) != nil {
+			if d.vfs.cache.StaysBehind(oldPath) {
 				return fmt.Errorf("the file on the remote was renamed to %q, but its changes have the old name, so keep both as they are until the upload: %w", newPath, err)
 			}
 		}

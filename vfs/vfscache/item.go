@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/operations"
@@ -1264,8 +1265,8 @@ func (item *Item) _exists() bool {
 	if item.unlinked {
 		return false // the path belongs to another item
 	}
-	_, err := os.Stat(item._dataPath())
-	return err == nil
+	fi, err := os.Stat(item._dataPath())
+	return err == nil && !fi.IsDir() // which is only in the way
 }
 
 // Exists returns whether the backing file for the item exists or not
@@ -1423,7 +1424,9 @@ func (item *Item) open(o fs.Object, uploads int) (err error) {
 	if err != nil {
 		return fmt.Errorf("vfs cache item: createItemDir failed: %w", err)
 	}
-	if err = item._putBack(); err != nil {
+	if err = item._putBack(); errors.Is(err, os.ErrNotExist) && item.opens == 0 && item.graceTimer != nil {
+		item.aside = "" // the data is lost and nobody uses it, so it is fetched again below
+	} else if err != nil {
 		return err
 	}
 
@@ -2791,6 +2794,7 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 	}
 
 	spaceFreed = item.info.Rs.Size()
+	fingerprint := item.info.Fingerprint
 
 	// This should not be possible.  We get here only if cache data is not dirty.
 	if item._remove("cache out of space, item is clean") {
@@ -2798,6 +2802,9 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 	}
 
 	checkErr(item._checkObject(item.o))
+	if sameVersion(fingerprint, item.info.Fingerprint) {
+		item.info.Fingerprint = fingerprint // it lacks the hash if the file has just moved on the remote
+	}
 	if err != nil {
 		item.beingReset = false
 		item.cond.Broadcast()
@@ -3666,22 +3673,17 @@ func (item *Item) _setAside(cause error) bool {
 		item._remove("it can not follow a rename")
 		return !item._exists()
 	}
+	aside := filepath.Join(item.c.metaTmp, ".aside-"+uuid.NewString()) // the next start removes it
 	err := createDir(item.c.metaTmp)
-	var tmp *os.File
 	if err == nil {
-		tmp, err = os.CreateTemp(item.c.metaTmp, ".aside-*") // the next start removes it
-	}
-	if err == nil {
-		if err = errors.Join(tmp.Close(), os.Rename(item.c.toOSPath(item.name), tmp.Name())); err != nil {
-			err = errors.Join(err, os.Remove(tmp.Name()))
-		}
+		err = os.Rename(item.c.toOSPath(item.name), aside)
 	}
 	if err != nil {
 		fs.Errorf(item.name, "vfs cache: failed to set the data aside: %v", err)
 		return false
 	}
 	item._removeMeta("its data was set aside")
-	item.aside = tmp.Name()
+	item.aside = aside
 	return true
 }
 
@@ -3695,11 +3697,19 @@ func (item *Item) _putBack() error {
 	}
 	osPath, err := item.c.createItemDir(item.name)
 	if err == nil {
-		err = rename(item.aside, osPath)
-	}
-	if err == nil {
+		aside := item.aside
 		item.aside = ""
-		err = syncDir(filepath.Dir(osPath))
+		// The metadata goes first: a start after a kill drops it if there is no
+		// data, but keeps data without metadata as possibly unsent.
+		if err = item._save(); err == nil {
+			err = os.Rename(aside, osPath) // rename takes missing data for none
+		}
+		if err != nil {
+			item._removeMeta("its data can not follow")
+			item.aside = aside
+		} else {
+			err = syncDir(filepath.Dir(osPath))
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("vfs cache item: the data can not have its name after a rename: %w", err)

@@ -20,7 +20,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var stressTime = flag.Duration("rename-stress-time", time.Second, "How long to run TestRenameStressWithFailures")
+var (
+	stressTime = flag.Duration("rename-stress-time", time.Second, "How long to run TestRenameStressWithFailures and TestBlockedRenameStress")
+	stressSeed = flag.Int64("rename-stress-seed", 0, "The only seed of TestBlockedRenameStress")
+)
 
 // Files are changed, renamed, uploaded and removed from the cache at once, and
 // folders renamed, while something is in the way of some new names in the cache. A

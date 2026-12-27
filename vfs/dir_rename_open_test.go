@@ -177,3 +177,111 @@ func TestRenameFailsWithOpenFile(t *testing.T) {
 		})
 	}
 }
+
+// renameBlocked renames the open file name to newName, which has a folder in the way
+// in the cache then. also runs after the remote has done its part.
+func renameBlocked(t *testing.T, v *VFS, name, newName string, also func()) (unblock func()) {
+	f := v.f.(*hookFs)
+	f.hook = func(ctx context.Context, op, remote string) error {
+		if op == "moved" {
+			unblock = blockName(t, v, newName)
+			also()
+		}
+		return nil
+	}
+	require.NoError(t, v.Rename(name, newName), "the file has no changes")
+	f.hook = nil
+	return unblock
+}
+
+// What is in the way does not count as the data of a file that nobody has read yet.
+func TestRenameAgainWithUnusedHandle(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	putRemote(t, r, "a", "0123456789")
+	h, err := v.OpenFile("a", os.O_RDWR, 0)
+	require.NoError(t, err)
+	unblock := renameBlocked(t, v, "a", "b", func() {})
+	require.NoError(t, v.Rename("b", "c"))
+	unblock()
+	_, err = h.WriteAt([]byte("NEW"), 2)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	uploadNow(t, v)
+	want := map[string]string{"c": "01NEW56789"}
+	view, remote := everyFile(t, v)
+	assert.Equal(t, want, view)
+	assert.Equal(t, want, remote)
+}
+
+// The data of the open file is lost while it waits for its name, or can't be kept
+// for it at all. The program has to know that its changes have no place.
+func TestRenameLosesDataOfOpenFile(t *testing.T) {
+	const contents = "0123456789"
+	for _, lost := range []string{"deleted", "not kept"} {
+		t.Run(lost, func(t *testing.T) {
+			r, _, v := newHookVFS(t)
+			putRemote(t, r, "a", contents)
+			h, err := v.OpenFile("a", os.O_RDWR, 0)
+			require.NoError(t, err)
+			_, err = h.ReadAt(make([]byte, 4), 0)
+			require.NoError(t, err)
+			tmp := filepath.Join(config.GetCacheDir(), "vfsMeta", "#vfsMetaTmp")
+			require.DirExists(t, tmp)
+			unblock := renameBlocked(t, v, "a", "b", func() {
+				if lost == "not kept" {
+					require.NoError(t, os.Rename(tmp, tmp+"-gone"))
+					require.NoError(t, os.WriteFile(tmp, nil, 0o600))
+				}
+			})
+			if lost == "not kept" {
+				require.NoError(t, os.Remove(tmp))
+				require.NoError(t, os.Rename(tmp+"-gone", tmp))
+			} else {
+				deleted := 0
+				require.NoError(t, filepath.WalkDir(tmp, func(osPath string, d os.DirEntry, err error) error {
+					if err == nil && strings.HasPrefix(d.Name(), ".aside-") {
+						deleted++
+						return os.Remove(osPath)
+					}
+					return err
+				}))
+				require.Equal(t, 1, deleted)
+			}
+			unblock()
+			_, err = h.WriteAt([]byte("NEW"), 2)
+			require.Error(t, err)
+			_ = h.Close()
+			uploadNow(t, v)
+			want := map[string]string{"b": contents}
+			view, remote := everyFile(t, v)
+			assert.Equal(t, want, view)
+			assert.Equal(t, want, remote)
+			h, err = v.OpenFile("b", os.O_RDWR|os.O_APPEND, 0)
+			require.NoError(t, err)
+			appendTo(t, h, "+")
+			uploadNow(t, v)
+			assert.Equal(t, contents+"+", getRemote(t, r, "b"))
+		})
+	}
+}
+
+// The data that has got its name later survives a kill as what it is.
+func TestRenameBlockedThenKilled(t *testing.T) {
+	r, _, v := newHookVFS(t)
+	putRemote(t, r, "a", "0123456789")
+	h, err := v.OpenFile("a", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	_, err = h.ReadAt(make([]byte, 4), 0)
+	require.NoError(t, err)
+	unblock := renameBlocked(t, v, "a", "b", func() {})
+	unblock()
+	again, err := v.OpenFile("b", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	_, err = again.ReadAt(make([]byte, 4), 0)
+	require.NoError(t, err)
+	stats := v.cache.Stats()
+	assert.FileExists(t, filepath.Join(stats["path"].(string), "b"))
+	assert.FileExists(t, filepath.Join(stats["pathMeta"].(string), "b"), "a start keeps data without this as possibly unsent")
+	require.NoError(t, again.Close())
+	require.NoError(t, h.Close())
+}
