@@ -28,7 +28,6 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool)
 	if len(pause.items) == 0 && !replaces || c.guarded() {
 		return nil
 	}
-	c.makeRoom(newName)
 	info := Info{
 		MoveCheck: true, Fingerprint: fs.Fingerprint(c.ctx, o, c.opt.FastFingerprint),
 		Dirty: c.DirtyItem(name) != nil,
@@ -37,6 +36,8 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool)
 		if err := c.checkRoom(clean(newName)); err != nil {
 			return err
 		}
+	} else {
+		c.makeRoom(newName)
 	}
 	if err := c.fillRecord(&info, clean(name), clean(newName)); err != nil {
 		return err
@@ -49,6 +50,7 @@ func (pause *Pause) RecordMove(name, newName string, o fs.Object, replaces bool)
 // checkRoom finds out whether a file in the cache can get newName, as long as the
 // one on the remote has not moved.
 func (c *Cache) checkRoom(newName string) error {
+	c.makeRoom(newName)
 	osPath, err := c.createItemDir(newName)
 	if err != nil {
 		return err
@@ -56,7 +58,7 @@ func (c *Cache) checkRoom(newName string) error {
 	if fi, err := os.Lstat(osPath); err == nil && !fi.Mode().IsRegular() {
 		return fmt.Errorf("vfs cache: something that is no file is in the way in the cache: %q", osPath)
 	}
-	return nil
+	return c.checkReserve()
 }
 
 // ReplacesUnknown reports whether the changes under name are to replace a file on
@@ -82,6 +84,14 @@ func (pause *Pause) RecordDirMove(name, newName string) (err error) {
 		return nil
 	}
 	c.makeRoom(newName)
+	from, to := clean(name), clean(newName)
+	for _, file := range c.below(from + "/") {
+		if c.InUse(file) { // also without changes, as a program that has it open can make some
+			if err = c.checkRoom(to + file[len(from):]); err != nil {
+				return err
+			}
+		}
+	}
 	info := Info{MoveCheck: true, MoveDir: true}
 	names := make([]string, len(pause.items))
 	for i, item := range pause.items {

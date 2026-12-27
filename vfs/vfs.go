@@ -1021,7 +1021,13 @@ func (vfs *VFS) setUploaded(name string, o fs.Object) {
 	if vfs.Opt.Links {
 		leaf = strings.TrimSuffix(name, fs.LinkSuffix)
 	}
-	if f, ok := vfs.root.cachedNode(leaf).(*File); ok && f.CachePath() == name && f.getObject() != o {
+	f, _ := vfs.root.cachedNode(leaf).(*File)
+	if dir := vfs.root.cachedDir(vfscommon.FindParent(leaf)); f == nil && dir != nil {
+		dir.mu.RLock()
+		f = dir.dropped[path.Base(leaf)].Value() // a program can still have it open
+		dir.mu.RUnlock()
+	}
+	if f != nil && f.CachePath() == name && f.getObject() != o {
 		f.setObject(o)
 	}
 }

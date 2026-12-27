@@ -257,7 +257,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	c.cond = sync.Cond{L: &c.mu}
 
 	c.reserveMu.Lock()
-	c._fillReserve()
+	_ = c._fillReserve() // logged there
 	c.reserveMu.Unlock()
 	c.hasCleaner.Store(true)
 	c.syncWG.Go(func() { c.cleaner(ctx) })
@@ -394,17 +394,30 @@ func (c *Cache) withReserve(save func() error) error {
 		}
 		err = save()
 	}
-	c._fillReserve()
+	_ = c._fillReserve() // logged there
 	return err
 }
 
+// checkReserve fails if the disk is so full that the metadata of a file could not
+// be saved.
+func (c *Cache) checkReserve() error {
+	c.reserveMu.Lock()
+	defer c.reserveMu.Unlock()
+	err := c._fillReserve()
+	if fi, statErr := os.Stat(filepath.Join(c.metaTmp, reserveFile)); err != nil && (statErr != nil || fi.Size() < reserveStep) {
+		return fmt.Errorf("vfs cache: no space for metadata: %w", err)
+	}
+	return nil
+}
+
 // _fillReserve makes the reserve as large as it should be, or as the disk allows.
+// Then it returns an error.
 //
 // Call with reserveMu held.
-func (c *Cache) _fillReserve() {
+func (c *Cache) _fillReserve() error {
 	osPath := filepath.Join(c.metaTmp, reserveFile)
 	if fi, err := os.Stat(osPath); err == nil && fi.Size() >= reserveSize {
-		return
+		return nil
 	}
 	err := createDir(c.metaTmp)
 	if err == nil {
@@ -419,6 +432,7 @@ func (c *Cache) _fillReserve() {
 	if err != nil {
 		fs.Debugf(c.fremote, "vfs cache: no full reserve for metadata: %v", err)
 	}
+	return err
 }
 
 // finishSaves finishes the moves which a crash interrupted and removes
@@ -1338,12 +1352,15 @@ var errUploaded = errors.New("vfs cache: the file was uploaded or replaced meanw
 // it is read again if one ends meanwhile: the uploaded file would be taken for
 // one that was deleted on the remote. again is HandleItem for the file, or fails
 // if that is gone.
-func (c *Cache) OpenHandle(item *Item, object func() fs.Object, again func() (*Item, error)) (*Item, error) {
+func (c *Cache) OpenHandle(item *Item, object func() (fs.Object, error), again func() (*Item, error)) (*Item, error) {
 	for {
 		item.mu.Lock()
 		uploads := item.uploads
 		item.mu.Unlock()
-		o := object()
+		o, err := object()
+		if err != nil {
+			return item, err
+		}
 		if c.detachOther(item, o, uploads) {
 			fresh, err := again()
 			if err != nil {
@@ -1510,8 +1527,9 @@ func (c *Cache) CaptureRename(name string, newName string) (*RenameCapture, erro
 
 // RenameCaptured renames the item in cache with the destination from
 // CaptureRename. A directory rename never re-captures. pause, if not nil, may
-// hold the uploads of the item and ends for it. commit, if not nil, has to run
-// its argument, which changes the name.
+// hold the uploads of the item and ends for it. If this fails, it holds them, or
+// one could end before the caller asks for the changes. commit, if not nil, has to
+// run its argument, which changes the name.
 func (c *Cache) RenameCaptured(name string, newName string, newObj fs.Object, capture *RenameCapture, pause *Pause, commit func(swap func() error) error) (err error) {
 	if commit == nil {
 		commit = func(swap func() error) error { return swap() }
@@ -1610,11 +1628,40 @@ func (c *Cache) DirRename(oldDirName string, newDirName string, pause *Pause) (e
 		}
 	}
 
-	// Old path should be empty now so remove it
+	// Old path should be empty now so remove it. A reset, which holds the lock,
+	// may just have removed a file that it makes again.
+	c.mu.Lock()
 	c.purgeEmptyDirs(oldDirName[:len(oldDirName)-1], false)
+	c.mu.Unlock()
 
 	fs.Infof(oldDirName, "vfs cache: renamed dir in cache to %q", newDirName)
 	return err
+}
+
+// LeftBehind returns the files with unsent changes in the directory dir, after
+// DirRename could not take all along. The others lose their items: what a program
+// writes to one that it has open would get lost under the old name, so that fails.
+func (c *Cache) LeftBehind(dir string) (changed []string) {
+	for _, name := range c.below(clean(dir) + "/") {
+		c.mu.Lock()
+		item := c.item[name]
+		if item == nil {
+			c.mu.Unlock()
+			continue
+		}
+		item.mu.Lock()
+		if item.info.Dirty {
+			changed = append(changed, name)
+			c.mu.Unlock()
+		} else {
+			item.stale = true
+			c._detach(item, "left behind by the rename of a folder")
+			c.mu.Unlock()
+			item._unlink()
+		}
+		item.mu.Unlock()
+	}
+	return changed
 }
 
 // dropUnused forgets the item of name if it is nothing but the name. Somebody who
@@ -1706,7 +1753,7 @@ type Pause struct {
 	ended chan struct{} // closed by Resume, only for a directory
 
 	newDir  string        // see Arrive, protected by Cache.pausedMu like arrived
-	arrived chan struct{} // closed when the items are there
+	arrived chan struct{} // closed when the items are there, and nil then
 }
 
 // PauseUploads stops the uploads of the changes under names, if there are any.
@@ -1779,17 +1826,18 @@ func (c *Cache) PauseDirUploads(dir string) *Pause {
 }
 
 // Arrive has to be called before the files in the directory are found under their
-// new names, and done after DirRename.
+// new names, and done after DirRename. Uploads under the new names wait for the end
+// of the pause too: the directory tree finds the files only when the directory has
+// its place there, and would not learn of the new objects.
 func (pause *Pause) Arrive(newDir string) (done func()) {
 	arrived := make(chan struct{})
-	set := func(dir string) {
-		pause.c.pausedMu.Lock()
-		defer pause.c.pausedMu.Unlock()
-		pause.newDir, pause.arrived = dir, arrived
-	}
-	set(clean(newDir) + "/")
+	pause.c.pausedMu.Lock()
+	defer pause.c.pausedMu.Unlock()
+	pause.newDir, pause.arrived = clean(newDir)+"/", arrived
 	return func() {
-		set("")
+		pause.c.pausedMu.Lock()
+		pause.arrived = nil
+		pause.c.pausedMu.Unlock()
 		close(arrived)
 	}
 }
@@ -1802,7 +1850,7 @@ func (c *Cache) Arriving(name string) (arrived <-chan struct{}) {
 	name = clean(name)
 	c.pausedMu.Lock()
 	for _, pause := range c.paused {
-		if rest, ok := strings.CutPrefix(name, pause.newDir); ok && pause.newDir != "" {
+		if rest, ok := strings.CutPrefix(name, pause.newDir); ok && pause.arrived != nil {
 			name, arrived = pause.dir+rest, pause.arrived
 			break
 		}
@@ -1819,12 +1867,13 @@ func (c *Cache) Arriving(name string) (arrived <-chan struct{}) {
 	return arrived
 }
 
-// pausedDir returns the pause of a directory above name, or nil.
+// pausedDir returns the pause of a directory above name, by its old or its new
+// name, or nil.
 func (c *Cache) pausedDir(name string) *Pause {
 	c.pausedMu.Lock()
 	defer c.pausedMu.Unlock()
 	for _, pause := range c.paused {
-		if strings.HasPrefix(name, pause.dir) {
+		if strings.HasPrefix(name, pause.dir) || pause.newDir != "" && strings.HasPrefix(name, pause.newDir) {
 			return pause
 		}
 	}
@@ -2313,7 +2362,7 @@ func (c *Cache) clean(kicked bool) {
 	}
 
 	c.reserveMu.Lock()
-	c._fillReserve()
+	_ = c._fillReserve() // logged there
 	c.reserveMu.Unlock()
 
 	// Was kicked?

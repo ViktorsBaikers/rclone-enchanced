@@ -1,6 +1,7 @@
 package vfscache
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -154,6 +155,14 @@ func (item *Item) _sourceSize(o fs.Object) int64 {
 	return o.Size()
 }
 
+// _remoteName returns the name of the version that the item was changed from, which
+// has the parts that are missing here.
+//
+// Call with the lock held.
+func (item *Item) _remoteName() string {
+	return cmp.Or(item.info.MovedTo, item.name)
+}
+
 // _sourceEnd returns how much of the start of a changed file can be from the
 // version it was changed from, if that is known.
 //
@@ -246,7 +255,7 @@ func (item *Item) _trustAgain(ctx context.Context) bool {
 	if len(item.info.Distrusted) == 0 {
 		return false
 	}
-	name, fingerprint, renames := item.name, item.info.Fingerprint, item.renames
+	name, fingerprint, renames := item._remoteName(), item.info.Fingerprint, item.renames
 	var o fs.Object
 	var err error
 	unlockMutexForCall(&item.mu, func() { o, err = item.c.fremote.NewObject(ctx, name) })

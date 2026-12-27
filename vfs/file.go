@@ -210,7 +210,9 @@ func (f *File) renameDir(pause *vfscache.Pause) {
 	if gone || dPath == newPath {
 		return
 	}
+	committed := false
 	commit := func(swap func() error) error {
+		committed = true
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.d != d || f.dPath != dPath || f._cachePath() != cachePath {
@@ -218,7 +220,7 @@ func (f *File) renameDir(pause *vfscache.Pause) {
 		}
 		err := swap()
 		f.dPath = newPath
-		if d.vfs.cache != nil && d.vfs.cache.DirtyItem(f._cachePath()) != nil {
+		if d.vfs.cache != nil && (d.vfs.cache.DirtyItem(f._cachePath()) != nil || err != nil && d.vfs.cache.DirtyItem(cachePath) != nil) {
 			f.o = nil // it has the old name, and the listing leaves changed files alone
 		}
 		return err
@@ -230,7 +232,10 @@ func (f *File) renameDir(pause *vfscache.Pause) {
 		err = commit(func() error { return nil })
 	}
 	if err != nil {
-		fs.Errorf(cachePath, "Dir.Rename to %q failed in Cache: %v", newPath, err)
+		if !committed {
+			_ = commit(func() error { return err })
+		}
+		fs.Errorf(cachePath, "Dir.Rename to %q failed in Cache: %v", newPath, err) // DirRename tries again
 	}
 }
 
@@ -396,7 +401,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 			// The changes of the file that was replaced must not follow.
 			d.vfs.cache.Remove(newPath)
 			if d.vfs.cache.DirtyItem(oldPath) != nil {
-				return fmt.Errorf("the file on the remote was renamed to %q, but its changes that are not uploaded have the old name: %w", newPath, err)
+				return fmt.Errorf("the file on the remote was renamed to %q, but its changes have the old name, so keep both as they are until the upload: %w", newPath, err)
 			}
 		}
 		if other != nil {
@@ -439,6 +444,16 @@ func (vfs *VFS) replacedObject(ctx context.Context, cachePath string) (fs.Object
 	return o, nil
 }
 
+// _lacksObject reports whether the file was uploaded from the cache, but f has no
+// object. Call with the lock held.
+func (f *File) _lacksObject() bool {
+	if f.o != nil || f.gone {
+		return false
+	}
+	item := f.d.vfs.cache.Item(f._cachePath())
+	return item.WrittenBack() && !item.IsDirty() && item.Exists()
+}
+
 // findObject looks up the remote file if it was uploaded from the cache but the
 // directory entry has no object. Without one the cache would take it for a file
 // that was deleted on the remote.
@@ -446,12 +461,7 @@ func (f *File) findObject() error {
 	for {
 		// With the lock held the path does not change, so no other file has the item
 		f.mu.RLock()
-		cache, remote, name := f.d.vfs.cache, f.d.vfs.f, f._cachePath()
-		find := false
-		if f.o == nil && !f.gone {
-			item := cache.Item(name)
-			find = item.WrittenBack() && !item.IsDirty() && item.Exists()
-		}
+		remote, name, find := f.d.vfs.f, f._cachePath(), f._lacksObject()
 		f.mu.RUnlock()
 		if !find {
 			return nil

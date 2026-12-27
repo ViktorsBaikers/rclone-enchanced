@@ -153,7 +153,8 @@ func (item *Item) recoverUnreadableMeta(ctx context.Context) error {
 // from a remote object and is not fully present locally is never sent while
 // there is no remote object to complete it from, whatever the reason. The
 // missing ranges are fetched first from the item's object or, without one,
-// from an object with the item's fingerprint at its current name. Otherwise the store fails retryably and the item
+// from an object with the item's fingerprint at its current name or, after a rename
+// that was only half done, at the new one. Otherwise the store fails retryably and the item
 // stays dirty, listed and cached.
 //
 // Call with the lock held. It may unlock.
@@ -180,7 +181,7 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 	if item._trustAgain(ctx) && item._presentFrom(item.o) {
 		return nil
 	}
-	name, fingerprint, obj := item.name, item.info.Fingerprint, item.o
+	name, fingerprint, obj := item._remoteName(), item.info.Fingerprint, item.o
 	unlockMutexForCall(&item.mu, func() {
 		if obj == nil {
 			obj, _ = item.c.fremote.NewObject(ctx, name)
@@ -220,7 +221,7 @@ func (item *Item) _completeFromRemote(ctx context.Context) (err error) {
 // Call with the lock held. It may unlock.
 func (item *Item) _checkCopyOfOld(ctx context.Context) error {
 	const tail = 64 << 10
-	size, name, fingerprint, renames := item.info.Size, item.name, item.info.Fingerprint, item.renames
+	size, name, source, fingerprint, renames := item.info.Size, item.name, item._remoteName(), item.info.Fingerprint, item.renames
 	oldSize, _, _ := splitFingerprint(fingerprint)
 	if old, err := strconv.ParseInt(oldSize, 10, 64); err != nil || size == 0 || size >= old || !item._present() {
 		item.info.Legacy = false
@@ -230,7 +231,7 @@ func (item *Item) _checkCopyOfOld(ctx context.Context) error {
 	var err error
 	unlockMutexForCall(&item.mu, func() {
 		var o fs.Object
-		o, err = item.c.fremote.NewObject(ctx, name)
+		o, err = item.c.fremote.NewObject(ctx, source)
 		if errors.Is(err, fs.ErrorObjectNotFound) || err == nil && !sameVersion(fingerprint, fs.Fingerprint(ctx, o, item.c.opt.FastFingerprint)) {
 			err = nil
 			return
@@ -276,7 +277,11 @@ func (item *Item) _checkCopyOfOld(ctx context.Context) error {
 func (item *Item) _logIncomplete(err error) {
 	if !item.incompleteLogged {
 		item.incompleteLogged = true
-		fs.Errorf(item.name, "vfs cache: cannot complete partially cached file, keeping it locally: %v", err)
+		where := ""
+		if item.info.MovedTo != "" {
+			where = fmt.Sprintf(" (the missing parts are in %q on the remote since a rename that failed halfway: do not delete, overwrite or rename that file before this one is uploaded)", item.info.MovedTo)
+		}
+		fs.Errorf(item.name, "vfs cache: cannot complete partially cached file, keeping it locally: %v%s", err, where)
 	} else {
 		fs.Debugf(item.c.fremote, "vfs cache: partially cached file still has no remote source")
 	}

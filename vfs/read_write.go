@@ -107,22 +107,34 @@ func (fh *RWFileHandle) abandon(created bool) {
 func (f *File) handleItem(flags int) (item *vfscache.Item, exists bool, err error) {
 	// With the lock held the path does not change before the handle has its item
 	f.mu.RLock()
+	defer f.mu.RUnlock()
+	unlocked := func(fn func()) {
+		f.mu.RUnlock()
+		defer f.mu.RLock()
+		fn()
+	}
+	cache, deleted := f.d.vfs.cache, false
+	var name string
 	for {
-		arrived := f.d.vfs.cache.Arriving(f._cachePath())
-		if arrived == nil {
+		if arrived := cache.Arriving(f._cachePath()); arrived != nil {
+			unlocked(func() { <-arrived })
+			continue
+		}
+		if f.gone {
+			return nil, false, ESTALE
+		}
+		name = f._cachePath()
+		item = cache.Item(name)
+		exists = f.o != nil || item.Exists() && (item.IsDirty() || !item.WrittenBack())
+		if exists || deleted || !f._lacksObject() {
 			break
 		}
-		f.mu.RUnlock()
-		<-arrived
-		f.mu.RLock()
+		// Its upload has just ended, or it would be taken for a new file.
+		unlocked(func() { err = f.findObject() })
+		if deleted = err == ENOENT; err != nil && !deleted {
+			return nil, false, err
+		}
 	}
-	defer f.mu.RUnlock()
-	if f.gone {
-		return nil, false, ESTALE
-	}
-	cache, name := f.d.vfs.cache, f._cachePath()
-	item = cache.Item(name)
-	exists = f.o != nil || item.Exists() && (item.IsDirty() || !item.WrittenBack())
 
 	// if O_CREATE and O_EXCL are set and if path already exists, then return EEXIST
 	if flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL && exists {
@@ -158,7 +170,13 @@ func (fh *RWFileHandle) openPending() (err error) {
 	fh.file.muRW.Lock()
 	defer fh.file.muRW.Unlock()
 
-	fh.item, err = fh.d.vfs.cache.OpenHandle(fh.item, fh.file.getObject, func() (*vfscache.Item, error) {
+	fh.item, err = fh.d.vfs.cache.OpenHandle(fh.item, func() (fs.Object, error) {
+		// Once more, as an upload can have ended since
+		if err := fh.file.findObject(); err != nil && (err != ENOENT || fh.flags&os.O_CREATE == 0) {
+			return nil, err
+		}
+		return fh.file.getObject(), nil
+	}, func() (*vfscache.Item, error) {
 		item, _, err := fh.file.handleItem(0)
 		return item, err
 	})

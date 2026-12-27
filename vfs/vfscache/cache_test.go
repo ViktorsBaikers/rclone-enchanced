@@ -980,7 +980,7 @@ func TestCacheFileAndFolderChangePlaces(t *testing.T) {
 	opt.WriteBack = fs.Duration(time.Hour)
 	_, c := newTestCacheOpt(t, opt)
 	write := func(name, contents string) error {
-		item, err := c.OpenHandle(c.HandleItem(name, nil, true), func() fs.Object { return nil }, nil)
+		item, err := c.OpenHandle(c.HandleItem(name, nil, true), func() (fs.Object, error) { return nil, nil }, nil)
 		if err != nil {
 			return err
 		}

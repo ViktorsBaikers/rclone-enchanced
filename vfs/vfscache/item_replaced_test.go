@@ -81,7 +81,7 @@ func (h hanging) Read([]byte) (int, error) {
 // openVersion does what a file handle does at its first use.
 func openVersion(t *testing.T, c *Cache, item *Item, v *version) *Item {
 	t.Helper()
-	item, err := c.OpenHandle(item, func() fs.Object { return v }, func() (*Item, error) { return c.HandleItem("film", 1, false), nil })
+	item, err := c.OpenHandle(item, func() (fs.Object, error) { return v, nil }, func() (*Item, error) { return c.HandleItem("film", 1, false), nil })
 	require.NoError(t, err)
 	return item
 }
@@ -177,7 +177,7 @@ func TestOpenLateAfterReplacement(t *testing.T) {
 	second = openVersion(t, c, second, newer)
 	old := last
 	gone := errors.New("gone")
-	_, err := c.OpenHandle(last, func() fs.Object { return newer }, func() (*Item, error) { return nil, gone })
+	_, err := c.OpenHandle(last, func() (fs.Object, error) { return newer, nil }, func() (*Item, error) { return nil, gone })
 	require.ErrorIs(t, err, gone, "the file is not there any more")
 	last = openVersion(t, c, last, newer)
 	require.NotSame(t, old, last)
@@ -513,7 +513,7 @@ func TestRenameWhileReplacedVersionIsRead(t *testing.T) {
 	assert.NotContains(t, string(buf), "b")
 	closeHandle(t, c, player)
 	reader := c.HandleItem("other", 1, false)
-	reader, err = c.OpenHandle(reader, func() fs.Object { return newer }, func() (*Item, error) { return c.HandleItem("other", 1, false), nil })
+	reader, err = c.OpenHandle(reader, func() (fs.Object, error) { return newer, nil }, func() (*Item, error) { return c.HandleItem("other", 1, false), nil })
 	require.NoError(t, err)
 	assert.Equal(t, "b", readLetters(t, reader, size+1))
 	closeHandle(t, c, reader)

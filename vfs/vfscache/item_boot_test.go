@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -213,6 +214,46 @@ func TestUploadTrustsCacheIfSourceIsGone(t *testing.T) {
 	require.NoError(t, item.store(context.Background(), nil))
 	assert.Equal(t, original[:500]+"n"+original[501:], readRemote(t, r, "f"))
 	require.NoError(t, item.Close(nil))
+}
+
+// The version that was changed has another name after a rename that was only half
+// done. It is found there also by what does not trust the cached data.
+func TestUploadFindsMovedSource(t *testing.T) {
+	half := func(t *testing.T, c *Cache, item *Item, obj fs.Object) {
+		moved, err := c.fremote.Features().Move(context.Background(), obj, "g")
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(c.toOSPath("g"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(c.toOSPath("g"), "blocks"), nil, 0o600))
+		require.Error(t, c.Rename("f", "g", moved))
+		item.mu.Lock()
+		require.Equal(t, "g", item.info.MovedTo)
+		item.o = nil // as after another restart
+		item.mu.Unlock()
+	}
+	t.Run("power cut", func(t *testing.T) {
+		r, c, obj := cacheAfterRestart(t, true, len(original))
+		require.NoError(t, os.WriteFile(c.toOSPath("f"), make([]byte, len(original)), 0o600))
+		item, _ := c.get("f")
+		require.NoError(t, item.Open(obj))
+		_, err := item.WriteAt([]byte("n"), 500)
+		require.NoError(t, err)
+		half(t, c, item, obj)
+		require.NoError(t, item.store(context.Background(), nil))
+		assert.True(t, original[:500]+"n"+original[501:] == readRemote(t, r, "f"))
+		require.NoError(t, item.Close(nil))
+	})
+	t.Run("copy of the old version", func(t *testing.T) {
+		_, c, obj := cacheAfterRestart(t, false, len(original))
+		item, _ := c.get("f")
+		require.NoError(t, item.Open(obj))
+		require.NoError(t, item.Truncate(100))
+		half(t, c, item, obj)
+		item.mu.Lock()
+		item.info.Legacy = true
+		item.mu.Unlock()
+		require.ErrorIs(t, item.store(context.Background(), nil), errHeldCutOff)
+		require.NoError(t, item.Close(nil))
+	})
 }
 
 // The changes of a file that was removed are not uploaded, though a handle still

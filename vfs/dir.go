@@ -489,8 +489,9 @@ func (d *Dir) _renameDirs() {
 //
 // The caller must move the entry between the old and the new parent's
 // directory entries itself, holding each parent's lock as it does so. pause may
-// hold the uploads of the files and ends for them.
-func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) {
+// hold the uploads of the files and ends for them. It returns an error if files
+// with changes had to stay in the old directory, which is then there again.
+func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) error {
 	if pause != nil {
 		defer pause.Arrive(fsDir.Remote())()
 	}
@@ -499,7 +500,7 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	d.modTime, d.remoteModTime = modTime, modTime
 	d.modTimeMu.Unlock()
 	d.mu.Lock()
-	oldPath := d.path
+	oldPath, oldParent := d.path, d.parent
 	d._forgetListing()
 	d.vfs.virtualMu.Lock()
 	virtuals := d._virtuals.Load() // a parent that does not count them would forget their files
@@ -534,11 +535,67 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory, pause *vfscache.Pause) 
 	}
 
 	// Rename the rest in the cache
-	if d.vfs.cache != nil && d.vfs.cache.DirExists(oldPath) {
-		if err := d.vfs.cache.DirRename(oldPath, newPath, pause); err != nil {
-			fs.Infof(d, "Dir.Rename failed in Cache: %v", err)
-		}
+	if d.vfs.cache == nil || !d.vfs.cache.DirExists(oldPath) {
+		return nil
 	}
+	err := d.vfs.cache.DirRename(oldPath, newPath, pause)
+	if err == nil {
+		return nil
+	}
+	fs.Errorf(d, "Dir.Rename failed in Cache: %v", err)
+	left := d.vfs.cache.LeftBehind(oldPath)
+	if len(left) == 0 {
+		return nil
+	}
+	nodes := make(map[string]*File, len(files))
+	for _, f := range files {
+		nodes[f.CachePath()] = f
+	}
+	for _, name := range left {
+		oldParent.putBack(d, name, nodes[newPath+name[len(oldPath):]])
+	}
+	return fmt.Errorf("the folder on the remote was renamed to %q, but %d files with changes are still in %q, so keep both versions of them as they are until the upload: %w", newPath, len(left), oldPath, err)
+}
+
+// putBack shows a file with changes under name, which it has in the cache, after
+// the directory moved took its name away. f is its node, if it has one, and takes
+// its handles along. The version on the remote is where moved is now.
+func (d *Dir) putBack(moved *Dir, name string, f *File) {
+	dir := d
+	names := strings.Split(strings.TrimPrefix(name[len(d.Path()):], "/"), "/")
+	leaf := names[len(names)-1]
+	for _, leaf := range names[:len(names)-1] {
+		dir.mu.Lock()
+		child, ok := dir.items[leaf].(*Dir)
+		if !ok || child == moved {
+			child = newDir(d.vfs, d.f, dir, fs.NewDir(path.Join(dir.path, leaf), time.Now()))
+			dir._addNode(leaf, child, true)
+			ok = false
+		}
+		dir.mu.Unlock()
+		if !ok {
+			if err := d.f.Mkdir(d.vfs.ctx, child.Path()); err != nil { // the upload tries again
+				fs.Errorf(child, "Dir.Rename failed to make the old folder again: %v", err)
+			}
+		}
+		dir = child
+	}
+	if f == nil {
+		size, _ := d.vfs.cache.Item(name).GetSize()
+		dir.AddVirtual(leaf, size, false)
+		return
+	}
+	f.mu.RLock()
+	now, leaf := f.d, f.leaf
+	f.mu.RUnlock()
+	if err := f.commitRename(dir, leaf, nil, func() error { f.o = nil; return nil }); err != nil {
+		fs.Errorf(name, "Dir.Rename: %v", err)
+		return
+	}
+	now.mu.Lock()
+	now._deleteVirtual(leaf) // the version on the remote is there
+	now._expire()
+	now.mu.Unlock()
 }
 
 // convert path to name
@@ -1676,6 +1733,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		fs.Errorf(oldPath, "Dir.Rename refused: target is a held local generation")
 		return EPERM
 	}
+	var renameErr error // after the folder has moved
 	switch x := oldNode.DirEntry().(type) {
 	case nil:
 		if oldFile, ok := oldNode.(*File); ok {
@@ -1741,7 +1799,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		if oldNode != nil {
 			if oldDir, ok := oldNode.(*Dir); ok {
 				fs.Debugf(x, "Updating dir with %v %p", newDir, oldDir)
-				oldDir.rename(destDir, newDir, pause)
+				renameErr = oldDir.rename(destDir, newDir, pause)
 			}
 		}
 	default:
@@ -1762,7 +1820,10 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 
 	// fs.Debugf(newPath, "Dir.Rename renamed from %q", oldPath)
 	// fs.Debugf(d, "AFTER\n%s", d.dump())
-	return nil
+	if renameErr != nil {
+		fs.Errorf(oldPath, "Dir.Rename error: %v", renameErr)
+	}
+	return renameErr
 }
 
 // Sync the directory

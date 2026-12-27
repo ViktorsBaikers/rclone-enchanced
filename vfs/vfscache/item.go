@@ -156,6 +156,7 @@ type Info struct {
 	MutationMarker   string          `json:",omitempty"` // generation of in-flight local mutation
 	GuardHold        string          `json:",omitempty"` // sticky non-runnable reason
 	Conflict         bool            `json:",omitempty"` // the remote refused the changes, as it has another file with this name
+	MovedTo          string          `json:",omitempty"` // name of the remote file with the parts that are missing here, if a rename took only that along
 	MoveFrom         string          `json:",omitempty"` // in a record of a move only: names of the file
 	MoveTo           string          `json:",omitempty"`
 	MoveDir          bool            `json:",omitempty"` // the record is of a directory
@@ -1791,7 +1792,7 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 
 	// Persist success before StoreFn, but keep the item ineligible for removal
 	// until the VFS callback returns.
-	item.info.Dirty, item.info.Distrusted, item.info.Conflict = false, nil, false
+	item.info.Dirty, item.info.Distrusted, item.info.Conflict, item.info.MovedTo = false, nil, false, ""
 	err = item._save()
 	diskFull := fserrors.IsErrNoSpace(err) && !item.guardActive
 	if diskFull {
@@ -2249,7 +2250,7 @@ func (item *Item) reload(ctx context.Context) error {
 	}
 	if errors.Is(lookupErr, fs.ErrorObjectNotFound) {
 		item.mu.Lock()
-		if !item._isCutOff() && !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
+		if !item._isCutOff() && item.info.MovedTo == "" && !item._presentFrom(nil) && !(item._trustAgain(ctx) && item._presentFrom(nil)) {
 			item._logIncomplete(ErrIncompleteSource) // the upload can be a day away
 		}
 		item.mu.Unlock()
@@ -2430,6 +2431,9 @@ func (item *Item) _checkObject(o fs.Object) error {
 		}
 	}
 	item.o = o
+	if o != nil && item.info.MovedTo != "" && o.Remote() != item.info.MovedTo {
+		item.o = nil // another file has the old name now, and the missing parts are not from that
+	}
 
 	var err error
 	if o != nil && o.Size() >= 0 && !item.info.Dirty && item.opens == 0 {
@@ -2699,6 +2703,21 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 		return SkippedEmpty, 0, nil
 	}
 
+	// After a rename of a folder above, the object is only looked up when it is
+	// needed. Without it the open file would become an empty one.
+	if item.o == nil {
+		return SkippedPendingAccess, 0, nil
+	}
+
+	osPath, err := item.c.createItemDir(item.name) // a rename can have removed it
+	if err != nil {
+		if item.beingReset && !fserrors.IsErrNoSpace(err) {
+			item.beingReset = false
+			item.cond.Broadcast()
+		}
+		return ResetFailed, 0, err
+	}
+
 	item.beingReset = true
 
 	/* Error handling from this point on (setting item.fd and item.beingReset):
@@ -2756,16 +2775,13 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 		fs.Errorf(item.o, "vfs cache item removed when it was writing/uploaded")
 	}
 
-	// can we have an item with no dirty data (so that we can get here) and nil item.o at the same time?
-	fso := item.o
-	checkErr(item._checkObject(fso))
+	checkErr(item._checkObject(item.o))
 	if err != nil {
 		item.beingReset = false
 		item.cond.Broadcast()
 		return ResetFailed, spaceFreed, err
 	}
 
-	osPath := item.c.toOSPath(item.name)
 	checkErr(item._createFile(osPath))
 	if err != nil {
 		item._remove("cache reset failed on _createFile, removed cache data file")
@@ -2778,9 +2794,7 @@ func (item *Item) _reset() (rr ResetResult, spaceFreed int64, err error) {
 	}
 
 	// Create the downloaders
-	if item.o != nil {
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
-	}
+	item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item._source())
 
 	/* The item will stay in the beingReset state if we get an error that prevents us from
 	reaching this point.  The cache purge loop will redo the failed Reset. */
@@ -2953,7 +2967,7 @@ func (item *Item) _ensureOnce(offset, size int64) (err error) {
 		// See: https://github.com/rclone/rclone/issues/6235
 		if item.o == nil {
 			var o fs.Object
-			name, renames := item.name, item.renames
+			name, renames := item._remoteName(), item.renames
 			unlockMutexForCall(&item.mu, func() {
 				o, err = item.c.fremote.NewObject(item.c.ctx, name)
 			})
@@ -3430,6 +3444,9 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 		err = item._saveSynced(false)
 	}
 	mayTake := overwrites
+	if newObj != nil || item.info.MovedTo == newName {
+		item.info.MovedTo = ""
+	}
 	overwrites = overwrites || newObj == nil && item._replacesRemote() // moved with its folder
 	item._setObject(newObj, true)
 	if item.info.Dirty {
@@ -3455,16 +3472,34 @@ func (item *Item) rename(name string, newName string, newObj fs.Object, capture 
 
 	item.mu.Lock()
 	if err != nil {
-		if newObj == nil { // else what is not cached can only be read from that
+		item.info.MovedTo = oldInfo.MovedTo
+		if newObj == nil {
 			item.o = oldObject
+		}
+		if item.info.Dirty && !item.guardActive {
+			// What is not cached can only be read from the file that has moved.
+			if newObj != nil {
+				item.info.MovedTo = newObj.Remote()
+			} else if !mayTake { // with the folder above
+				item.o, item.info.MovedTo = nil, cmp.Or(oldInfo.MovedTo, newName)
+			}
 		}
 		item.guardJournal, item.info.Fingerprint = oldJournal, oldInfo.Fingerprint
 		item.info.UploadGeneration, item.info.UploadAdmission, item.info.UploadGuard = oldInfo.UploadGeneration, oldInfo.UploadAdmission, oldInfo.UploadGuard
 		item.info.Unclosed = oldInfo.Unclosed
 		item.admissionErr, item.admissionFrozen, item.mayReplace = oldAdmissionErr, oldFrozen, oldMayReplace
 	}
+	if err != nil && item.info.MovedTo != oldInfo.MovedTo {
+		if saveErr := item._save(); saveErr != nil {
+			fs.Errorf(name, "vfs cache: failed to save where the remote file is after a failed rename: %v", saveErr)
+		}
+	}
 	item.waited = item.waited && err != nil // a program chose the new name
-	item.admissionChanging, item.pause = false, nil
+	if err == nil || pause == nil {
+		item.admissionChanging, item.pause = false, nil
+	} else if !slices.Contains(pause.items, item) {
+		pause.items = append(pause.items, item)
+	}
 	item.cond.Broadcast()
 	item.mu.Unlock()
 	if err == nil {

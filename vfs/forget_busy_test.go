@@ -197,7 +197,7 @@ func TestDirRenameLeavesMovedDir(t *testing.T) {
 	b, err := v.Stat("b")
 	require.NoError(t, err)
 	// Dir.Rename up to the point where a still has it
-	c.(*Dir).rename(b.(*Dir), fs.NewDir("b/moved", time.Now()), nil)
+	require.NoError(t, c.(*Dir).rename(b.(*Dir), fs.NewDir("b/moved", time.Now()), nil))
 	require.NoError(t, v.Rename("a", "z"))
 	assert.Equal(t, "b/moved", c.Path())
 	assert.Equal(t, "b/moved/f", node.Path())
