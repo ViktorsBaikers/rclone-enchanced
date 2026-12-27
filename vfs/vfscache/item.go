@@ -111,6 +111,8 @@ type Item struct {
 	waited            bool         // changed in an earlier run and not since, see _compareWithRemote
 	compared          time.Time    // when it was compared with the remote last
 	unlike            string       // version on the remote which has other contents than the file, see _storedAs
+	hashed            string       // hash of the contents at hashedAt, see _storedAs
+	hashedAt          int64        // item.changes at that time
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	savedRead         int64        // how much of the file was present at the last of them
@@ -1717,14 +1719,13 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		unlockMutexForCall(&item.mu, func() { there, err = item.c.fremote.NewObject(ctx, name) })
 		if err == nil && (state.RequestKey == "" || there.Size() != cacheObj.Size() ||
 			there.ModTime(ctx).Sub(cacheObj.ModTime(ctx)).Abs() > item.c.fremote.Precision()) {
-			if same, err := item._storedAs(ctx, cacheObj, there); err != nil {
+			if stored, err = item._storedAs(ctx, cacheObj, there); err != nil {
 				return err
 			} else if err := current(); err != nil {
 				return err
-			} else if !same {
+			} else if stored == nil {
 				return nameTakenError{}
 			}
-			stored = there
 		} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
 			return fmt.Errorf("vfs cache: failed to look for another file with this name: %w", err)
 		} else if err = current(); err != nil {
@@ -2356,36 +2357,50 @@ func (item *Item) _canCompare(o fs.Object) bool {
 	return item.c.hashType != hash.None && item._present() && item.info.Size == o.Size()
 }
 
-// _storedAs reports whether o on the remote has the contents of cacheObj, the data
-// of the file. Without the hash of both there is no proof.
+// _storedAs returns what the remote has now instead of o if that has the contents of
+// cacheObj, the data of the file, or nil. Without the hash of both there is no proof.
 //
 // Call with the lock held. It unlocks.
-func (item *Item) _storedAs(ctx context.Context, cacheObj, o fs.Object) (same bool, err error) {
+func (item *Item) _storedAs(ctx context.Context, cacheObj, o fs.Object) (stored fs.Object, err error) {
 	if !item._canCompare(o) || cacheObj.Size() != o.Size() {
-		return false, nil
+		return nil, nil
 	}
 	version := fmt.Sprintf("%d %s", item.changes, fs.Fingerprint(ctx, o, true))
 	if item.unlike == version {
-		return false, nil // a held upload looks every 5 minutes, and the file can be large
+		return nil, nil // a held upload looks every 5 minutes, and the file can be large
 	}
+	name, changes := item.name, item.changes
 	var remote, local string
+	if item.hashedAt == changes {
+		local = item.hashed
+	}
 	unlockMutexForCall(&item.mu, func() {
 		if remote, err = o.Hash(ctx, item.c.hashType); errors.Is(err, hash.ErrUnsupported) {
 			err = nil
 		}
-		if err == nil && remote != "" {
+		if err == nil && remote != "" && local == "" {
 			local, err = cacheObj.Hash(ctx, item.c.hashType)
 		}
+		if err != nil || remote == "" || local != remote {
+			return
+		}
+		// To hash a large file takes minutes, in which the remote can change.
+		if stored, err = item.c.fremote.NewObject(ctx, name); err != nil {
+			return
+		}
+		if remote, err = stored.Hash(ctx, item.c.hashType); err == nil && local != remote {
+			err = errors.New("it was replaced meanwhile")
+		}
 	})
+	item.hashed, item.hashedAt = local, changes
 	if err != nil {
-		return false, fmt.Errorf("vfs cache: failed to compare with the file of this name on the remote: %w", err)
+		return nil, fmt.Errorf("vfs cache: failed to compare with the file of this name on the remote: %w", err)
 	}
-	if remote == "" || local != remote {
+	if stored == nil {
 		item.unlike = version
 		item._logNameTaken(o)
-		return false, nil
 	}
-	return true, nil
+	return stored, nil
 }
 
 // Call with the lock held.
