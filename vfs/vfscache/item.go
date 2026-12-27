@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/file"
@@ -109,6 +110,7 @@ type Item struct {
 	owner             any          // the file of the first of these handles
 	waited            bool         // changed in an earlier run and not since, see _compareWithRemote
 	compared          time.Time    // when it was compared with the remote last
+	unlike            string       // version on the remote which has other contents than the file, see _storedAs
 	uploads           int          // number of finished uploads
 	saves             int          // number of saves of the metadata
 	savedRead         int64        // how much of the file was present at the last of them
@@ -1706,6 +1708,7 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		ci.NameTransform = nil
 	}
 	name := item.name
+	var stored fs.Object
 	if state, _ := item._admissionStateLocked(); item.info.Conflict {
 		// A rename has dropped the request which the remote refused, or the other
 		// file is still there, unless it is what an upload of this one has stored.
@@ -1713,7 +1716,14 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 		unlockMutexForCall(&item.mu, func() { there, err = item.c.fremote.NewObject(ctx, name) })
 		if err == nil && (state.RequestKey == "" || there.Size() != cacheObj.Size() ||
 			there.ModTime(ctx).Sub(cacheObj.ModTime(ctx)).Abs() > item.c.fremote.Precision()) {
-			return nameTakenError{}
+			if same, err := item._storedAs(ctx, cacheObj, there); err != nil {
+				return err
+			} else if err := current(); err != nil {
+				return err
+			} else if !same {
+				return nameTakenError{}
+			}
+			stored = there
 		} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
 			return fmt.Errorf("vfs cache: failed to look for another file with this name: %w", err)
 		} else if err = current(); err != nil {
@@ -1739,7 +1749,17 @@ func (item *Item) _storeOnce(ctx context.Context, storeFn StoreFn) (err error) {
 	}
 	item.mayReplace = true // also if this fails or is canceled, the file can be on the remote
 	unlockMutexForCall(&item.mu, func() {
-		o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
+		if stored == nil {
+			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
+			return
+		}
+		fs.Logf(name, "vfs cache: the remote has this file already, so it is not sent again")
+		o = stored
+		if modTime := cacheObj.ModTime(ctx); o.ModTime(ctx).Sub(modTime).Abs() > item.c.fremote.Precision() {
+			if err = o.SetModTime(ctx, modTime); errors.Is(err, fs.ErrorCantSetModTime) || errors.Is(err, fs.ErrorCantSetModTimeWithoutDelete) {
+				err = nil
+			}
+		}
 	})
 	if writeback.IsConflict(err) && item.c.ctx.Err() == nil && !item.guardActive && !item.info.Conflict && item.info.UploadGeneration == generation {
 		item.info.Conflict = true
@@ -2322,10 +2342,56 @@ func (item *Item) _checkNewer(o fs.Object, sent bool) {
 	if replaced && o.ModTime(ctx).After(last.Add(f.Precision())) {
 		item.info.Conflict = true
 	}
-	if item.info.Conflict {
-		fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and it is uploaded within 5 minutes",
-			fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
+	if item.info.Conflict && !item._canCompare(o) {
+		item._logNameTaken(o)
 	}
+}
+
+// _canCompare reports whether the contents of the file have to be compared with o
+// to tell whether o is what an upload of it has stored before a kill.
+//
+// Call with the lock held.
+func (item *Item) _canCompare(o fs.Object) bool {
+	return item.c.hashType != hash.None && item._present() && item.info.Size == o.Size()
+}
+
+// _storedAs reports whether o on the remote has the contents of cacheObj, the data
+// of the file. Without the hash of both there is no proof.
+//
+// Call with the lock held. It unlocks.
+func (item *Item) _storedAs(ctx context.Context, cacheObj, o fs.Object) (same bool, err error) {
+	if !item._canCompare(o) || cacheObj.Size() != o.Size() {
+		return false, nil
+	}
+	version := fmt.Sprintf("%d %s", item.changes, fs.Fingerprint(ctx, o, true))
+	if item.unlike == version {
+		return false, nil // a held upload looks every 5 minutes, and the file can be large
+	}
+	var remote, local string
+	unlockMutexForCall(&item.mu, func() {
+		if remote, err = o.Hash(ctx, item.c.hashType); errors.Is(err, hash.ErrUnsupported) {
+			err = nil
+		}
+		if err == nil && remote != "" {
+			local, err = cacheObj.Hash(ctx, item.c.hashType)
+		}
+	})
+	if err != nil {
+		return false, fmt.Errorf("vfs cache: failed to compare with the file of this name on the remote: %w", err)
+	}
+	if remote == "" || local != remote {
+		item.unlike = version
+		item._logNameTaken(o)
+		return false, nil
+	}
+	return true, nil
+}
+
+// Call with the lock held.
+func (item *Item) _logNameTaken(o fs.Object) {
+	ctx := item.c.ctx
+	fs.Errorf(item.name, "vfs cache: the remote has another file with this name (%v, of %v), so this one (%v, of %v) is kept in the cache and not uploaded: rename it or delete the other one on the remote, and it is uploaded within 5 minutes",
+		fs.SizeSuffix(o.Size()), o.ModTime(ctx).Format(time.DateTime), fs.SizeSuffix(item.info.Size), item.info.ModTime.Format(time.DateTime))
 }
 
 // compareAge is how long a comparison with the remote is good enough for an upload.
@@ -2355,7 +2421,10 @@ func (item *Item) _compareWithRemote(ctx context.Context) (o fs.Object, err erro
 	if item.info.CutOff {
 		return nil, item._save()
 	} else if item.info.Conflict {
-		return nil, cmp.Or[error](item._save(), nameTakenError{})
+		if err = item._save(); err == nil && !item._canCompare(o) {
+			err = nameTakenError{}
+		}
+		return nil, err
 	}
 	return o, nil
 }
