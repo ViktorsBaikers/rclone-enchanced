@@ -127,6 +127,7 @@ type wrapServer struct {
 	failGet      string                       // 503 for a read of "session" or its "parts", 404 for "parts missing"
 	preferred    bool                         // sessions get the part size that the client asks for, and as such parts are large, only their hashes are kept
 	requests     []string                     // method and path of each request
+	encrypts     bool                         // every upload is encrypted, also if the client did not ask for it
 }
 
 // copyServer is the behaviour of a version of the server when the
@@ -367,7 +368,7 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		}
 		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
 			ID: uuid.NewString(), ParentId: body.ParentId, Name: body.Name, ExpectedSize: body.Size, MimeType: body.MimeType,
-			ModTime: body.ModTime, Encryption: body.Encryption, ConflictPolicy: body.ConflictPolicy, State: "open",
+			ModTime: body.ModTime, Encryption: body.Encryption || s.encrypts, ConflictPolicy: body.ConflictPolicy, State: "open",
 			PartSize: tdhash.BlockSize, RequiresCompletionManifest: true, ExpiresAt: time.Now().Add(time.Hour),
 		}}
 		if s.preferred {

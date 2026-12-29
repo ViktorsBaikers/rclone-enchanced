@@ -853,7 +853,7 @@ func guardedSessionMatches(session api.UploadSession, request api.UploadCreateRe
 		session.ExpectedHash != nil ||
 		(session.State != "open" && session.State != "completed") ||
 		session.Name != request.Name || session.ExpectedSize != request.Size ||
-		session.MimeType != request.MimeType || session.Encryption != request.Encryption ||
+		session.MimeType != request.MimeType || !session.Encryption && request.Encryption ||
 		session.ParentId != request.ParentId ||
 		!session.ModTime.UTC().Truncate(time.Microsecond).Equal(request.ModTime.UTC().Truncate(time.Microsecond)) {
 		return errAdmissionConflict
