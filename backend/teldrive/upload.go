@@ -526,7 +526,7 @@ func (o *Object) presentUpload(ctx context.Context, uploadID string, request api
 		MimeType: file.MimeType, ModTime: file.ModTime, Encryption: file.Encryption,
 		PartSize: request.PreferredPartSize, RequiresCompletionManifest: true,
 	}
-	if file.Kind != "file" || file.Hash == nil || !uploadSessionRequestMatches(session, request) {
+	if file.Kind != "file" || file.Hash == nil || file.Encryption != request.Encryption || !uploadSessionRequestMatches(session, request) {
 		return nil, errCommittedConflict
 	}
 	info, err := uploadInfoFromSession(session, leaf, directoryID, nil)
@@ -722,7 +722,7 @@ func uploadSessionRequestMatches(session api.UploadSession, request api.UploadCr
 		(!completed || session.ExpectedHash == nil || session.ExpectedHash.Algorithm == "blake3") &&
 		session.Name == request.Name &&
 		session.ExpectedSize == request.Size && session.MimeType == request.MimeType &&
-		session.Encryption == request.Encryption &&
+		(session.Encryption || !request.Encryption) && // the server can be set to encrypt every upload
 		session.ModTime.UTC().Truncate(time.Microsecond).Equal(request.ModTime.UTC().Truncate(time.Microsecond))
 }
 
