@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -278,6 +279,30 @@ func (o *Object) storedPartDiffers(ctx context.Context, info *uploadInfo, partNo
 	return info.differsErr
 }
 
+// partUnchecked returns the error for a part which the server stored without a
+// checksum. No attempt can use the session any more, so it ends.
+func (o *Object) partUnchecked(ctx context.Context, info *uploadInfo, partNo int) error {
+	err := fserrors.FatalError(fmt.Errorf("upload part %d: %w", partNo, errPartUnchecked))
+	if info.admission == nil || info.guarded != nil || info.admission.completing() ||
+		info.expectedSize < 0 && info.admission.shared() { // another stream can still use the session
+		return err
+	}
+	info.differs.Lock()
+	defer info.differs.Unlock()
+	if info.differsErr != nil {
+		return info.differsErr
+	}
+	info.differsErr = err
+	ended, endErr := o.endUploadSession(ctx, info.uploadID)
+	if ended {
+		endErr = info.admission.restart(ctx, info.uploadID)
+	}
+	if endErr != nil { // the next attempt ends it
+		fs.Debugf(o.fs, "upload session %s did not end: %s", info.uploadID, logCause(endErr))
+	}
+	return err
+}
+
 // prepareUpload selects or creates the session of an upload that sends one part
 // after the other.
 func (o *Object) prepareUpload(ctx context.Context, remote string, src fs.ObjectInfo) (*uploadInfo, error) {
@@ -338,6 +363,9 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 		}
 		if existingParent && !admission.wrapped {
 			resumed, err := o.findResumableUpload(ctx, request, leaf, directoryID, admission)
+			if errors.Is(err, errPartUnchecked) {
+				err = o.restartUpload(ctx, admission, admission.snapshot().uploadID, "has parts without a checksum")
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -396,6 +424,10 @@ func (o *Object) prepareStreams(ctx context.Context, remote string, src fs.Objec
 			}
 		case sessionHasEnded(err):
 			if err := o.restartUpload(ctx, admission, selected.uploadID, "has ended"); err != nil {
+				return nil, err
+			}
+		case errors.Is(err, errPartUnchecked):
+			if err := o.restartUpload(ctx, admission, selected.uploadID, "has parts without a checksum"); err != nil {
 				return nil, err
 			}
 		case admission.store != nil && err == errAdmissionConflict: // the session has other data than its request
@@ -636,6 +668,9 @@ func (o *Object) selectedUploadInfo(ctx context.Context, uploadID string, reques
 	}
 	if admission.selectionVersion() != version {
 		return nil, errAdmissionUnresolved
+	}
+	if session.State == "open" && slices.ContainsFunc(parts, func(part api.UploadPart) bool { return part.State == "stored" && part.Checksum == "" }) {
+		return nil, errPartUnchecked
 	}
 	stored, ok := compatibleStoredParts(*session, parts)
 	if !ok {
@@ -1053,7 +1088,9 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 				callErr = decodeUploadResponse(resp, &response)
 				resp.Body = nil // decodeUploadResponse owns the body; retain retry status.
 				ack := response.UploadPart
-				if callErr == nil && (ack.UploadId != info.uploadID || ack.PartNo != partNo || ack.State != "stored" || ack.PlainSize != size || !validPartChecksum(ack.Checksum) || !strings.EqualFold(ack.Checksum, hex.EncodeToString(tdhash.SumBlockHashes(hasher.BlockHashes())))) {
+				if callErr == nil && ack.UploadId == info.uploadID && ack.PartNo == partNo && ack.State == "stored" && ack.Checksum == "" {
+					callErr = errPartUnchecked
+				} else if callErr == nil && (ack.UploadId != info.uploadID || ack.PartNo != partNo || ack.State != "stored" || ack.PlainSize != size || !validPartChecksum(ack.Checksum) || !strings.EqualFold(ack.Checksum, hex.EncodeToString(tdhash.SumBlockHashes(hasher.BlockHashes())))) {
 					callErr = errors.New("upload part acknowledgement does not match current bytes")
 				}
 			}
@@ -1065,6 +1102,9 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		previousErr = callErr
 		return shouldRetry(ctx, resp, callErr)
 	})
+	if errors.Is(err, errPartUnchecked) {
+		return nil, o.partUnchecked(ctx, info, partNo)
+	}
 	if err != nil {
 		return nil, o.fs.noteGuardedError(err)
 	}
