@@ -42,7 +42,8 @@ type wrapSession struct {
 	sizes map[int]int64               // if not nil, parts has only the hashes of the blocks, see preferred
 	guard *api.GuardedSlotExpectation // nil for an ordinary upload
 	key   string
-	lost  bool // its folder was deleted before it stored a file: over for good, also if the folder comes back
+	lost  bool         // its folder was deleted before it stored a file: over for good, also if the folder comes back
+	bare  map[int]bool // parts stored without a checksum
 }
 
 // sum returns the tree hash of parts that follow each other.
@@ -60,7 +61,11 @@ func (s *wrapSession) stored(part int) api.UploadPart {
 	if s.sizes != nil {
 		size = s.sizes[part]
 	}
-	return api.UploadPart{UploadId: s.ID, PartNo: part, State: "stored", PlainSize: size, Checksum: s.sum(kept)}
+	stored := api.UploadPart{UploadId: s.ID, PartNo: part, State: "stored", PlainSize: size}
+	if !s.bare[part] {
+		stored.Checksum = s.sum(kept)
+	}
+	return stored
 }
 
 // refuse answers a request that needs a session which has not ended.
@@ -128,6 +133,7 @@ type wrapServer struct {
 	preferred    bool                         // sessions get the part size that the client asks for, and as such parts are large, only their hashes are kept
 	requests     []string                     // method and path of each request
 	encrypts     bool                         // every upload is encrypted, also if the client did not ask for it
+	unhashed     bool                         // ordinary uploads are stored without checksums
 }
 
 // copyServer is the behaviour of a version of the server when the
@@ -366,7 +372,7 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			apiErrorReply(w, http.StatusNotFound, "not_found")
 			return
 		}
-		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, UploadSession: api.UploadSession{
+		session := &wrapSession{guard: guard, key: r.Header.Get("Idempotency-Key"), parts: map[int][]byte{}, bare: map[int]bool{}, UploadSession: api.UploadSession{
 			ID: uuid.NewString(), ParentId: body.ParentId, Name: body.Name, ExpectedSize: body.Size, MimeType: body.MimeType,
 			ModTime: body.ModTime, Encryption: body.Encryption || s.encrypts, ConflictPolicy: body.ConflictPolicy, State: "open",
 			PartSize: tdhash.BlockSize, RequiresCompletionManifest: true, ExpiresAt: time.Now().Add(time.Hour),
@@ -461,6 +467,9 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		if session.State != "open" && session.State != "completed" {
 			apiErrorReply(w, http.StatusConflict, "upload_invalid_state")
 			return
+		}
+		if _, ok := session.parts[part]; !ok {
+			session.bare[part] = s.unhashed && session.guard == nil
 		}
 		session.parts[part] = data
 		if session.sizes != nil {
