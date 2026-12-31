@@ -157,9 +157,6 @@ upload them as they are.
 - Moving a file to another folder and renaming it takes two requests. If the
   server fails between them for more than about 40 s, the file keeps its old name
   in the new folder.
-- Uploads need `uploads.hashing-enabled` on the TelDrive server, which is on by
-  default. Without it the server stores no checksums, and rclone refuses parts
-  that it cannot check.
 
 ## Storage providers
 

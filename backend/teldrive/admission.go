@@ -39,7 +39,7 @@ var (
 	errSessionMissing = errors.New("upload session is missing")
 	// errPartUnchecked is about a part which the server stored without a checksum,
 	// so nothing proves that it has the bytes of the source.
-	errPartUnchecked = errors.New("the server stores uploads without checksums, so rclone cannot check them: set uploads.hashing-enabled to true in the TelDrive server config (or TELDRIVE_UPLOADS_HASHING_ENABLED=true) and restart the server")
+	errPartUnchecked = errors.New("the server stored an upload part without a checksum, so rclone cannot check it")
 	// errCommittedConflict is an errAdmissionConflict where the server holds a
 	// committed result that differs from this upload; retrying cannot change it.
 	errCommittedConflict error = committedConflictError{}

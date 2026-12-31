@@ -29,6 +29,7 @@ import (
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/lib/rest"
@@ -279,10 +280,29 @@ func (o *Object) storedPartDiffers(ctx context.Context, info *uploadInfo, partNo
 	return info.differsErr
 }
 
+// Values of Fs.partSums. A server with uploads.hashing-enabled off stores a
+// checksum only for a part that came with one, and then it checks the part.
+const (
+	partSumsUnknown int32 = iota
+	partSumsServer        // the server does it for each part
+	partSumsClient        // rclone sends the checksum with each part
+)
+
+const partChecksumHeader = "X-Part-Checksum"
+
 // partUnchecked returns the error for a part which the server stored without a
-// checksum. No attempt can use the session any more, so it ends.
-func (o *Object) partUnchecked(ctx context.Context, info *uploadInfo, partNo int) error {
-	err := fserrors.FatalError(fmt.Errorf("upload part %d: %w", partNo, errPartUnchecked))
+// checksum. No attempt can use the session any more, so it ends. The next attempt
+// sends checksums; sent reports that this one did, which cannot be helped.
+func (o *Object) partUnchecked(ctx context.Context, info *uploadInfo, partNo int, sent bool) error {
+	err := fmt.Errorf("upload part %d: %w", partNo, errPartUnchecked)
+	if sent {
+		err = fserrors.FatalError(fmt.Errorf("%w, although rclone sent one", err))
+	} else {
+		if o.fs.partSums.Swap(partSumsClient) != partSumsClient {
+			fs.Infof(o.fs, "the server does not calculate checksums of uploads (uploads.hashing-enabled is off), so rclone sends them")
+		}
+		err = fserrors.RetryError(err)
+	}
 	if info.admission == nil || info.guarded != nil || info.admission.completing() ||
 		info.expectedSize < 0 && info.admission.shared() { // another stream can still use the session
 		return err
@@ -924,7 +944,8 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 		if info.completed {
 			return nil, errAdmissionUnresolved
 		}
-		blocks, err := o.putUploadPart(ctx, info, int(partNo), newSeekableLimitReader(in, partSize), partSize)
+		var blocks []byte
+		info, blocks, err = o.sendPart(ctx, remote, src, info, int(partNo), in, partSize)
 		if err != nil {
 			return nil, err
 		}
@@ -936,6 +957,38 @@ func (o *Object) uploadMultipart(ctx context.Context, remote string, in io.Reade
 		return nil, errors.New("source exceeds declared upload size")
 	}
 	return info, nil
+}
+
+// sendPart sends the next part of in. If the first part shows that the server
+// needs checksums from rclone, it sends that part again in a new session, as the
+// caller may not be able to read in twice. It returns the upload that goes on.
+func (o *Object) sendPart(ctx context.Context, remote string, src fs.ObjectInfo, info *uploadInfo, partNo int, in io.Reader, size int64) (*uploadInfo, []byte, error) {
+	body := newSeekableLimitReader(in, size)
+	seeker, ok := body.(io.Seeker)
+	if sums := o.fs.partSums.Load(); !ok && info.guarded == nil && (sums == partSumsClient || sums == partSumsUnknown && partNo == 1) {
+		rw := multipart.NewRW().Reserve(size)
+		defer func() { _ = rw.Close() }() // it has no error
+		if _, err := io.CopyN(rw, in, size); err != nil {
+			return info, nil, fmt.Errorf("read upload part %d: %w", partNo, err)
+		}
+		body, seeker, ok = rw, rw, true
+	}
+	blocks, err := o.putUploadPart(ctx, info, partNo, body, size)
+	if partNo != 1 || !ok || !errors.Is(err, errPartUnchecked) || !fserrors.IsRetryError(err) {
+		return info, blocks, err
+	}
+	next, prepareErr := o.prepareUpload(ctx, remote, src)
+	if prepareErr != nil {
+		return info, nil, prepareErr
+	}
+	if next.completed || next.present != nil || len(next.storedParts) != 0 || next.chunkSize != info.chunkSize {
+		return info, nil, err
+	}
+	if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+		return next, nil, err
+	}
+	blocks, err = o.putUploadPart(ctx, next, partNo, body, size)
+	return next, blocks, err
 }
 
 type seekableLimitReader struct {
@@ -1032,6 +1085,21 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		BlockHashes() []byte
 	})
 	seeker, seekable := reader.(io.Seeker)
+	sums := o.fs.partSums.Load()
+	// A stream of unknown size cannot be read again to send its first part twice.
+	sendSum := seekable && info.guarded == nil && (sums == partSumsClient || sums == partSumsUnknown && info.expectedSize < 0)
+	if sendSum {
+		if delay, ok := reader.(pool.DelayAccountinger); ok {
+			delay.DelayAccounting(2)
+		}
+		if _, err := io.CopyN(hasher, reader, size); err != nil {
+			return nil, fmt.Errorf("read upload part %d: %w", partNo, err)
+		}
+		if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		opts.ExtraHeaders = map[string]string{partChecksumHeader: hex.EncodeToString(tdhash.SumBlockHashes(hasher.BlockHashes()))}
+	}
 	err := o.fs.partPacer.CallRetryAfter(ctx, func() (again bool, err error) {
 		if attempt > 0 {
 			if _, seekErr := seeker.Seek(0, io.SeekStart); seekErr != nil {
@@ -1103,10 +1171,13 @@ func (o *Object) putUploadPart(ctx context.Context, info *uploadInfo, partNo int
 		return shouldRetry(ctx, resp, callErr)
 	})
 	if errors.Is(err, errPartUnchecked) {
-		return nil, o.partUnchecked(ctx, info, partNo)
+		return nil, o.partUnchecked(ctx, info, partNo, sendSum)
 	}
 	if err != nil {
 		return nil, o.fs.noteGuardedError(err)
+	}
+	if !sendSum {
+		o.fs.partSums.CompareAndSwap(partSumsUnknown, partSumsServer)
 	}
 	return hasher.BlockHashes(), nil
 }

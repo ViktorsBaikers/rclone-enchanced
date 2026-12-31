@@ -277,6 +277,7 @@ type Fs struct {
 	openPacer *fs.Pacer // Split for each content open: only connections and the rate of repeats are shared
 	partPacer *fs.Pacer // Rate limiter for upload part bodies and their origin probe
 	partSlots *partSlots
+	partSums  *atomic.Int32 // who calculates the checksums of parts: partSumsUnknown, partSumsServer or partSumsClient
 	outage    *outage
 }
 
@@ -691,6 +692,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		dirMove:   new(atomic.Pointer[unknownDirMove]),
 		moves:     new(sync.Map),
 		partSlots: new(partSlots),
+		partSums:  new(atomic.Int32),
 		outage:    new(outage),
 	}
 
