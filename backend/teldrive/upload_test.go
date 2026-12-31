@@ -48,6 +48,7 @@ func newUploadTestObject(t *testing.T, handler http.HandlerFunc) *Object {
 	ctx := context.Background()
 	f := &Fs{
 		partSlots: new(partSlots),
+		partSums:  new(atomic.Int32),
 		outage:    new(outage),
 		opt:       Options{HashEnabled: true, ChunkSize: defaultChunkSize},
 		pacer:     fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond))),

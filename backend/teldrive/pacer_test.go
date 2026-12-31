@@ -108,6 +108,7 @@ func newPacerFixture(t *testing.T, limit throttle) *pacerFixture {
 	ctx := context.Background()
 	f := &Fs{
 		partSlots: new(partSlots),
+		partSums:  new(atomic.Int32),
 		outage:    new(outage),
 		opt:       Options{HashEnabled: true, ChunkSize: defaultChunkSize, PageSize: 100},
 		pacer:     fs.NewPacer(ctx, newNamespaceCalculator()),

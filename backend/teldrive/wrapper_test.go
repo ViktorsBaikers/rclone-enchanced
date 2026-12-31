@@ -133,7 +133,9 @@ type wrapServer struct {
 	preferred    bool                         // sessions get the part size that the client asks for, and as such parts are large, only their hashes are kept
 	requests     []string                     // method and path of each request
 	encrypts     bool                         // every upload is encrypted, also if the client did not ask for it
-	unhashed     bool                         // ordinary uploads are stored without checksums
+	unhashed     bool                         // ordinary uploads are stored without checksums, unless the client sends them
+	deafSums     bool                         // ignores checksums from the client
+	sums         int                          // parts that came with a checksum
 }
 
 // copyServer is the behaviour of a version of the server when the
@@ -451,6 +453,11 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 		assert.NoError(s.t, err)
 		data, err := io.ReadAll(r.Body)
 		assert.NoError(s.t, err)
+		sum := r.Header.Get(partChecksumHeader)
+		if sum != "" && !s.deafSums && sum != session.sum(data) {
+			apiErrorReply(w, http.StatusConflict, "hash_mismatch")
+			return
+		}
 		if s.onPart != nil {
 			s.mu.Unlock()
 			s.onPart(number, part)
@@ -469,7 +476,10 @@ func (s *wrapServer) serveUpload(w http.ResponseWriter, r *http.Request, segment
 			return
 		}
 		if _, ok := session.parts[part]; !ok {
-			session.bare[part] = s.unhashed && session.guard == nil
+			session.bare[part] = s.unhashed && session.guard == nil && (sum == "" || s.deafSums)
+			if sum != "" {
+				s.sums++
+			}
 		}
 		session.parts[part] = data
 		if session.sizes != nil {
